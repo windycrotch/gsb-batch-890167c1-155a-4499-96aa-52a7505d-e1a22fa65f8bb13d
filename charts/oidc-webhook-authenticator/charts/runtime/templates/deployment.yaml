@@ -1,0 +1,164 @@
+# SPDX-FileCopyrightText: Contributors to the Gardener project
+#
+# SPDX-License-Identifier: Apache-2.0
+
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "oidc-webhook-authenticator.name" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: {{ include "oidc-webhook-authenticator.name" . }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+{{- if .Values.additionalLabels.deployment }}
+{{ toYaml .Values.additionalLabels.deployment | trim | indent 4 }}
+{{- end }}
+spec:
+  replicas: {{ .Values.replicaCount }}
+  revisionHistoryLimit: 5
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: {{ include "oidc-webhook-authenticator.name" . }}
+      app.kubernetes.io/instance: {{ .Release.Name }}
+  template:
+    metadata:
+      annotations:
+        checksum/secret-oidc-webhook-authenticator-tls: {{ include (print $.Template.BasePath "/secret-tls.yaml") . | sha256sum }}
+        {{- if .Values.kubeconfig }}
+        checksum/secret-oidc-webhook-authenticator-kubeconfig: {{ include (print $.Template.BasePath "/secret-kubeconfig.yaml") . | sha256sum }}
+        {{- end }}
+        {{- if .Values.auth.clientCABundle }}
+        checksum/configmap-oidc-webhook-authenticator-client-ca-bundle: {{ include (print $.Template.BasePath "/configmap-client-ca-bundle.yaml") . | sha256sum }}
+        {{- end }}
+      labels:
+        app.kubernetes.io/name: {{ include "oidc-webhook-authenticator.name" . }}
+        app.kubernetes.io/instance: {{ .Release.Name }}
+        {{- if .Values.additionalLabels.deployment }}
+        {{- toYaml .Values.additionalLabels.deployment | trim | nindent 8 }}
+        {{- end }}
+    spec:
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      serviceAccountName: {{ include "oidc-webhook-authenticator.name" . }}
+      automountServiceAccountToken: {{ .Values.automountServiceAccountToken }}
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+          - podAffinityTerm:
+              labelSelector:
+                matchExpressions:
+                - key: app.kubernetes.io/name
+                  operator: In
+                  values:
+                  - {{ include "oidc-webhook-authenticator.name" . }}
+                - key: app.kubernetes.io/instance
+                  operator: In
+                  values:
+                  - {{ .Release.Name }}
+              topologyKey: kubernetes.io/hostname
+            weight: 1
+      containers:
+      - name: {{ include "oidc-webhook-authenticator.name" . }}
+        image: {{ include "image" .Values.image }}
+        imagePullPolicy: {{ .Values.image.pullPolicy }}
+        args:
+        - --tls-cert-file=/var/run/oidc-webhook-authenticator/tls/tls.crt
+        - --tls-private-key-file=/var/run/oidc-webhook-authenticator/tls/tls.key
+        {{- if .Values.kubeconfig }}
+        - --kubeconfig=/var/run/oidc-webhook-authenticator/kubeconfig/kubeconfig
+        {{- end }}
+        - --v=2
+        {{- if .Values.auth.clientCABundle }}
+        - --client-ca-file=/var/run/oidc-webhook-authenticator/client/bundle.crt
+        {{- end }}
+        {{- if .Values.server.address }}
+        - --address={{ .Values.server.address }}
+        {{- end }}
+        {{- if .Values.server.port }}
+        - --port={{ .Values.server.port }}
+        {{- end }}
+        - --authentication-always-allow-paths={{ .Values.auth.authenticationAlwaysAllowPaths | join "," }}
+        - --resync-period={{ .Values.resyncPeriod }}
+        livenessProbe:
+          failureThreshold: 3
+          httpGet:
+            path: /livez
+            port: 10443
+            scheme: HTTPS
+          initialDelaySeconds: 10
+          periodSeconds: 20
+        readinessProbe:
+          failureThreshold: 2
+          httpGet:
+            path: /readyz
+            port: 10443
+            scheme: HTTPS
+          initialDelaySeconds: 10
+          periodSeconds: 15
+        resources:
+          {{- toYaml .Values.resources | nindent 10 }}
+        securityContext:
+          allowPrivilegeEscalation: false
+        volumeMounts:
+        - name: tls
+          mountPath: /var/run/oidc-webhook-authenticator/tls
+          readOnly: true
+        {{- if .Values.kubeconfig }}
+        - name: kubeconfig
+          mountPath: /var/run/oidc-webhook-authenticator/kubeconfig
+          readOnly: true
+        {{- end }}
+        {{- if .Values.serviceAccountTokenVolumeProjection.enabled }}
+        - name: service-account-token
+          mountPath: /var/run/oidc-webhook-authenticator/serviceaccount
+          readOnly: true
+        {{- end }}
+        {{- if .Values.auth.clientCABundle }}
+        - name: client-ca-bundle
+          mountPath: /var/run/oidc-webhook-authenticator/client
+          readOnly: true
+        {{- end }}
+      volumes:
+      - name: tls
+        secret:
+          secretName: oidc-webhook-authenticator-tls
+          defaultMode: 420
+      {{- if .Values.kubeconfig }}
+      - name: kubeconfig
+        secret:
+          secretName: oidc-webhook-authenticator-kubeconfig
+          defaultMode: 420
+      {{- end }}
+      {{- if .Values.serviceAccountTokenVolumeProjection.enabled }}
+      - name: service-account-token
+        projected:
+          sources:
+          - serviceAccountToken:
+              path: token
+              {{- if .Values.serviceAccountTokenVolumeProjection.expirationSeconds }}
+              expirationSeconds: {{ .Values.serviceAccountTokenVolumeProjection.expirationSeconds }}
+              {{- else }}
+              expirationSeconds: 1800
+              {{- end }}
+              {{- if .Values.serviceAccountTokenVolumeProjection.audience }}
+              audience: {{ .Values.serviceAccountTokenVolumeProjection.audience }}
+              {{- end }}
+      {{- end }}
+      {{- if .Values.auth.clientCABundle }}
+      - name: client-ca-bundle
+        configMap:
+          name: {{ include "oidc-webhook-authenticator.name" . }}-client-ca-bundle
+          defaultMode: 420
+      {{- end }}

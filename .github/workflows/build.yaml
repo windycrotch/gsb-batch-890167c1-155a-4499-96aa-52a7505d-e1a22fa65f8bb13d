@@ -1,0 +1,153 @@
+name: Build
+
+on:
+  workflow_call:
+    inputs:
+      mode:
+        required: true
+        type: string
+        default: snapshot
+        description: |
+          The build mode to use. It can be either `snapshot` or `release`.
+          Will affect effective version calculation, as well as target-oci-registry.
+
+jobs:
+  prepare:
+    uses: gardener/cc-utils/.github/workflows/prepare.yaml@0a7191e4f312b52d67d998ef94a445887aeac0da # 1.2886.0
+    with:
+      mode: ${{ inputs.mode }}
+    permissions:
+      id-token: write
+
+  oci-images:
+    name: Build OCI-Images
+    needs:
+      - verify
+      - prepare
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+    secrets: inherit
+    uses: gardener/cc-utils/.github/workflows/oci-ocm.yaml@0a7191e4f312b52d67d998ef94a445887aeac0da # 1.2886.0
+    strategy:
+      matrix:
+        args:
+          - name: oidc-webhook-authenticator
+            target: oidc-webhook-authenticator
+            oci-repository: gardener/oidc-webhook-authenticator
+    with:
+      name: ${{ matrix.args.name }}
+      version: ${{ needs.prepare.outputs.version }}
+      target: ${{ matrix.args.target }}
+      oci-registry: ${{ needs.prepare.outputs.oci-registry }}
+      oci-repository: ${{ matrix.args.oci-repository }}
+      oci-platforms: linux/amd64,linux/arm64
+
+  helmcharts:
+    name: Build Helmcharts
+    needs:
+      - prepare
+      - oci-images
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+    uses: gardener/cc-utils/.github/workflows/helmchart-ocm.yaml@0a7191e4f312b52d67d998ef94a445887aeac0da # 1.2886.0
+    strategy:
+      matrix:
+        args:
+          - name: oidc-webhook-authenticator
+            dir: charts/oidc-webhook-authenticator
+            oci-repository: charts/gardener
+            ocm-mappings:
+              - ref: ocm-resource:oidc-webhook-authenticator.repository
+                attribute: runtime.image.repository
+              - ref: ocm-resource:oidc-webhook-authenticator.tag
+                attribute: runtime.image.tag
+    with:
+      name: ${{ matrix.args.name }}
+      dir: ${{ matrix.args.dir }}
+      oci-registry: ${{ needs.prepare.outputs.oci-registry }}
+      oci-repository: ${{ matrix.args.oci-repository }}
+      ocm-mappings: ${{ toJSON(matrix.args.ocm-mappings) }}
+
+  verify:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: gardener/cc-utils/.github/actions/trusted-checkout@0a7191e4f312b52d67d998ef94a445887aeac0da # 1.2886.0
+      - name: get-go-version
+        id: go-version
+        run: |
+          version=$(grep -oP 'FROM golang:\K[0-9]+\.[0-9]+\.[0-9]+' Dockerfile)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version: ${{ steps.go-version.outputs.version }}
+      - name: run-test
+        shell: bash
+        run: |
+          set -eu
+          .ci/test
+          mkdir /tmp/blobs.d
+          .ci/check |& tee /tmp/blobs.d/verify-log.txt
+          # verify calls `make sast-report`, which generates `gosec-report.sarif`
+          tar czf /tmp/blobs.d/verify-log.tar.gz -C /tmp/blobs.d verify-log.txt
+          tar czf /tmp/blobs.d/gosec-report.tar.gz gosec-report.sarif
+      - name: add-reports-to-component-descriptor
+        uses: gardener/cc-utils/.github/actions/export-ocm-fragments@0a7191e4f312b52d67d998ef94a445887aeac0da # 1.2886.0
+        with:
+          blobs-directory: /tmp/blobs.d
+          ocm-resources: |
+            - name: gosec-report
+              relation: local
+              access:
+                type: localBlob
+                localReference: gosec-report.tar.gz
+              labels:
+                - name: gardener.cloud/purposes
+                  value:
+                    - lint
+                    - sast
+                    - gosec
+                - name: gardener.cloud/comment
+                  value: |
+                    we use gosec (linter) for SAST scans
+                    see: https://github.com/securego/gosec
+            - name: test-results
+              relation: local
+              access:
+                type: localBlob
+                localReference: verify-log.tar.gz
+              labels:
+                - name: gardener.cloud/purposes
+                  value:
+                    - test
+
+  oci-images-summary:
+    name: OCI Images Summary
+    runs-on: ubuntu-latest
+    needs:
+    - oci-images
+    if: ${{ always() }}  # Ensures this job runs even if the matrix partially fails
+    permissions:
+      contents: read
+    steps:
+      - name: Fail if OCI matrix failed
+        if: ${{ needs.oci-images.result != 'success' }}
+        run: exit 1
+
+  helmcharts-summary:
+    name: Helm Charts Summary
+    runs-on: ubuntu-latest
+    needs:
+    - helmcharts
+    if: ${{ always() }}  # Ensures this job runs even if the matrix partially fails
+    permissions:
+      contents: read
+    steps:
+      - name: Fail if Helm Charts matrix failed
+        if: ${{ needs.helmcharts.result != 'success' }}
+        run: exit 1

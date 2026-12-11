@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+
+# SPDX-FileCopyrightText: Contributors to the Gardener project
+#
+# SPDX-License-Identifier: Apache-2.0
+
+set -o errexit
+set -o nounset
+set -o pipefail
+
+
+# For the check step concourse will set the following environment variables:
+# SOURCE_PATH - path to component repository root directory.
+
+if [[ -z "${SOURCE_PATH:-}" ]]; then
+  export SOURCE_PATH="$(readlink -f "$(dirname ${0})/..")"
+else
+  export SOURCE_PATH="$(readlink -f ${SOURCE_PATH})"
+fi
+
+cd "${SOURCE_PATH}"
+
+go vet ./...
+go fmt ./...
+
+# Pin gosec version to 707f2271f66579a18e1da25794b1e8012247274b which contains fix for https://github.com/securego/gosec/issues/1774
+# TODO(vpnachev): Switch to released version when there is one fixing the incompatibility with go >= 1.27.2.
+go install github.com/securego/gosec/v2/cmd/gosec@707f2271f66579a18e1da25794b1e8012247274b
+
+echo "> Run SAST scan"
+make sast-report
+
+curl -s "https://raw.githubusercontent.com/helm/helm/master/scripts/get-helm-4" | bash -s -- --version 'v4.2.2'
+
+echo "> Lint helm charts"
+make helm-lint
+
+curl -sSfL https://golangci-lint.run/install.sh | sh -s -- -b $(go env GOPATH)/bin v2.14.0
+
+echo "> Running golangci-lint"
+golangci-lint run --config ./.golangci.yaml --timeout 10m  ./...
