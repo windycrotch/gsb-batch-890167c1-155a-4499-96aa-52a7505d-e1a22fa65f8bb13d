@@ -1,0 +1,41 @@
+[Unit]
+Description=ClawSec Encrypted Network Tool
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=clawsec
+Group=clawsec
+WorkingDirectory=/opt/clawsec
+# The password is a systemd credential: put it in /etc/clawsec/password
+# (root:root, mode 0600, e.g. `openssl rand -base64 24`). systemd exposes it
+# to the service only, and it never appears on the command line.
+LoadCredential=password:/etc/clawsec/password
+ExecStart=/opt/clawsec/clawsec -l -p 8888 --key-file ${CREDENTIALS_DIRECTORY}/password
+Restart=on-failure
+RestartSec=5s
+
+# Security hardening. ClawSec logs to stderr (the journal), and a listener on
+# port 8888 needs no capabilities or write access anywhere.
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

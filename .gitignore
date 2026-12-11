@@ -1,0 +1,37 @@
+# Compiled binaries
+src/clawsec
+src/*.o
+src/*.obj
+
+# Test executables
+src/test_aes
+src/test_clawsec
+
+# macOS
+.DS_Store
+*.dSYM/
+
+# Archives
+*.tar
+*.tar.gz
+*.zip
+release-*/
+releases/*/
+
+# Editor files
+*.swp
+*.swo
+*~
+.vscode/
+.idea/
+
+# Temporary files
+*.tmp
+*.bak
+fuzz-corpus/
+crash-*
+leak-*
+timeout-*
+src/fuzz_frame
+src/fuzz_parsers
+src/fuzz_spake2
