@@ -77,7 +77,7 @@ func (r *Reconciler) CleanupTarget(
 		}
 		// If the ConfigMap is empty, delete it.
 		if configMap != nil && len(configMap.Data) == 0 && len(configMap.BinaryData) == 0 {
-			return false, client.IgnoreNotFound(r.Client.Delete(ctx, configMap))
+			return true, client.IgnoreNotFound(r.Client.Delete(ctx, configMap))
 		}
 	case KindSecret:
 		// Apply an empty patch to remove the key(s).
@@ -95,6 +95,27 @@ func (r *Reconciler) CleanupTarget(
 	}
 
 	return false, nil
+}
+
+// DeleteTarget deletes the given target resource. NotFound errors are
+// ignored, since the desired end state is the absence of the resource.
+func (r *Reconciler) DeleteTarget(ctx context.Context, target Resource) error {
+	obj := &metav1.PartialObjectMetadata{
+		TypeMeta: metav1.TypeMeta{
+			APIVersion: "v1",
+			Kind:       string(target.Kind),
+		},
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      target.Name,
+			Namespace: target.Namespace,
+		},
+	}
+
+	if err := r.Client.Delete(ctx, obj); err != nil && !apierrors.IsNotFound(err) {
+		return fmt.Errorf("failed to delete %s %s: %w", target.Kind, target.NamespacedName, err)
+	}
+
+	return nil
 }
 
 // ApplyTarget applies the bundle data to the target resource.
