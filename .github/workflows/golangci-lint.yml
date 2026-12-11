@@ -1,0 +1,31 @@
+name: golangci-lint
+on:
+  push:
+    tags:
+      - '*'
+    branches:
+      - '**'
+  pull_request:
+jobs:
+  golangci:
+    name: lint
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # Checkout first so setup-go can find go.sum and cache modules, and read
+      # the version from go.mod rather than a literal that drifts from it.
+      - name: Setup Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - name: golangci-lint
+        uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9
+        with:
+          # Pinned deliberately: "latest" lets an upstream release change the
+          # result with no change to this repo. v2.13.0 is the version the
+          # action last resolved to and passed with.
+          version: v2.13.0
+          args: --timeout=5m -v --config .golangci.yml
+          skip-cache: false

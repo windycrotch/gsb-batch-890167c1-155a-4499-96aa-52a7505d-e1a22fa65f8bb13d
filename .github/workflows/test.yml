@@ -1,0 +1,30 @@
+name: Test
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+jobs:
+  test:
+    name: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # Checkout first so setup-go can find go.sum and cache modules, and read
+      # the version from go.mod rather than a literal that drifts from it.
+      - name: Setup Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+
+      # Mirrors the CircleCI invocation. The suite needs no credentials: the
+      # live provider tests skip unless their tokens are set, and the backup
+      # directory is created by the test preflight.
+      - name: Run tests
+        run: go test -v -p 1 -parallel 1 -failfast ./...

@@ -1,0 +1,58 @@
+name: "Trivy Code Scan"
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  schedule:
+    - cron: '0 0 * * 1'
+
+jobs:
+  Trivy-Scan:
+    runs-on: ubuntu-latest
+
+    permissions:
+      contents: read
+      security-events: write
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+#      - name: Build an image from Dockerfile
+#        run: |
+#          docker build -t docker.io/my-organization/my-app:${{ github.sha }} .
+#
+#      - name: Run Trivy vulnerability scanner in docker mode
+#        uses: aquasecurity/trivy-action@master
+#        with:
+#          image-ref: 'docker.io/my-organization/my-app:${{ github.sha }}'
+#          format: 'template'
+#          template: '@/contrib/sarif.tpl'
+#          output: 'trivy-results-docker.sarif'
+#          severity: 'CRITICAL'
+#
+#      - name: Upload Trivy scan results to GitHub Security tab
+#        uses: github/codeql-action/upload-sarif@v1
+#        with:
+#          sarif_file: 'trivy-results-docker.sarif'
+
+      - name: Run Trivy vulnerability scanner in fs mode
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: 'fs'
+          ignore-unfixed: true
+          format: 'sarif'
+          output: 'trivy-results.sarif'
+          severity: 'CRITICAL'
+
+      - name: DEBUG Upload Trivy scan results to GitHub Security tab
+        # Dependabot-triggered runs get a read-only GITHUB_TOKEN no matter what
+        # this block requests, so the upload fails with "Resource not accessible
+        # by integration". The scan itself still runs on those PRs; only the
+        # publish to the Security tab is skipped.
+        if: github.actor != 'dependabot[bot]'
+        uses: github/codeql-action/upload-sarif@33d7b85da1a04171e211befe2c739303b9a4c066 # v4.39.3
+        with:
+          sarif_file: 'trivy-results.sarif'
