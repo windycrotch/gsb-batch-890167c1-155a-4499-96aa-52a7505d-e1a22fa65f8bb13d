@@ -3,6 +3,7 @@ package tests
 import (
 	"context"
 	"fmt"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -65,7 +66,11 @@ func (ta *mockTimerActor) Init(ctx context.Context) {
 	}, nil)
 }
 
-func TestActorTimer1(t *testing.T) {
+// newTimerNode builds a node with a fresh MockTimerActor factory. The node is
+// always exited when the test finishes so its timer producer goroutines are
+// stopped and cannot leak into later tests sharing the package counters.
+func newTimerNode(t *testing.T, nodeID string) core.INode {
+	t.Helper()
 
 	factory := mock.BuildActorFactory()
 	factory.Constructors["MockTimerActor"] = &core.ActorConstructor{
@@ -74,21 +79,40 @@ func TestActorTimer1(t *testing.T) {
 		Weight:              20,
 		Constructor:         newMockTimerActor,
 		NodeUnique:          false,
-		GlobalQuantityLimit: 1,
+		GlobalQuantityLimit: 0,
 		Dynamic:             false,
 		Options:             make(map[string]string),
 	}
 	loader := mock.BuildDefaultActorLoader(factory)
 
 	nod := node.BuildProcessWithOption(
-		core.NodeWithID("test-timer-1"),
+		core.NodeWithID(nodeID),
 		core.NodeWithLoader(loader),
 		core.NodeWithFactory(factory),
 	)
 
 	nod.Init()
 
+	t.Cleanup(func() {
+		wg := &sync.WaitGroup{}
+		nod.System().Exit(wg)
+		done := make(chan struct{})
+		go func() { wg.Wait(); close(done) }()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Errorf("timer node %s shutdown did not finish within 5s", nodeID)
+		}
+	})
+
+	return nod
+}
+
+func TestActorTimer1(t *testing.T) {
+	newTimerNode(t, "test-timer-1")
+
 	t.Run("tick1", func(t *testing.T) {
+		atomic.StoreInt32(&tick1, 0)
 		time.Sleep(time.Second * 5)
 		tickcnt := atomic.LoadInt32(&tick1)
 		assert.True(t, tickcnt >= int32(4) && tickcnt <= int32(6))
@@ -96,29 +120,10 @@ func TestActorTimer1(t *testing.T) {
 }
 
 func TestActorTimer2(t *testing.T) {
-
-	factory := mock.BuildActorFactory()
-	factory.Constructors["MockTimerActor"] = &core.ActorConstructor{
-		ID:                  "MockTimerActor",
-		Name:                "MockTimerActor",
-		Weight:              20,
-		Constructor:         newMockTimerActor,
-		NodeUnique:          false,
-		GlobalQuantityLimit: 1,
-		Dynamic:             false,
-		Options:             make(map[string]string),
-	}
-	loader := mock.BuildDefaultActorLoader(factory)
-
-	nod := node.BuildProcessWithOption(
-		core.NodeWithID("test-timer-2"),
-		core.NodeWithLoader(loader),
-		core.NodeWithFactory(factory),
-	)
-
-	nod.Init()
+	newTimerNode(t, "test-timer-2")
 
 	t.Run("tick2", func(t *testing.T) {
+		atomic.StoreInt32(&tick2, 0)
 		time.Sleep(time.Second * 5)
 		tickcnt := atomic.LoadInt32(&tick2)
 		targetcnt := int32(5*(1000/500) - 1)
@@ -127,29 +132,10 @@ func TestActorTimer2(t *testing.T) {
 }
 
 func TestActorTimer3(t *testing.T) {
-
-	factory := mock.BuildActorFactory()
-	factory.Constructors["MockTimerActor"] = &core.ActorConstructor{
-		ID:                  "MockTimerActor",
-		Name:                "MockTimerActor",
-		Weight:              20,
-		Constructor:         newMockTimerActor,
-		NodeUnique:          false,
-		GlobalQuantityLimit: 1,
-		Dynamic:             false,
-		Options:             make(map[string]string),
-	}
-	loader := mock.BuildDefaultActorLoader(factory)
-
-	nod := node.BuildProcessWithOption(
-		core.NodeWithID("test-timer-3"),
-		core.NodeWithLoader(loader),
-		core.NodeWithFactory(factory),
-	)
-
-	nod.Init()
+	newTimerNode(t, "test-timer-3")
 
 	t.Run("tick3", func(t *testing.T) {
+		atomic.StoreInt32(&tick3, 0)
 		time.Sleep(time.Second * 5)
 		tickcnt := atomic.LoadInt32(&tick3)
 		targetcnt := int32(5 * (1000 / 100))
@@ -159,58 +145,20 @@ func TestActorTimer3(t *testing.T) {
 }
 
 func TestActorTimer4(t *testing.T) {
-
-	factory := mock.BuildActorFactory()
-	factory.Constructors["MockTimerActor"] = &core.ActorConstructor{
-		ID:                  "MockTimerActor",
-		Name:                "MockTimerActor",
-		Weight:              20,
-		Constructor:         newMockTimerActor,
-		NodeUnique:          false,
-		GlobalQuantityLimit: 1,
-		Dynamic:             false,
-		Options:             make(map[string]string),
-	}
-	loader := mock.BuildDefaultActorLoader(factory)
-
-	nod := node.BuildProcessWithOption(
-		core.NodeWithID("test-timer-4"),
-		core.NodeWithLoader(loader),
-		core.NodeWithFactory(factory),
-	)
-
-	nod.Init()
+	newTimerNode(t, "test-timer-4")
 
 	t.Run("tick4", func(t *testing.T) {
+		atomic.StoreInt32(&tick4, 0)
 		time.Sleep(time.Second * 3)
 		assert.Equal(t, atomic.LoadInt32(&tick4), int32(1))
 	})
 }
 
 func TestActorTimer5(t *testing.T) {
-
-	factory := mock.BuildActorFactory()
-	factory.Constructors["MockTimerActor"] = &core.ActorConstructor{
-		ID:                  "MockTimerActor",
-		Name:                "MockTimerActor",
-		Weight:              20,
-		Constructor:         newMockTimerActor,
-		NodeUnique:          false,
-		GlobalQuantityLimit: 1,
-		Dynamic:             false,
-		Options:             make(map[string]string),
-	}
-	loader := mock.BuildDefaultActorLoader(factory)
-
-	nod := node.BuildProcessWithOption(
-		core.NodeWithID("test-timer-5"),
-		core.NodeWithLoader(loader),
-		core.NodeWithFactory(factory),
-	)
-
-	nod.Init()
+	newTimerNode(t, "test-timer-5")
 
 	t.Run("tick5", func(t *testing.T) {
+		atomic.StoreInt32(&tick5, 0)
 		time.Sleep(time.Second * 3)
 		assert.Equal(t, atomic.LoadInt32(&tick5), int32(5))
 	})

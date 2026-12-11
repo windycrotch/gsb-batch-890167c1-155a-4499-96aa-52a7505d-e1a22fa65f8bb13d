@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"reflect"
 	"runtime/debug"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -22,23 +23,65 @@ type EventHandler func(*msg.Wrapper) error
 type systemKey struct{}
 type actorKey struct{}
 
+// Actor lifecycle states (atomic).
+const (
+	// actorStateActive: normal operation, external deliveries are accepted.
+	actorStateActive int32 = 0
+	// actorStateStopping: Exit has been signaled. External deliveries are
+	// rejected; already queued messages and internal reenter results are still
+	// drained within the drain window.
+	actorStateStopping int32 = 1
+	// actorStateStopped: the message loop has exited and the mailbox boundary
+	// is sealed. No queue writes are accepted anymore.
+	actorStateStopped int32 = 2
+)
+
 type Runtime struct {
 	Id           string
 	Ty           string
 	Sys          core.ISystem
 	q            *mpsc.Queue
 	reenterQueue *mpsc.Queue
-	closed       int32
-	closeCh      chan struct{}
-	shutdownCh   chan struct{}
-	chains       map[string]core.IChain
-	recovery     RecoveryFunc
+
+	// state is the actor lifecycle state (see actorState* constants).
+	state int32
+
+	// stopCh is closed exactly once when Exit begins. It broadcasts the
+	// shutdown signal to the message loop and every timer goroutine.
+	stopCh chan struct{}
+	// loopDone is closed exactly once when the update() goroutine returns.
+	loopDone chan struct{}
+
+	exitOnce      sync.Once
+	timerStopOnce sync.Once
+	timersDone    chan struct{}
+
+	// acceptMu serializes the "check state -> enqueue" critical sections of
+	// external deliveries (Received) and internal reenter result delivery
+	// against the final mailbox seal. It is never held while business handlers
+	// execute.
+	acceptMu sync.RWMutex
+
+	chains   map[string]core.IChain
+	recovery RecoveryFunc
+	actorCtx *actorContext
 
 	timers    map[core.ITimer]struct{}
+	timersMu  sync.Mutex
 	timerChan chan core.ITimer
-	//timerWg   sync.WaitGroup // 用于等待所有 timer goroutine 退出
+	timerWg   sync.WaitGroup
 
-	actorCtx *actorContext
+	// reenter tracking for shutdown draining.
+	reenterInflight atomic.Int64
+	reenterMu       sync.Mutex
+	reenterActive   map[*reenterSlot]struct{}
+	// drainWake is a level-triggered kick (capacity 1, non-blocking send) that
+	// wakes the drain loop when a reenter result is enqueued or settled.
+	drainWake chan struct{}
+
+	// DrainWindow bounds the graceful drain. Zero means defaultDrainWindow.
+	// It is exported so embedders/tests can tighten the boundary.
+	DrainWindow time.Duration
 }
 
 func (a *Runtime) Type() string {
@@ -52,9 +95,11 @@ func (a *Runtime) ID() string {
 func (a *Runtime) Init(ctx context.Context) {
 	a.q = mpsc.New()
 	a.reenterQueue = mpsc.New()
-	atomic.StoreInt32(&a.closed, 0) // 初始化closed状态为0（未关闭）
-	a.closeCh = make(chan struct{})
-	a.shutdownCh = make(chan struct{})
+	atomic.StoreInt32(&a.state, actorStateActive)
+	a.stopCh = make(chan struct{})
+	a.loopDone = make(chan struct{})
+	a.timersDone = make(chan struct{})
+	a.drainWake = make(chan struct{}, 1)
 	a.chains = make(map[string]core.IChain)
 	a.recovery = defaultRecovery
 	a.actorCtx = &actorContext{
@@ -66,6 +111,7 @@ func (a *Runtime) Init(ctx context.Context) {
 
 	a.timers = make(map[core.ITimer]struct{})
 	a.timerChan = make(chan core.ITimer, 1024)
+	a.reenterActive = make(map[*reenterSlot]struct{})
 
 	go a.update()
 }
@@ -98,31 +144,78 @@ func (a *Runtime) OnTimer(dueTime int64, interval int64, f func(interface{}) err
 		time.Duration(interval)*time.Millisecond,
 		f, args)
 
+	a.timersMu.Lock()
 	a.timers[info] = struct{}{}
-	//a.timerWg.Add(1)
+	a.timersMu.Unlock()
 
-	go func() {
-		//defer a.timerWg.Done()
-
-		// 如果 dueTime 大于 0，使用 dueTime 进行第一次触发
-		if info.dueTime > 0 {
-			<-time.After(info.dueTime)
-			a.timerChan <- info
-		}
-
-		info.ticker = time.NewTicker(info.interval)
-
-		for {
-			select {
-			case <-info.ticker.C:
-				a.timerChan <- info
-			case <-a.shutdownCh:
-				return
-			}
-		}
-	}()
+	a.timerWg.Add(1)
+	go a.runTimer(info)
 
 	return info
+}
+
+// runTimer owns the timer's producer goroutine. It never executes business
+// logic itself: it only delivers TimerInfo to the actor loop, where the
+// callback runs serialized with messages. Every wait/delivery is selectable on
+// the timer's own stop channel and the actor shutdown channel, so the
+// goroutine always exits promptly on cancel or actor exit.
+func (a *Runtime) runTimer(info *TimerInfo) {
+	defer a.timerWg.Done()
+
+	// Initial delayed trigger (interruptible by cancel/exit).
+	if info.dueTime > 0 {
+		d := time.NewTimer(info.dueTime)
+		select {
+		case <-d.C:
+		case <-info.stopCh:
+			d.Stop()
+			return
+		case <-a.stopCh:
+			d.Stop()
+			return
+		}
+		if !a.deliverTimer(info) {
+			return
+		}
+	}
+
+	// interval <= 0 means a one-shot timer.
+	if info.interval <= 0 {
+		if info.dueTime <= 0 {
+			a.deliverTimer(info)
+		}
+		return
+	}
+
+	ticker := time.NewTicker(info.interval)
+	info.setTicker(ticker)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ticker.C:
+			if !a.deliverTimer(info) {
+				return
+			}
+		case <-info.stopCh:
+			return
+		case <-a.stopCh:
+			return
+		}
+	}
+}
+
+// deliverTimer hands the timer firing to the actor loop. It returns false when
+// the timer/actor is stopping and the delivery must be abandoned.
+func (a *Runtime) deliverTimer(info *TimerInfo) bool {
+	select {
+	case a.timerChan <- info:
+		return true
+	case <-info.stopCh:
+		return false
+	case <-a.stopCh:
+		return false
+	}
 }
 
 func (a *Runtime) CancelTimer(t core.ITimer) {
@@ -133,7 +226,10 @@ func (a *Runtime) CancelTimer(t core.ITimer) {
 	log.InfoF("[braid.timer] %v timer cancel", a.Id)
 
 	t.Stop()
+
+	a.timersMu.Lock()
 	delete(a.timers, t)
+	a.timersMu.Unlock()
 }
 
 // Sub subscribes to a message
@@ -169,18 +265,30 @@ func (a *Runtime) Call(idOrSymbol, actorType, event string, mw *msg.Wrapper) err
 	return a.Sys.Call(idOrSymbol, actorType, event, mw)
 }
 
+// Received delivers an external message into the actor mailbox.
+//
+// Once Exit has moved the actor to actorStateStopping (or the loop has sealed
+// the mailbox at actorStateStopped), every new external delivery is rejected
+// with an error wrapping ErrActorMailboxClosed instead of being silently
+// dropped. Deliveries that passed the boundary check before the shutdown
+// transition are already linked into q and are guaranteed to be drained.
 func (a *Runtime) Received(mw *msg.Wrapper) error {
-
-	if mw.Req.Header.OrgActorID != "" {
+	if mw != nil && mw.Req != nil && mw.Req.Header != nil && mw.Req.Header.OrgActorID != "" {
 		if mw.Req.Header.OrgActorID == a.Id {
 			return node.ErrSelfCall
 		}
 	}
 
-	if atomic.LoadInt32(&a.closed) != 0 {
-		// Actor已关闭，不处理消息，也不增加计数器
-		log.WarnF("actor %v is closed, message %v will be ignored", a.Id, mw.Req.Header.Event)
-		return fmt.Errorf("actor %v is closed", a.Id)
+	a.acceptMu.RLock()
+	defer a.acceptMu.RUnlock()
+
+	if atomic.LoadInt32(&a.state) != actorStateActive {
+		event := ""
+		if mw != nil && mw.Req != nil && mw.Req.Header != nil {
+			event = mw.Req.Header.Event
+		}
+		log.WarnF("actor %v is closed, message %v will be rejected", a.Id, event)
+		return fmt.Errorf("%w: actor %s rejected event %s", ErrActorMailboxClosed, a.Id, event)
 	}
 
 	mw.GetWg().Add(1)
@@ -189,6 +297,15 @@ func (a *Runtime) Received(mw *msg.Wrapper) error {
 	return nil
 }
 
+// ReenterCall initiates an asynchronous reentrant call whose terminal result is
+// delivered back through this actor's reenterQueue and processed by the actor
+// loop. The returned Future is always settled exactly once:
+//
+//   - on the normal path the target result/error is applied to the original
+//     wrapper and the future completes;
+//   - if the actor exits while the call is still in flight, the drain boundary
+//     either lets the result be processed inside the drain window or completes
+//     the future with ErrReenterDrainAborted, so callers never wait forever.
 func (a *Runtime) ReenterCall(idOrSymbol, actorType, event string, rmw *msg.Wrapper) core.IFuture {
 	if rmw.Req.Header.OrgActorID == "" {
 		rmw.Req.Header.OrgActorID = a.Id
@@ -197,7 +314,26 @@ func (a *Runtime) ReenterCall(idOrSymbol, actorType, event string, rmw *msg.Wrap
 	rmw.Req.Header.PrevActorType = a.Ty
 
 	reenterFuture := NewFuture()
-	callFuture := NewFuture()
+
+	// Registration and the active-state check share the acceptance lock with
+	// Received and the final mailbox seal. A call started after the boundary
+	// is rejected immediately with a recognizable error.
+	a.acceptMu.RLock()
+	if atomic.LoadInt32(&a.state) != actorStateActive {
+		a.acceptMu.RUnlock()
+		reenterFuture.Complete(&msg.Wrapper{
+			Ctx: rmw.Ctx,
+			Err: fmt.Errorf("%w: actor %s", ErrActorMailboxClosed, a.Id),
+		})
+		return reenterFuture
+	}
+
+	slot := &reenterSlot{future: reenterFuture, rmw: rmw}
+	a.reenterMu.Lock()
+	a.reenterActive[slot] = struct{}{}
+	a.reenterMu.Unlock()
+	a.reenterInflight.Add(1)
+	a.acceptMu.RUnlock()
 
 	deadline, ok := rmw.Ctx.Deadline()
 	var timeout time.Duration
@@ -206,22 +342,21 @@ func (a *Runtime) ReenterCall(idOrSymbol, actorType, event string, rmw *msg.Wrap
 	} else {
 		timeout = 30 * time.Second
 	}
+	if timeout <= 0 {
+		timeout = time.Millisecond
+	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	callCtx, cancel := context.WithTimeout(context.Background(), timeout)
 
+	// Parent-context cancellation is routed through the same terminal delivery
+	// path as the call result so accounting and settlement stay centralized.
 	go func() {
 		select {
 		case <-rmw.Ctx.Done():
 			log.WarnF("[ReenterCall] Context canceled: %v", rmw.Ctx.Err())
 			cancel()
-
-			errWrapper := &msg.Wrapper{
-				Ctx: rmw.Ctx,
-				Err: rmw.Ctx.Err(),
-			}
-
-			reenterFuture.Complete(errWrapper)
-		case <-callFuture.done:
+			a.deliverReenterResult(slot, &msg.Wrapper{Ctx: rmw.Ctx, Err: rmw.Ctx.Err()})
+		case <-reenterFuture.done:
 		}
 	}()
 
@@ -230,148 +365,354 @@ func (a *Runtime) ReenterCall(idOrSymbol, actorType, event string, rmw *msg.Wrap
 		log.InfoF("[ReenterCall] Starting call to %s.%s", actorType, event)
 
 		swappedWrapper := msg.Swap(rmw)
-		//swappedWrapper.Ctx = ctx
 
 		err := a.Sys.Call(idOrSymbol, actorType, event, swappedWrapper)
 		if err != nil {
-			callFuture.Complete(&msg.Wrapper{
-				Ctx: ctx,
-				Err: err,
-			})
+			a.deliverReenterResult(slot, &msg.Wrapper{Ctx: callCtx, Err: err})
 			return
 		}
 
-		callFuture.Complete(swappedWrapper)
+		a.deliverReenterResult(slot, swappedWrapper)
 	}()
-
-	// 设置回调，将处理放入重入队列
-	callFuture.Then(func(ret *msg.Wrapper) {
-
-		reenterMsg := &reenterMessage{
-			action: func(mw *msg.Wrapper) error {
-
-				defer func() {
-					if r := recover(); r != nil {
-						log.ErrorF("panic in ReenterCall: %v", r)
-						rmw.Err = fmt.Errorf("panic in ReenterCall: %v", r)
-						reenterFuture.Complete(rmw)
-					}
-				}()
-
-				if mw.Err != nil {
-					rmw.Err = mw.Err
-					reenterFuture.Complete(rmw)
-					return mw.Err
-				}
-
-				rmw.Res = mw.Res
-				reenterFuture.Complete(rmw)
-				return nil
-			},
-			msg: ret,
-		}
-
-		a.reenterQueue.Push(reenterMsg)
-	})
 
 	return reenterFuture
 }
 
-func (a *Runtime) update() {
-	checkClose := func() {
-		timeout := time.After(10 * time.Second)
-		ticker := time.NewTicker(10 * time.Millisecond)
-		defer ticker.Stop()
-
-		for !a.q.Empty() || !a.reenterQueue.Empty() {
-			select {
-			case <-timeout:
-				log.WarnF("[braid.actor] %s force close due to timeout waiting for queue to empty remaining %v", a.Id, a.q.Count())
-				goto ForceClose
-			case <-ticker.C:
-				continue
-			}
-		}
-
-	ForceClose:
-		if atomic.CompareAndSwapInt32(&a.closed, 1, 2) {
-			log.InfoF("[braid.actor] %s closing channel", a.Id)
-			close(a.closeCh)
-		}
+// deliverReenterResult hands a terminal reenter outcome to the actor loop via
+// the internal reenterQueue. It is safe to call from the call/cancel goroutines.
+//
+// Exactly one terminal outcome per slot is enqueued (the call goroutine and
+// the context watcher may race). Once the mailbox is sealed the outcome is
+// applied directly to the future; the drain abort may already have completed
+// it, in which case Future.Complete is an idempotent no-op.
+func (a *Runtime) deliverReenterResult(slot *reenterSlot, mw *msg.Wrapper) {
+	if !slot.delivered.CompareAndSwap(false, true) {
+		return
 	}
+
+	a.acceptMu.RLock()
+	defer a.acceptMu.RUnlock()
+
+	if atomic.LoadInt32(&a.state) == actorStateStopped {
+		slot.future.Complete(mw)
+		return
+	}
+
+	reenterMsg := &reenterMessage{
+		slot: slot,
+		msg:  mw,
+		action: func(ret *msg.Wrapper) error {
+			defer func() {
+				if r := recover(); r != nil {
+					log.ErrorF("panic in ReenterCall: %v", r)
+					slot.rmw.Err = fmt.Errorf("panic in ReenterCall: %v", r)
+					slot.future.Complete(slot.rmw)
+				}
+			}()
+
+			if ret != nil && ret.Err != nil {
+				slot.rmw.Err = ret.Err
+				slot.future.Complete(slot.rmw)
+				return ret.Err
+			}
+
+			slot.rmw.Res = ret.Res
+			slot.future.Complete(slot.rmw)
+			return nil
+		},
+	}
+
+	a.reenterQueue.Push(reenterMsg)
+	a.signalDrain()
+}
+
+func (a *Runtime) signalDrain() {
+	select {
+	case a.drainWake <- struct{}{}:
+	default:
+	}
+}
+
+// update is the single actor message-processing goroutine.
+func (a *Runtime) update() {
+	defer close(a.loopDone)
 
 	for {
 		select {
 		case timerInfo := <-a.timerChan:
-			if atomic.LoadInt32(&a.closed) != 0 {
+			// Once shutdown has started, buffered timer firings must not run
+			// business logic.
+			if atomic.LoadInt32(&a.state) != actorStateActive {
 				continue
 			}
-			func() {
-				defer func() {
-					if r := recover(); r != nil {
-						a.recovery(r)
-					}
-				}()
+			a.executeTimer(timerInfo)
 
-				if err := timerInfo.Execute(); err != nil {
-					log.WarnF("actor %v timer callback error: %v", a.Id, err)
-				}
-			}()
 		case <-a.q.C:
-			msgInterface := a.q.Pop()
-
-			mw, ok := msgInterface.(*msg.Wrapper)
+			item := a.q.Pop()
+			mw, ok := item.(*msg.Wrapper)
 			if !ok {
-				log.WarnF("actor %v received non-Message type %v", a.Id, reflect.TypeOf(msgInterface))
+				log.WarnF("actor %v received non-Message type %v", a.Id, reflect.TypeOf(item))
 				continue
 			}
-
-			func() {
-				defer func() {
-					if r := recover(); r != nil {
-						a.recovery(r)
-					}
-
-					mw.GetWg().Done()
-				}()
-
-				if chain, ok := a.chains[mw.Req.Header.Event]; ok {
-					err := chain.Execute(mw)
-					if err != nil {
-						log.WarnF("actor %v event %v execute err %v", a.Id, mw.Req.Header.Event, err)
-					}
-				} else {
-					log.WarnF("actor %v No handlers for message type: %s", a.Id, mw.Req.Header.Event)
-				}
-			}()
+			a.handleMessage(mw)
 
 		case <-a.reenterQueue.C:
-			reenterMsgInterface := a.reenterQueue.Pop()
-			if reenterMsg, ok := reenterMsgInterface.(*reenterMessage); ok {
-				reenterMsg.action(reenterMsg.msg.(*msg.Wrapper))
-			}
+			item := a.reenterQueue.Pop()
+			a.handleReenterItem(item)
 
-		case <-a.shutdownCh:
-			if atomic.CompareAndSwapInt32(&a.closed, 0, 1) {
-				log.DebugF("[braid.actor] %s exiting check close %v", a.Id, atomic.LoadInt32(&a.closed))
-				go checkClose()
-			}
-		case <-a.closeCh:
-			log.DebugF("[braid.actor] %s exiting closed", a.Id)
+		case <-a.stopCh:
+			a.runDrain()
 			return
 		}
 	}
 }
 
-func (a *Runtime) Exit() {
-	log.DebugF("[braid.actor] %s exiting state %v remaining msg %v", a.Id, atomic.LoadInt32(&a.closed), a.q.Count())
-	close(a.shutdownCh) // 发送关闭信号
-	<-a.closeCh         // 等待所有消息处理完毕
+func (a *Runtime) executeTimer(timerInfo core.ITimer) {
+	func() {
+		defer func() {
+			if r := recover(); r != nil {
+				a.recovery(r)
+			}
+		}()
 
-	for t := range a.timers {
-		a.CancelTimer(t)
+		if err := timerInfo.Execute(); err != nil {
+			log.WarnF("actor %v timer callback error: %v", a.Id, err)
+		}
+	}()
+}
+
+func (a *Runtime) handleMessage(mw *msg.Wrapper) {
+	func() {
+		defer func() {
+			if r := recover(); r != nil {
+				a.recovery(r)
+			}
+
+			mw.GetWg().Done()
+		}()
+
+		if chain, ok := a.chains[mw.Req.Header.Event]; ok {
+			if err := chain.Execute(mw); err != nil {
+				log.WarnF("actor %v event %v execute err %v", a.Id, mw.Req.Header.Event, err)
+			}
+		} else {
+			log.WarnF("actor %v No handlers for message type: %s", a.Id, mw.Req.Header.Event)
+		}
+	}()
+}
+
+func (a *Runtime) handleReenterItem(item interface{}) {
+	reenterMsg, ok := item.(*reenterMessage)
+	if !ok {
+		log.WarnF("actor %v received non-reenter type %v", a.Id, reflect.TypeOf(item))
+		return
 	}
-	//a.timerWg.Wait()
+
+	func() {
+		defer func() {
+			if r := recover(); r != nil {
+				a.recovery(r)
+			}
+		}()
+
+		if reenterMsg.action != nil {
+			if mw, ok := reenterMsg.msg.(*msg.Wrapper); ok {
+				reenterMsg.action(mw)
+			} else {
+				log.WarnF("actor %v reenter message has unexpected payload type %T", a.Id, reenterMsg.msg)
+			}
+		}
+	}()
+
+	if reenterMsg.slot != nil {
+		a.reenterMu.Lock()
+		delete(a.reenterActive, reenterMsg.slot)
+		a.reenterMu.Unlock()
+		a.reenterInflight.Add(-1)
+		a.signalDrain()
+	}
+}
+
+// runDrain implements the bounded shutdown drain on the actor loop goroutine.
+//
+// It keeps consuming already-queued external messages and internal reenter
+// results until the mailboxes and in-flight reenter calls are quiescent, or the
+// drain window elapses. On timeout every still-pending reenter is completed
+// with ErrReenterDrainAborted so callers get a recognizable error instead of
+// hanging. The mailbox is then atomically sealed (stateStopped), after which no
+// producer can write to the actor's queues.
+func (a *Runtime) runDrain() {
+	window := a.DrainWindow
+	if window <= 0 {
+		window = defaultDrainWindow
+	}
+	deadline := time.NewTimer(window)
+	defer deadline.Stop()
+
+	forced := false
+
+	for {
+		// Consume everything currently buffered before evaluating the boundary.
+		a.pumpQueues()
+
+		if !forced && a.drainQuiescent() && a.sealMailbox(true) {
+			log.InfoF("[braid.actor] %s drain completed within window", a.Id)
+			return
+		}
+
+		if forced {
+			// Window elapsed: give every pending reenter a definitive error,
+			// flush racing results, and seal the mailbox.
+			a.abortPendingReenters(ErrReenterDrainAborted)
+			a.pumpQueues()
+			if a.queuesEmpty() && a.sealMailbox(false) {
+				log.WarnF("[braid.actor] %s drain window %v elapsed; pending reenter calls aborted", a.Id, window)
+				return
+			}
+
+			select {
+			case <-a.drainWake:
+			case <-time.After(5 * time.Millisecond):
+			}
+			continue
+		}
+
+		select {
+		case <-deadline.C:
+			forced = true
+		case <-a.drainWake:
+		}
+	}
+}
+
+// pumpQueues processes all items currently available in both mailboxes without
+// blocking. It must be called only from the actor loop goroutine.
+func (a *Runtime) pumpQueues() {
+	for {
+		progressed := false
+
+		select {
+		case <-a.q.C:
+			if item := a.q.Pop(); item != nil {
+				if mw, ok := item.(*msg.Wrapper); ok {
+					a.handleMessage(mw)
+				} else {
+					log.WarnF("actor %v received non-Message type %v", a.Id, reflect.TypeOf(item))
+				}
+				progressed = true
+			}
+		default:
+		}
+
+		select {
+		case <-a.reenterQueue.C:
+			if item := a.reenterQueue.Pop(); item != nil {
+				a.handleReenterItem(item)
+				progressed = true
+			}
+		default:
+		}
+
+		if !progressed {
+			return
+		}
+	}
+}
+
+func (a *Runtime) queuesEmpty() bool {
+	return a.q.Empty() && a.reenterQueue.Empty()
+}
+
+func (a *Runtime) drainQuiescent() bool {
+	return a.queuesEmpty() && a.reenterInflight.Load() == 0
+}
+
+// sealMailbox performs the linearized state transition to actorStateStopped.
+//
+// Holding acceptMu write lock across the emptiness check and the state store
+// excludes every producer's "check state -> enqueue" critical section, so once
+// sealed no message can land in a closed mailbox. When requireQuiescent is true
+// the seal also waits for all tracked reenter slots to settle.
+func (a *Runtime) sealMailbox(requireQuiescent bool) bool {
+	a.acceptMu.Lock()
+	defer a.acceptMu.Unlock()
+
+	if !a.queuesEmpty() {
+		return false
+	}
+	if requireQuiescent {
+		if a.reenterInflight.Load() != 0 {
+			return false
+		}
+		a.reenterMu.Lock()
+		active := len(a.reenterActive)
+		a.reenterMu.Unlock()
+		if active != 0 {
+			return false
+		}
+	}
+
+	atomic.StoreInt32(&a.state, actorStateStopped)
+	return true
+}
+
+// abortPendingReenters settles all reenter slots that have not yet been
+// processed by the loop with the given terminal error. It is called on the
+// actor loop goroutine, which is the same goroutine that removes slots in
+// handleReenterItem, so no slot can be processed concurrently.
+func (a *Runtime) abortPendingReenters(cause error) {
+	a.reenterMu.Lock()
+	pending := make([]*reenterSlot, 0, len(a.reenterActive))
+	for slot := range a.reenterActive {
+		pending = append(pending, slot)
+	}
+	a.reenterActive = make(map[*reenterSlot]struct{})
+	a.reenterMu.Unlock()
+
+	for _, slot := range pending {
+		errWrapper := &msg.Wrapper{Ctx: slot.rmw.Ctx, Err: cause}
+		slot.future.Complete(errWrapper)
+	}
+}
+
+// Exit signals the actor to stop and blocks until the message loop has finished
+// its bounded drain and all timer goroutines have exited.
+//
+// Exit is safe to call concurrently and repeatedly: the shutdown channels are
+// closed at most once and the timer teardown runs once.
+func (a *Runtime) Exit() {
+	a.exitOnce.Do(func() {
+		log.DebugF("[braid.actor] %s exiting state %v remaining msg %v reenter %v",
+			a.Id, atomic.LoadInt32(&a.state), a.q.Count(), a.reenterInflight.Load())
+
+		// The acceptance lock makes the transition to "stopping" linearize
+		// against any delivery already inside its enqueue critical section.
+		a.acceptMu.Lock()
+		atomic.StoreInt32(&a.state, actorStateStopping)
+		close(a.stopCh)
+		a.acceptMu.Unlock()
+	})
+
+	// Wait for the update loop to complete the drain and return.
+	<-a.loopDone
+
+	a.timerStopOnce.Do(func() {
+		a.timersMu.Lock()
+		timers := make([]core.ITimer, 0, len(a.timers))
+		for t := range a.timers {
+			timers = append(timers, t)
+		}
+		a.timersMu.Unlock()
+
+		for _, t := range timers {
+			a.CancelTimer(t)
+		}
+
+		// Wait for every timer producer goroutine to actually exit.
+		a.timerWg.Wait()
+		close(a.timersDone)
+	})
+	<-a.timersDone
 
 	log.InfoF("[braid.actor] %s has exited", a.Id)
 }

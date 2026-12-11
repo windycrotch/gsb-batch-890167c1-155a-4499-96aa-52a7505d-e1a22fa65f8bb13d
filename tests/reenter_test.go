@@ -3,6 +3,7 @@ package tests
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -42,8 +43,11 @@ func TestReenter(t *testing.T) {
 		err := nod.System().Call("mocka", "mocka", "reenter",
 			msg.NewBuilder(context.TODO()).Build())
 		assert.Nil(t, err)
-		time.Sleep(time.Second)
-		assert.Equal(t, int32(8), mock.RecenterCalcValue) // (2 + 2) * 2
+		// The result is applied asynchronously through the actor's reenter
+		// mailbox; poll instead of relying on a fixed sleep.
+		assert.Eventually(t, func() bool {
+			return atomic.LoadInt32(&mock.RecenterCalcValue) == 8
+		}, 3*time.Second, 50*time.Millisecond) // (2 + 2) * 2
 	})
 
 	t.Run("Timeout Case", func(t *testing.T) {
@@ -65,7 +69,11 @@ func TestReenter(t *testing.T) {
 		assert.Nil(t, err)
 
 		assert.Nil(t, err)
-		time.Sleep(time.Second)
-		assert.Equal(t, int32(18), mock.RecenterCalcValue) // ((2 + 2) * 2) + 10
+		// The preceding Timeout Case leaves mockb's slow handler occupying its
+		// single loop for a few seconds, so the chain result may be queued
+		// behind it. Poll for the chained callbacks instead of a fixed sleep.
+		assert.Eventually(t, func() bool {
+			return atomic.LoadInt32(&mock.RecenterCalcValue) == 18
+		}, 6*time.Second, 50*time.Millisecond) // ((2 + 2) * 2) + 10
 	})
 }

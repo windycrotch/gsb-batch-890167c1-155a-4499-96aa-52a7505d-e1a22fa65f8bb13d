@@ -38,6 +38,10 @@ type NormalSystem struct {
 
 	trac tracer.ITracer
 
+	// acceptorExitOnce makes a repeated System.Exit close the gRPC acceptor
+	// at most once (grpc GracefulStop/Stop is not guaranteed idempotent).
+	acceptorExitOnce sync.Once
+
 	sync.RWMutex
 }
 
@@ -467,18 +471,31 @@ func (sys *NormalSystem) FindActor(ctx context.Context, id string) (core.IActor,
 func (sys *NormalSystem) Exit(wait *sync.WaitGroup) {
 	if sys.nodePort != 0 {
 		wait.Add(1)
-		if sys.acceptor != nil {
-			sys.acceptor.Exit()
-			log.InfoF("braid.system acceptor exit")
-		}
+		sys.acceptorExitOnce.Do(func() {
+			if sys.acceptor != nil {
+				sys.acceptor.Exit()
+				log.InfoF("braid.system acceptor exit")
+			}
+		})
 		wait.Done()
 	}
 
+	// Snapshot the actor set under the read lock so concurrent Unregister
+	// (which deletes from actoridmap) cannot race with map iteration here.
+	sys.RLock()
+	actors := make([]core.IActor, 0, len(sys.actoridmap))
 	for _, actor := range sys.actoridmap {
+		actors = append(actors, actor)
+	}
+	sys.RUnlock()
+
+	for _, actor := range actors {
 		wait.Add(1)
 
 		go func(a core.IActor) {
 			defer wait.Done()
+			// Actor.Exit is idempotent and safe under concurrent/repeated
+			// calls, so an actor also removed via Unregister cannot panic here.
 			a.Exit()
 			log.InfoF("braid.system actor exit %v", a.ID())
 		}(actor)
