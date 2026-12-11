@@ -1,0 +1,166 @@
+{
+  "suite": "equal-http-replay-v1",
+  "measured_at_utc": "2026-11-04T19:01:49.431711+00:00",
+  "method": "2000 unique GET requests per fresh server; 16 keep-alive clients; startup/import excluded; rotating candidate order",
+  "platform": "Windows-11-10.0.28020-SP0",
+  "machine": "AMD64",
+  "processor": "AMD64 Family 25 Model 33 Stepping 0, AuthenticAMD",
+  "logical_cpus": 32,
+  "python": "3.12.16",
+  "requests_per_run": 2000,
+  "concurrency": 16,
+  "results": [
+    {
+      "candidate": "equal",
+      "version": "EQUAL 0.2.0",
+      "runs": 9,
+      "median_ms": 269.472,
+      "p95_ms": 277.14,
+      "min_ms": 265.355,
+      "max_ms": 277.14,
+      "median_requests_per_second": 7421.913,
+      "median_working_set_bytes": 15282176,
+      "samples": [
+        {
+          "run": 1,
+          "wall_ms": 277.14,
+          "requests": 2000,
+          "requests_per_second": 7216.58,
+          "working_set_bytes": 15462400
+        },
+        {
+          "run": 2,
+          "wall_ms": 268.53,
+          "requests": 2000,
+          "requests_per_second": 7447.946,
+          "working_set_bytes": 15507456
+        },
+        {
+          "run": 3,
+          "wall_ms": 268.116,
+          "requests": 2000,
+          "requests_per_second": 7459.45,
+          "working_set_bytes": 15011840
+        },
+        {
+          "run": 4,
+          "wall_ms": 265.586,
+          "requests": 2000,
+          "requests_per_second": 7530.517,
+          "working_set_bytes": 15466496
+        },
+        {
+          "run": 5,
+          "wall_ms": 269.472,
+          "requests": 2000,
+          "requests_per_second": 7421.913,
+          "working_set_bytes": 14929920
+        },
+        {
+          "run": 6,
+          "wall_ms": 276.346,
+          "requests": 2000,
+          "requests_per_second": 7237.299,
+          "working_set_bytes": 15474688
+        },
+        {
+          "run": 7,
+          "wall_ms": 271.063,
+          "requests": 2000,
+          "requests_per_second": 7378.359,
+          "working_set_bytes": 15282176
+        },
+        {
+          "run": 8,
+          "wall_ms": 265.355,
+          "requests": 2000,
+          "requests_per_second": 7537.079,
+          "working_set_bytes": 15118336
+        },
+        {
+          "run": 9,
+          "wall_ms": 274.325,
+          "requests": 2000,
+          "requests_per_second": 7290.625,
+          "working_set_bytes": 14909440
+        }
+      ]
+    },
+    {
+      "candidate": "hoverfly",
+      "version": "v1.12.17",
+      "runs": 9,
+      "median_ms": 551.879,
+      "p95_ms": 559.947,
+      "min_ms": 531.573,
+      "max_ms": 559.947,
+      "median_requests_per_second": 3623.984,
+      "median_working_set_bytes": 33538048,
+      "samples": [
+        {
+          "run": 1,
+          "wall_ms": 559.947,
+          "requests": 2000,
+          "requests_per_second": 3571.763,
+          "working_set_bytes": 33153024
+        },
+        {
+          "run": 2,
+          "wall_ms": 555.743,
+          "requests": 2000,
+          "requests_per_second": 3598.786,
+          "working_set_bytes": 34045952
+        },
+        {
+          "run": 3,
+          "wall_ms": 532.603,
+          "requests": 2000,
+          "requests_per_second": 3755.143,
+          "working_set_bytes": 34082816
+        },
+        {
+          "run": 4,
+          "wall_ms": 531.573,
+          "requests": 2000,
+          "requests_per_second": 3762.418,
+          "working_set_bytes": 33525760
+        },
+        {
+          "run": 5,
+          "wall_ms": 553.415,
+          "requests": 2000,
+          "requests_per_second": 3613.926,
+          "working_set_bytes": 32280576
+        },
+        {
+          "run": 6,
+          "wall_ms": 536.045,
+          "requests": 2000,
+          "requests_per_second": 3731.03,
+          "working_set_bytes": 34537472
+        },
+        {
+          "run": 7,
+          "wall_ms": 551.879,
+          "requests": 2000,
+          "requests_per_second": 3623.984,
+          "working_set_bytes": 33787904
+        },
+        {
+          "run": 8,
+          "wall_ms": 555.802,
+          "requests": 2000,
+          "requests_per_second": 3598.405,
+          "working_set_bytes": 33243136
+        },
+        {
+          "run": 9,
+          "wall_ms": 536.477,
+          "requests": 2000,
+          "requests_per_second": 3728.024,
+          "working_set_bytes": 33538048
+        }
+      ]
+    }
+  ]
+}

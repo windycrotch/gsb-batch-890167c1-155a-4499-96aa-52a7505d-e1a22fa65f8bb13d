@@ -1,0 +1,148 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="EQUAL turns real API traffic into a local server, an OpenAPI file, and deterministic offline tests. One tiny binary, any language, MIT.">
+  <meta name="theme-color" content="#101713">
+  <title>EQUAL — Any API, running on your machine</title>
+  <link rel="icon" type="image/svg+xml" href="./assets/logo.svg">
+</head>
+<body>
+  <header class="topbar">
+    <a class="brand" href="#top" aria-label="EQUAL home"><img src="./assets/logo.svg" alt="" width="36" height="36"><span>EQUAL</span></a>
+    <nav class="nav" aria-label="Main navigation">
+      <a href="#features" data-i18n="nav.features">What you get</a>
+      <a href="#how" data-i18n="nav.how">How it works</a>
+      <a href="#benchmarks" data-i18n="nav.benchmarks">Benchmarks</a>
+    </nav>
+    <div class="header-actions">
+      <a class="github-icon" href="https://github.com/Balanov/equal" aria-label="EQUAL on GitHub"><svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M12 .3C5.4.3 0 5.7 0 12.3c0 5.3 3.4 9.8 8.2 11.4.6.1.8-.3.8-.6v-2c-3.3.7-4-1.6-4-1.6-.5-1.4-1.3-1.8-1.3-1.8-1.1-.7.1-.7.1-.7 1.2.1 1.8 1.2 1.8 1.2 1.1 1.8 2.8 1.3 3.5 1 .1-.8.4-1.3.8-1.6-2.7-.3-5.5-1.3-5.5-5.9 0-1.3.5-2.4 1.2-3.2-.1-.3-.5-1.5.1-3.2 0 0 1-.3 3.3 1.2a11.5 11.5 0 0 1 6 0c2.3-1.5 3.3-1.2 3.3-1.2.6 1.7.2 2.9.1 3.2.8.8 1.2 1.9 1.2 3.2 0 4.6-2.8 5.6-5.5 5.9.4.4.8 1.1.8 2.2v5.1c0 .3.2.7.8.6 4.8-1.6 8.2-6.1 8.2-11.4C24 5.7 18.6.3 12 .3Z"/></svg></a>
+      <div class="language" aria-label="Language"><button type="button" data-lang="en" aria-pressed="true">EN</button><button type="button" data-lang="ru" aria-pressed="false">RU</button></div>
+      <a class="header-download" href="https://github.com/Balanov/equal/releases/latest" data-i18n="nav.download">Download</a>
+    </div>
+  </header>
+
+  <main>
+    <section class="hero" id="top">
+      <div class="hero-copy">
+        <div class="oss-pill"><span></span><span data-i18n="hero.badge">Free and open source · MIT</span></div>
+        <h1 data-i18n="hero.title">Any API, running on your machine.</h1>
+        <p class="hero-lead" data-i18n="hero.lead">Record your app's requests once. EQUAL turns them into a local server and an OpenAPI file, so you can build and test without the network, credentials, or rate limits.</p>
+        <div class="hero-actions"><a class="button button-primary" id="download-main" href="https://github.com/Balanov/equal/releases/latest"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m0 0 5-5m-5 5-5-5M5 17v3h14v-3" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg><span data-i18n="hero.download">Download EQUAL</span></a><a class="button button-secondary" href="#how" data-i18n="hero.how">See how it works</a></div>
+        <div class="release-meta"><span data-i18n="hero.meta">v0.2.0 · Windows, macOS, Linux · 7.4 MB</span><a href="https://github.com/Balanov/equal/releases/latest" data-i18n="hero.platforms">All platforms</a></div>
+        <a class="repo-stats" href="https://github.com/Balanov/equal" aria-label="EQUAL GitHub repository"><svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M12 .3C5.4.3 0 5.7 0 12.3c0 5.3 3.4 9.8 8.2 11.4.6.1.8-.3.8-.6v-2c-3.3.7-4-1.6-4-1.6-.5-1.4-1.3-1.8-1.3-1.8-1.1-.7.1-.7.1-.7 1.2.1 1.8 1.2 1.8 1.2 1.1 1.8 2.8 1.3 3.5 1 .1-.8.4-1.3.8-1.6-2.7-.3-5.5-1.3-5.5-5.9 0-1.3.5-2.4 1.2-3.2-.1-.3-.5-1.5.1-3.2 0 0 1-.3 3.3 1.2a11.5 11.5 0 0 1 6 0c2.3-1.5 3.3-1.2 3.3-1.2.6 1.7.2 2.9.1 3.2.8.8 1.2 1.9 1.2 3.2 0 4.6-2.8 5.6-5.5 5.9.4.4.8 1.1.8 2.2v5.1c0 .3.2.7.8.6 4.8-1.6 8.2-6.1 8.2-11.4C24 5.7 18.6.3 12 .3Z"/></svg><span>Balanov/equal</span><strong>★ <span id="gh-stars">—</span></strong><strong>⑂ <span id="gh-forks">—</span></strong></a>
+      </div>
+
+      <div class="sandbox" id="sandbox" data-step="0">
+        <div class="sandbox-top"><span class="sandbox-title"><i></i><span data-i18n="demo.title">Interactive local sandbox</span></span><span class="network-state" id="network-state">ONLINE</span></div>
+        <div class="request-row"><span data-i18n="demo.app">YOUR APP</span><code>POST /v1/orders</code><span class="request-pulse" aria-hidden="true"></span></div>
+        <div class="response-panel" aria-live="polite">
+          <div class="response-meta"><strong id="demo-status">200 OK</strong><span id="demo-source">api.example.com</span></div>
+          <pre id="demo-response">{
+  "order_id": 1042,
+  "status": "paid",
+  "total": 1490
+}</pre>
+        </div>
+        <div class="demo-files">
+          <a class="demo-file" id="cassette-file" href="./examples/cassette.jsonl"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 2h8l4 4v16H6zM14 2v5h5" fill="none" stroke="currentColor" stroke-width="1.6"/></svg><span>cassette.jsonl<small id="cassette-note" data-i18n="demo.notCreated">not created yet</small></span></a>
+          <a class="demo-file" id="openapi-file" href="./examples/openapi.json"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 2h8l4 4v16H6zM14 2v5h5" fill="none" stroke="currentColor" stroke-width="1.6"/></svg><span>openapi.json<small id="openapi-note" data-i18n="demo.notCreated">not created yet</small></span></a>
+        </div>
+        <p class="demo-explanation" id="demo-explanation">This response came from the real provider. Save it before the next sandbox outage.</p>
+        <button class="demo-action" id="demo-action" type="button"><span id="demo-action-label">Save this response for offline</span><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m9 5 7 7-7 7" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+        <span class="demo-note" data-i18n="demo.note">Interactive model with a synthetic response, not a live charge.</span>
+      </div>
+    </section>
+
+    <section class="artifacts section" id="features">
+      <div class="section-intro"><h2 data-i18n="artifacts.title">Not another mock you have to write by hand.</h2><p data-i18n="artifacts.lead">Use your application normally. EQUAL turns the observed traffic into files and running infrastructure you can keep.</p></div>
+      <div class="artifact-grid">
+        <article class="artifact artifact-server"><div class="artifact-icon"><span></span><span></span><span></span></div><h3 data-i18n="artifacts.server.title">A server on localhost</h3><p data-i18n="artifacts.server.body">Point your existing SDK to 127.0.0.1. The recorded answers come back even when the provider is down.</p><code>equal replay</code></article>
+        <article class="artifact artifact-spec"><div class="file-braces">{ }</div><h3>OpenAPI 3.1</h3><p data-i18n="artifacts.spec.body">Import observed endpoints, schemas, and examples into Postman, Prism, documentation, or an SDK generator.</p><a href="./examples/openapi.json" data-i18n="artifacts.spec.link">See a real generated file</a></article>
+        <article class="artifact artifact-tests"><div class="test-mark">✓</div><h3 data-i18n="artifacts.tests.title">Repeatable offline tests</h3><p data-i18n="artifacts.tests.body">Run the same requests on every build without a test account, changing data, or a surprise bill from the provider.</p><code>equal verify</code></article>
+      </div>
+    </section>
+
+    <section class="use-cases section">
+      <div class="use-cases-title"><h2 data-i18n="uses.title">Where it saves your day.</h2></div>
+      <div class="use-case-list">
+        <article><h3 data-i18n="uses.ci.title">CI stops calling fragile sandboxes</h3><p data-i18n="uses.ci.body">Your tests exercise the same HTTP behavior every time. No provider downtime, rate limit, or changed fixture data decides whether your build passes.</p></article>
+        <article><h3 data-i18n="uses.offline.title">The laptop works when the network does not</h3><p data-i18n="uses.offline.body">Develop on a plane, behind a restrictive network, or during an outage. Your application still sees ordinary HTTP responses.</p></article>
+        <article><h3 data-i18n="uses.team.title">One recording works for the whole team</h3><p data-i18n="uses.team.body">Python, Node, Go, mobile, and CI can share the same reviewed file instead of maintaining separate recorders and fixtures in every language.</p></article>
+        <article><h3 data-i18n="uses.replacement.title">A replacement can be checked against reality</h3><p data-i18n="uses.replacement.body">When you rewrite a provider or build an open alternative, EQUAL can replay the original requests against it and show exact response differences.</p></article>
+      </div>
+    </section>
+
+    <section class="how section" id="how">
+      <div class="how-copy"><span class="section-chip" data-i18n="how.chip">90 seconds</span><h2 data-i18n="how.title">From live traffic to local development.</h2><p data-i18n="how.body">No plugin for your programming language. No configuration service. Only a base URL you can point at EQUAL.</p><a class="arrow-link" href="https://github.com/Balanov/equal#start-in-90-seconds" data-i18n="how.docs">Read the full quick start</a></div>
+      <div class="workflow-code">
+        <div class="code-step"><div class="code-step-head"><span data-i18n="how.record">Record once</span><code>account.jsonl</code></div><pre>equal record \
+  --target https://api.example.com \
+  --cassette account.jsonl</pre><small data-i18n="how.recordNote">Use your app normally, then stop the recorder.</small></div>
+        <div class="code-step"><div class="code-step-head"><span data-i18n="how.replay">Work locally</span><code>127.0.0.1:8080</code></div><pre>equal replay --cassette account.jsonl</pre><small data-i18n="how.replayNote">The provider is no longer involved.</small></div>
+        <div class="code-step"><div class="code-step-head"><span data-i18n="how.export">Export OpenAPI</span><code>openapi.json</code></div><pre>equal export \
+  --cassette account.jsonl \
+  --out openapi.json</pre><small data-i18n="how.exportNote">Keep it, share it, or import it into your tools.</small></div>
+      </div>
+    </section>
+
+    <section class="openapi-section section" id="openapi">
+      <div class="openapi-copy"><h2 data-i18n="openapi.title">Your recording is already an API specification.</h2><p data-i18n="openapi.body">EQUAL infers paths, parameters, JSON schemas, examples, and response codes from what actually happened. Every operation links back to the recorded interaction.</p><ul><li data-i18n="openapi.point1">OpenAPI 3.1 JSON, validated independently</li><li data-i18n="openapi.point2">Redacted examples stay redacted</li><li data-i18n="openapi.point3">Observed coverage is stated honestly</li></ul><a class="arrow-link" href="./examples/openapi.json" data-i18n="openapi.download">Download the example specification</a></div>
+      <div class="spec-window"><div class="spec-top"><span>openapi.json</span><span class="valid-badge">✓ OpenAPI 3.1 · valid</span><button type="button" class="copy-spec" data-copy-target="#spec-code" data-i18n="copy">Copy</button></div><pre id="spec-code">{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Account API",
+    "version": "1.0.0"
+  },
+  "paths": {
+    "/v1/users/{id}": {
+      "get": {
+        "responses": {
+          "200": {
+            "description": "Observed response"
+          }
+        }
+      }
+    }
+  }
+}</pre></div>
+    </section>
+
+    <section class="benchmarks section" id="benchmarks">
+      <div class="section-intro"><h2 data-i18n="bench.title">Small enough to live in every repo.</h2><p data-i18n="bench.lead">A static binary, no runtime, and measured local replay. The numbers below come from EQUAL 0.2.0 and Hoverfly 1.12.17 on the same Windows machine.</p></div>
+      <div class="metric-grid">
+        <article><strong id="metric-replay">2.05×</strong><span data-i18n="bench.replay">faster replay batch</span><small id="metric-replay-detail">269.472 ms vs 551.879 ms</small></article>
+        <article><strong id="metric-startup">4.42×</strong><span data-i18n="bench.startup">faster process launch</span><small id="metric-startup-detail">9.050 ms vs 39.984 ms</small></article>
+        <article><strong id="metric-memory">2.19×</strong><span data-i18n="bench.memory">less working memory</span><small id="metric-memory-detail">14.57 MiB vs 31.98 MiB</small></article>
+      </div>
+      <details class="benchmark-details"><summary data-i18n="bench.details">See the method and raw measurements</summary><p data-i18n="bench.method">Nine fresh-server batches per candidate. Each batch replays 2,000 unique GETs through 16 keep-alive clients. Startup and fixture import are excluded. Candidate order rotates. Working memory is sampled after loading 2,000 interactions, not at peak.</p><p class="benchmark-warning" data-i18n="bench.warning">This is an exact-path replay comparison, not a universal ranking. Hoverfly offers a broader simulation and matching feature set.</p><div class="evidence-links"><a href="./results/windows-amd64-replay.json" data-i18n="bench.replayRaw">Replay JSON</a><a href="./results/windows-amd64-startup.json" data-i18n="bench.startupRaw">Startup JSON</a><a href="https://github.com/Balanov/equal/blob/main/bench/README.md" data-i18n="bench.reproduce">Reproduce it</a></div></details>
+      <div class="proof-line"><span data-i18n="bench.proof">22 end-to-end checks passed · OpenAPI example independently validated</span><a href="./results/windows-amd64-proof.json" data-i18n="bench.proofRaw">Proof report</a></div>
+    </section>
+
+    <section class="faq section" id="faq">
+      <div class="section-intro"><h2 data-i18n="faq.title">Questions, answered plainly.</h2></div>
+      <div class="faq-list">
+        <details><summary data-i18n="faq.change.q">Do I have to rewrite my application?</summary><p data-i18n="faq.change.a">No. Your SDK or HTTP client only needs a configurable base URL. Point it at EQUAL while recording or replaying, then point it back at the real provider when you are done.</p></details>
+        <details><summary data-i18n="faq.keys.q">Do I still need API keys after recording?</summary><p data-i18n="faq.keys.a">Not for ordinary replay. EQUAL redacts common credential fields before storing the cassette and can match later requests after redaction. Review every file yourself: no automatic redactor can recognize every secret in every format.</p></details>
+        <details><summary data-i18n="faq.openapi.q">Is the generated OpenAPI a complete description of the provider?</summary><p data-i18n="faq.openapi.a">No. It is a valid OpenAPI 3.1 document built from observed traffic. Unrecorded endpoints and fields are absent. It is a useful draft and test artifact, not an authoritative provider contract.</p></details>
+        <details><summary data-i18n="faq.protocol.q">Does it work with WebSockets, SSE, or any network protocol?</summary><p data-i18n="faq.protocol.a">Version 0.2.0 handles ordinary buffered HTTP request-response traffic. WebSocket sessions, SSE streams, and non-HTTP protocols are outside the current boundary.</p></details>
+        <details><summary data-i18n="faq.production.q">Can I deploy it as a production gateway?</summary><p data-i18n="faq.production.a">No. EQUAL is deliberately a development and testing tool. It does not provide production authentication, tenant isolation, streaming, or rate limiting.</p></details>
+      </div>
+    </section>
+
+    <section class="final-cta section"><div><h2 data-i18n="final.title">Record once. Keep building.</h2><p data-i18n="final.body">Free under MIT. Fork it, change it, ship it.</p></div><div class="final-actions"><a class="button button-primary" href="https://github.com/Balanov/equal/releases/latest" data-i18n="final.download">Download v0.2.0</a><button class="install-command" type="button" data-copy-target="#install-command"><code id="install-command">go install github.com/Balanov/equal/cmd/equal@latest</code><span data-i18n="copy">Copy</span></button></div></section>
+
+    <section class="citation-wrap"><details class="citation"><summary><span data-i18n="citation">Cite this work — BibTeX</span><span>+</span></summary><div class="citation-body"><pre id="citation-code">@misc{balanov2026equal,
+  title        = {EQUAL: Turn Real API Traffic into a Local Sandbox and OpenAPI},
+  author       = {Balanov, Anton},
+  year         = {2026},
+  howpublished = {\url{https://github.com/Balanov/equal}},
+  url          = {https://balanov.pro/equal/}
+}</pre><button type="button" class="button button-secondary" data-copy-target="#citation-code" data-i18n="copy">Copy</button></div></details></section>
+  </main>
+
+  <footer class="footer"><a class="brand" href="#top"><img src="./assets/logo.svg" alt="" width="30" height="30"><span>EQUAL</span></a><span data-i18n="footer.made">Built by Anton Balanov · MIT</span><div><a href="https://balanov.pro/all/">balanov.pro</a><a href="https://github.com/Balanov/equal">GitHub</a><a href="https://github.com/Balanov/equal/blob/main/LICENSE" data-i18n="footer.license">License</a></div></footer>
+  <script type="module" src="./src/main.js"></script>
+</body>
+</html>
