@@ -140,13 +140,13 @@ func serve(conn net.Conn, mgr *session.Manager, svc *game.Service, key *rsa.Priv
 // 单独限制写入，避免客户端停止读取时占住会话；测试可缩短空闲期限。
 func serveWithIdleTimeout(conn net.Conn, mgr *session.Manager, svc *game.Service, key *rsa.PrivateKey, maxPayload int, idle time.Duration) {
 	defer conn.Close()
-	s, err := mgr.New(conn.RemoteAddr().String())
-	if err != nil {
-		return
-	}
-	defer mgr.Remove(s.ID)
+	binding := session.NewBinding(mgr, conn.RemoteAddr().String())
+	// 名额在 connect_server 阶段才占用；这里释放保证任何退出路径（空闲超时、
+	// 写失败、客户端断开、拒绝关闭）都回收名额。
+	defer binding.Close()
 	_ = conn.SetReadDeadline(time.Now().Add(idle))
-	g := newGate(maxPayload, func(format string, v ...any) { log.Printf("连接 %s "+format, append([]any{s.ID}, v...)...) })
+	g := newGate(maxPayload, func(format string, v ...any) { log.Printf("连接 "+format, append([]any{binding.ID()}, v...)...) })
+	g.setSessions(binding)
 	biz := game.NewConnection()
 	defer svc.Detach(biz)
 	var mu sync.Mutex
@@ -159,7 +159,7 @@ func serveWithIdleTimeout(conn net.Conn, mgr *session.Manager, svc *game.Service
 		for _, f := range frames {
 			wire, encErr := mobileproto.Encode(f, maxPayload)
 			if encErr != nil {
-				log.Printf("连接 %s 编码失败: %v", s.ID, encErr)
+				log.Printf("连接 %s 编码失败: %v", binding.ID(), encErr)
 				return false
 			}
 			g.mu.Lock()
@@ -177,6 +177,25 @@ func serveWithIdleTimeout(conn net.Conn, mgr *session.Manager, svc *game.Service
 		}
 		return true
 	}
+	// 被另一条连接顶掉（同账号重连或重复登入）时，写出踢人提示后主动退出，
+	// 让新连接独占该角色；不能静默关闭。
+	go func() {
+		select {
+		case <-binding.Closed():
+			return
+		case reason := <-binding.Evicted():
+			log.Printf("连接 %s 会话被顶掉: %s", binding.ID(), reason)
+			// 仅当本连接已创建 Avatar 实体时才推 on_kick_avatar；
+			// 否则客户端尚无对应实体，直接关闭即可。
+			g.mu.Lock()
+			hasAvatar := g.avatarReady
+			g.mu.Unlock()
+			if hasAvatar {
+				_ = writeFrames(g.encodePushes([]game.Push{game.Kick(biz, 1, "账号在别处登录")}))
+			}
+			_ = conn.Close()
+		}
+	}()
 	clockCtx, stopClock := context.WithCancel(context.Background())
 	defer stopClock()
 	go func() {
@@ -191,7 +210,7 @@ func serveWithIdleTimeout(conn net.Conn, mgr *session.Manager, svc *game.Service
 				pushes, err := svc.Tick(ctx, biz)
 				cancel()
 				if err != nil {
-					log.Printf("连接 %s 战斗时钟失败: %v", s.ID, err)
+					log.Printf("连接 %s 战斗时钟失败: %v", binding.ID(), err)
 					continue
 				}
 				if len(pushes) > 0 && !writeFrames(g.encodePushes(pushes)) {
@@ -225,12 +244,18 @@ func serveWithIdleTimeout(conn net.Conn, mgr *session.Manager, svc *game.Service
 			buf = buf[used:]
 			// 完整帧到达才续期，半帧慢速传输不能无限延长连接。
 			_ = conn.SetReadDeadline(time.Now().Add(idle))
+			binding.Touched()
 			if !writeFrames(g.handleFrame(svc, biz, key, f)) {
+				return
+			}
+			// 容量拒绝等终止性回包已写出：立刻关闭，不继续等待客户端上行。
+			if g.shouldClose() {
+				log.Printf("连接 %s 写出明确拒绝后关闭", binding.ID())
 				return
 			}
 		}
 		if err != nil {
-			log.Printf("连接 %s 读取结束: %v", s.ID, err)
+			log.Printf("连接 %s 读取结束: %v", binding.ID(), err)
 			return
 		}
 	}

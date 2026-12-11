@@ -27,6 +27,8 @@ const (
 	RetHostnumEmpty = 9011
 	// 9012 复用客户端 error_code.RET_LOGIN_ACCOUNT_ERROR（out/login-constants.txt）。
 	RetAccountError = 9012
+	// 9014 复用客户端 error_code.RET_LOGIN_SERVER_BUSY：容量已满时明确告知稍后再试。
+	RetServerBusy = 9014
 )
 
 // 账号边界错误语义：登录与注册分离（AUDIT-2026-10-05 P0），
@@ -1001,6 +1003,12 @@ func Kick(c *Connection, kickType int, reason string) Push {
 	defer c.mu.Unlock()
 	c.phase = Closed
 	return push("Avatar", "on_kick_avatar", kickType, reason)
+}
+
+// LoginRejected 构造登录拒绝推送（Account.login_result，ret_code+原因+conn_type）。
+// 容量拒绝等终止性失败要主动告知客户端，不能只断开连接。
+func LoginRejected(code int, reason string) Push {
+	return push("Account", "login_result", code, reason, 0)
 }
 
 // NewAvatarOID 生成 12 字节 bson ObjectId 兼容 id（gate 契约）。

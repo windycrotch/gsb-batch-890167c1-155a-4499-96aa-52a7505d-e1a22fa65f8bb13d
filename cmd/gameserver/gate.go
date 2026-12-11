@@ -28,6 +28,7 @@ import (
 
 	"hs-server/internal/game"
 	"hs-server/internal/mobileproto"
+	"hs-server/internal/session"
 )
 
 // gate 是单条 TCP 连接的传输状态；RC4 在 session_key 后启用。
@@ -41,6 +42,10 @@ type gate struct {
 	avatarProps map[string]any
 	maxPayload  int
 	logf        func(string, ...any)
+	// sessions 在 connect_server 阶段原子占用会话名额并约束角色唯一持有；
+	// closeAfterWrite 表示已写出明确拒绝帧，传输层应关闭连接。
+	sessions        *session.Binding
+	closeAfterWrite bool
 }
 
 func newGate(maxPayload int, logf func(string, ...any)) *gate {
@@ -50,6 +55,35 @@ func newGate(maxPayload int, logf func(string, ...any)) *gate {
 		accountID:  entityID(1),
 		avatarID:   entityID(2),
 	}
+}
+
+// setSessions 注入会话名额管理器；未注入时（纯协议回归）跳过容量约束。
+func (g *gate) setSessions(b *session.Binding) {
+	g.mu.Lock()
+	g.sessions = b
+	g.mu.Unlock()
+}
+
+// shouldClose 返回已写出拒绝帧、需要关闭连接。
+func (g *gate) shouldClose() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.closeAfterWrite
+}
+
+// ensureCapacity 占用会话名额；未注入管理器时放行（纯协议回归）。
+// avatarKey 非空时同时把角色归属转到本会话，并顶掉此前持有该角色的连接。
+func (g *gate) ensureCapacity(avatarKey string) (bool, error) {
+	g.mu.Lock()
+	binding := g.sessions
+	g.mu.Unlock()
+	if binding == nil {
+		return false, nil
+	}
+	if _, err := binding.Ensure(avatarKey); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 // entityID 生成 12 字节 bson ObjectId 兼容 id（客户端 IdManager.bytes2id=ObjectId(bytes) 要求 12B）。
@@ -131,25 +165,41 @@ func (g *gate) handleFrame(svc *game.Service, conn *game.Connection, key *rsa.Pr
 		}
 		g.logf("connect_server type=%d device=%q", req.Type, req.DeviceID)
 		if req.Type == 1 {
+			// 先校验重连凭据，再顶掉旧会话：伪造/过期凭据绝不能把该角色的
+			// 正常在线连接踢下线。Resume 成功后，Claim 才会原子接管该角色并把
+			// 旧持有者从名额中释放，因此同一角色重连不会因旧连接占着名额被拒。
 			ctx, cancel := context.WithTimeout(context.Background(), requestTimeout)
 			defer cancel()
 			avatar, replay, err := svc.Resume(ctx, conn, req.EntityID, string(req.DeviceID), req.AuthMsg)
 			if err != nil {
 				g.logf("重连拒绝: %v", err)
-				return []mobileproto.Frame{{Command: mobileproto.CmdConnectReply, Payload: mobileproto.EncodeConnectReply(3, nil)}}
+				return []mobileproto.Frame{{Command: mobileproto.CmdConnectReply, Payload: mobileproto.EncodeConnectReply(mobileproto.ConnectReplyReconnectFailed, nil)}}
+			}
+			if _, err := g.ensureCapacity(string(avatar.OID)); err != nil {
+				g.logf("重连容量拒绝: %v", err)
+				g.closeAfterWrite = true
+				return []mobileproto.Frame{{Command: mobileproto.CmdConnectReply,
+					Payload: mobileproto.EncodeConnectReplyMessage(mobileproto.ConnectReplyServerFull, nil, "服务器连接已满，请稍后重试")}}
 			}
 			g.avatarID, g.avatarInfo, g.avatarReady = avatar.OID, avatar.Info, true
 			g.logf("重连恢复原 Avatar 成功 id=%x", avatar.OID)
 			// _deal_reconnect_reply 会重设原 Avatar 的 server_proxy；不要重建实体或播放离场视频。
 			// connect_reply(2) 与战斗阶段重放跳转必须整批写出（RC4 流顺序）。
-			frames := []mobileproto.Frame{{Command: mobileproto.CmdConnectReply, Payload: mobileproto.EncodeConnectReply(2, avatar.OID)}}
+			frames := []mobileproto.Frame{{Command: mobileproto.CmdConnectReply, Payload: mobileproto.EncodeConnectReply(mobileproto.ConnectReplyReconnected, avatar.OID)}}
 			return append(frames, g.encodePushes(replay)...)
 		}
 		if req.Type != 0 || conn.Phase() != game.Connected {
-			return []mobileproto.Frame{{Command: mobileproto.CmdConnectReply, Payload: mobileproto.EncodeConnectReply(4, nil)}}
+			return []mobileproto.Frame{{Command: mobileproto.CmdConnectReply, Payload: mobileproto.EncodeConnectReply(mobileproto.ConnectReplyInvalid, nil)}}
+		}
+		// 新连接在此原子占用名额；容量已满时回明确的 connect_reply(5) 再关闭。
+		if _, err := g.ensureCapacity(""); err != nil {
+			g.logf("新连接容量拒绝: %v", err)
+			g.closeAfterWrite = true
+			return []mobileproto.Frame{{Command: mobileproto.CmdConnectReply,
+				Payload: mobileproto.EncodeConnectReplyMessage(mobileproto.ConnectReplyServerFull, nil, "服务器连接已满，请稍后重试")}}
 		}
 		conn.SetDeviceID(string(req.DeviceID))
-		payload := mobileproto.EncodeConnectReply(1 /*CONNECTED*/, g.accountID)
+		payload := mobileproto.EncodeConnectReplyMessage(mobileproto.ConnectReplyConnected, g.accountID, "")
 		return []mobileproto.Frame{
 			{Command: mobileproto.CmdConnectReply, Payload: payload},
 			{Command: mobileproto.CmdCreateEntity,
@@ -248,6 +298,15 @@ func (g *gate) handleEntityMessage(svc *game.Service, conn *game.Connection, pay
 			if !ok || len(avatar.OID) != 12 {
 				g.logf("所选服务器缺少有效的十二字节角色标识")
 				return nil
+			}
+			// 角色已确定：把角色归属转到本会话并顶掉旧连接，保证同一角色只有一个活连接。
+			// 顶掉的旧连接会收到 Evicted，由传输层写出踢人提示后关闭。
+			if _, err := g.ensureCapacity(string(avatar.OID)); err != nil {
+				g.logf("登入容量拒绝 uid=%d: %v", avatar.UID, err)
+				g.closeAfterWrite = true
+				return g.encodePushes([]game.Push{
+					game.LoginRejected(game.RetServerBusy, "服务器连接已满，请稍后重试"),
+				})
 			}
 			g.avatarID, g.avatarInfo = avatar.OID, avatar.Info
 			g.logf("玩家绑定 uid=%d oid=%x hostnum=%d", avatar.UID, avatar.OID, avatar.Hostnum)

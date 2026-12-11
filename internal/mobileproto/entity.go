@@ -139,12 +139,32 @@ func DecodeConnectRequest(payload []byte) (ConnectRequest, error) {
 	return r, nil
 }
 
+// ConnectServerReply.type 取值（客户端 network_mgr 依此决定后续动作）。
+// 1/2/3/4 沿用既有实机契约；5 为容量拒绝，必须带文本原因，不能静默断开。
+const (
+	ConnectReplyConnected       int32 = 1 // 新连接已建立，随后创建 Account 实体
+	ConnectReplyReconnected     int32 = 2 // 重连成功，恢复原 Avatar
+	ConnectReplyReconnectFailed int32 = 3 // 重连凭证无效，客户端回退到正常登录
+	ConnectReplyInvalid         int32 = 4 // 请求类型或连接状态非法
+	ConnectReplyServerFull      int32 = 5 // 会话容量已满，明确拒绝并说明原因
+)
+
 // EncodeConnectReply 字段：1=routes 2=type 3=entityid 4=extramsg。
 func EncodeConnectReply(replyType int32, entityID []byte) []byte {
 	var out []byte
 	out = AppendVarintField(out, 2, uint64(uint32(replyType)))
 	if entityID != nil {
 		out = AppendField(out, 3, WireBytes, entityID)
+	}
+	return out
+}
+
+// EncodeConnectReplyMessage 在 extramsg 中附带拒绝原因，供客户端提示与运维排障；
+// 与 EncodeConnectReply 共用字段布局，旧客户端可忽略额外字段。
+func EncodeConnectReplyMessage(replyType int32, entityID []byte, message string) []byte {
+	out := EncodeConnectReply(replyType, entityID)
+	if message != "" {
+		out = AppendField(out, 4, WireBytes, []byte(message))
 	}
 	return out
 }
