@@ -32,3 +32,17 @@ var ErrFeatureAlreadyExists = fmt.Errorf("feature already exists")
 
 // ErrInvalidPipelineContext is returned when the context is invalid for pipelining.
 var ErrInvalidPipelineContext = fmt.Errorf("invalid pipeline context")
+
+// ErrVersionNotFound is returned when a requested historical version does not exist,
+// either because it was never retained or because the requested version is beyond the
+// feature's configured `keep_previous` window.
+var ErrVersionNotFound = fmt.Errorf("historical version not found")
+
+// ErrVersionNotSupported is returned when a versioned selector is used against a feature
+// kind that does not support historical versioning (e.g. window features).
+var ErrVersionNotSupported = fmt.Errorf("versioned reads are not supported for this feature")
+
+// ErrStaleWrite is returned by a State implementation when a write carries a timestamp
+// older than the currently stored value. Such writes are rejected so that a late backfill
+// can never overwrite a newer result.
+var ErrStaleWrite = fmt.Errorf("stale write rejected: a newer value is already stored")

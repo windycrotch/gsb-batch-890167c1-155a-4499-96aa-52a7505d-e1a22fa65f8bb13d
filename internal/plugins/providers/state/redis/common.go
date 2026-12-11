@@ -102,14 +102,6 @@ func BindConfig(set *pflag.FlagSet) error {
 	return nil
 }
 
-func setTimestamp(ctx context.Context, tx redis.Cmdable, key string, ts time.Time, ttl time.Duration) *redis.Cmd {
-	key = fmt.Sprintf("%s:ts", key)
-	dur := int64(ttl / time.Millisecond)
-	if ttl < time.Millisecond {
-		dur = 1
-	}
-	return luaMax.Run(ctx, tx, []string{key}, ts.UnixMicro(), dur)
-}
 func setTimestampExpireAt(ctx context.Context, tx redis.Cmdable, key string, ts time.Time, xat time.Time) *redis.Cmd {
 	key = fmt.Sprintf("%s:ts", key)
 	return luaMaxExpAt.Run(ctx, tx, []string{key}, ts.UnixMicro(), xat.UnixMilli())

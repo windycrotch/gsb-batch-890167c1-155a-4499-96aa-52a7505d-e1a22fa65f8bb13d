@@ -17,6 +17,7 @@ limitations under the License.
 package setup
 
 import (
+	"context"
 	"fmt"
 	"github.com/raptor-ml/raptor/api"
 	"github.com/raptor-ml/raptor/internal/accessor"
@@ -33,6 +34,19 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
 )
+
+// engineShutdownRunnable blocks until the manager context is cancelled (process shutdown
+// signal) and then drains any background work owned by the engine (e.g. cache backfills).
+// It runs on every instance and is a no-op for engines without lifecycle work.
+func engineShutdownRunnable(eng api.ManagerEngine) manager.Runnable {
+	return manager.RunnableFunc(func(ctx context.Context) error {
+		<-ctx.Done()
+		if s, ok := eng.(api.Shutdowner); ok {
+			s.Shutdown()
+		}
+		return nil
+	})
+}
 
 func setupStats(mgr manager.Manager) {
 	// Setup usage reports
@@ -163,6 +177,11 @@ func Core(mgr manager.Manager, certsReady chan struct{}) {
 
 	// Create a new Core engine
 	eng := engine.New(state, hsc, rm, ctrl.Log.WithName("engine"))
+
+	// Drain in-flight backfill work when the manager is stopping (SIGTERM/SIGINT). The engine
+	// bounds the wait internally so the whole process can exit inside its 5s shutdown budget
+	// without leaving backfill goroutines behind.
+	OrFail(mgr.Add(engineShutdownRunnable(eng)), "unable to add engine shutdown runnable")
 
 	// Create a new Accessor
 	acc := accessor.New(eng, ctrl.Log.WithName("accessor"))

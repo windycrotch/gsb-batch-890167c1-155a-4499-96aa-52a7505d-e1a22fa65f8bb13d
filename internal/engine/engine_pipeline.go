@@ -41,13 +41,20 @@ func (e *engine) getValueMiddleware() api.Middleware {
 			}
 
 			if ver > 0 {
+				// Window features never retain historical versions; reject the request
+				// explicitly rather than silently serving the live aggregate.
+				if fd.ValidWindow() {
+					return val, fmt.Errorf("%w: windowed feature %s", api.ErrVersionNotSupported, fd.FQN)
+				}
 				if fd.KeepPrevious == nil {
 					return val, fmt.Errorf("selector specified a previous version, although the feature "+
 						"doesn't support it: %s", selector)
 				}
 				if ver > fd.KeepPrevious.Versions {
-					return val, fmt.Errorf("selector specified a previous version(%d) which is greater than "+
-						"the configured keep_previous (%d): %s", ver, fd.KeepPrevious.Versions, selector)
+					// Reading beyond the configured retention window is a not-found, never a
+					// silent fall through to source recomputation.
+					return val, fmt.Errorf("%w: version %d exceeds keep_previous (%d) for %s",
+						api.ErrVersionNotFound, ver, fd.KeepPrevious.Versions, selector)
 				}
 			}
 
@@ -57,11 +64,33 @@ func (e *engine) getValueMiddleware() api.Middleware {
 			}
 
 			if v == nil {
-				return next(ctx, fd, keys, val)
+				if ver > 0 {
+					// The version slot is within the retention window but has not been written
+					// yet. This is a missing historical value, not a reason to recompute.
+					return val, fmt.Errorf("%w: version %d of %s", api.ErrVersionNotFound, ver, selector)
+				}
+
+				// Latest-value cache miss. Concurrent misses on the same key share one source
+				// computation, so a hot key fans out to a single back-end call per wave.
+				flightKey, err := flightKey(fd, keys)
+				if err != nil {
+					return val, err
+				}
+				return e.coalescer.do(ctx, flightKey, func(ctx context.Context) (api.Value, error) {
+					return next(ctx, fd, keys, val)
+				})
 			}
-			if time.Now().Add(-fd.Staleness).After(v.Timestamp) {
-				// Ignore expired values.
-				return next(ctx, fd, keys, val)
+
+			if ver == 0 && time.Now().Add(-fd.Staleness).After(v.Timestamp) {
+				// Latest value is expired. Historical versions are retained snapshots and must
+				// not be treated as stale, so this only applies to the live (version 0) value.
+				flightKey, err := flightKey(fd, keys)
+				if err != nil {
+					return val, err
+				}
+				return e.coalescer.do(ctx, flightKey, func(ctx context.Context) (api.Value, error) {
+					return next(ctx, fd, keys, val)
+				})
 			}
 
 			// Mark the context as from cache.
@@ -83,6 +112,17 @@ func (e *engine) getValueMiddleware() api.Middleware {
 			return next(ctx, fd, keys, val)
 		}
 	}
+}
+
+// flightKey builds the coalescing/backfill identity for one feature/key pair. Versioned
+// reads never coalesce (they resolve entirely from the state layer), so only the encoded
+// feature keys are needed.
+func flightKey(fd api.FeatureDescriptor, keys api.Keys) (string, error) {
+	encoded, err := keys.Encode(fd)
+	if err != nil {
+		return "", fmt.Errorf("failed to encode keys: %w", err)
+	}
+	return fd.FQN + "|" + encoded, nil
 }
 
 func (e *engine) cachePostGetMiddleware(f *FeaturePipeliner) api.Middleware {
@@ -107,14 +147,30 @@ func (e *engine) cachePostGetMiddleware(f *FeaturePipeliner) api.Middleware {
 				return next(ctx, fd, keys, val)
 			}
 
-			ctx2 := context.WithValue(context.Background(), api.ContextKeyLogger, api.LoggerFromContext(ctx))
-			go func(ctx context.Context, keys api.Keys, val api.Value) {
-				_, err := e.writePipeline(f, api.StateMethodSet).Apply(ctx, keys, val)
-				if err != nil {
-					logger := api.LoggerFromContext(ctx)
-					logger.Error(err, "failed to update the value to cache")
+			// Historical-version reads never trigger backfill: they are pure state lookups.
+			if selector, err := api.SelectorFromContext(ctx); err == nil {
+				if _, _, _, ver, _, perr := api.ParseSelector(selector); perr == nil && ver > 0 {
+					return next(ctx, fd, keys, val)
 				}
-			}(ctx2, keys, val)
+			}
+
+			key, err := flightKey(fd, keys)
+			if err != nil {
+				return val, err
+			}
+
+			// The write runs on a context detached from the request's cancellation (so it can
+			// complete after the response is returned) but it is scheduled through the managed
+			// executor: the originating request context is re-checked before writing, every task
+			// has a hard timeout, and Shutdown drains them all. A cancelled/timed-out request
+			// therefore never produces a late write, and no backfill can outlive process exit.
+			reqCtx := ctx
+			writeCtx := context.WithValue(context.Background(), api.ContextKeyLogger, api.LoggerFromContext(ctx))
+			taskVal := val
+			e.backfills.Submit(key, reqCtx, func(ctx context.Context) error {
+				_, werr := e.writePipeline(f, api.StateMethodSet).Apply(writeCtx, keys, taskVal)
+				return werr
+			})
 
 			return next(ctx, fd, keys, val)
 		}

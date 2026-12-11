@@ -36,7 +36,17 @@ type engine struct {
 	historian   historian.Client
 	logger      logr.Logger
 	api.RuntimeManager
+
+	// backfills owns every asynchronous cache write so they are bounded, cancellation-aware
+	// and fully drained on shutdown.
+	backfills *backfillExecutor
+	// coalescer merges concurrent cache misses on the same feature/key into one source call.
+	coalescer *readCoalescer
 }
+
+// shutdownGrace bounds how long the engine waits for in-flight backfills on process exit.
+// It is deliberately inside the 5s process-drain budget.
+const shutdownGrace = 4 * time.Second
 
 // New creates a new engine manager
 func New(state api.State, h historian.Client, rm api.RuntimeManager, logger logr.Logger) api.ManagerEngine {
@@ -48,8 +58,25 @@ func New(state api.State, h historian.Client, rm api.RuntimeManager, logger logr
 		historian:      h,
 		logger:         logger,
 		RuntimeManager: rm,
+		backfills:      newBackfillExecutor(loggerAdapter{l: logger}),
+		coalescer:      newReadCoalescer(),
 	}
 	return e
+}
+
+// Shutdown drains all outstanding backfill work within a bounded grace period. It is safe
+// to call concurrently with in-flight reads and is idempotent.
+func (e *engine) Shutdown() {
+	e.backfills.Shutdown(shutdownGrace)
+}
+
+// loggerAdapter adapts a logr.Logger to the small api.Logger surface the executor needs.
+type loggerAdapter struct {
+	l logr.Logger
+}
+
+func (a loggerAdapter) Logger() logr.Logger {
+	return a.l
 }
 
 func (e *engine) Append(ctx context.Context, fqn string, keys api.Keys, val any, ts time.Time) error {

@@ -26,6 +26,10 @@ import (
 	"time"
 )
 
+// emptyListSentinel is a value that cannot collide with a serialized primitive and tells
+// the CAS script to replace the live key with an empty list rather than pushing an element.
+const emptyListSentinel = "__raptor_empty_list__"
+
 func primitiveKey(fd api.FeatureDescriptor, keys api.Keys, version uint) (string, error) {
 	e, err := keys.Encode(fd)
 	if err != nil {
@@ -41,7 +45,7 @@ func primitiveKey(fd api.FeatureDescriptor, keys api.Keys, version uint) (string
 func (s *state) Get(ctx context.Context, fd api.FeatureDescriptor, keys api.Keys, version uint) (*api.Value, error) {
 	if fd.ValidWindow() {
 		if version != 0 {
-			return nil, fmt.Errorf("version is not supported for windowed features")
+			return nil, fmt.Errorf("%w: windowed feature %s", api.ErrVersionNotSupported, fd.FQN)
 		}
 		return s.getWindow(ctx, fd, keys)
 	}
@@ -56,11 +60,13 @@ func (s *state) getPrimitive(ctx context.Context, fd api.FeatureDescriptor, keys
 
 	ts, err := getTimestamp(ctx, s.client, key)
 	if errors.Is(err, redis.Nil) {
+		if version > 0 {
+			// A retained-version slot that was never populated is an explicit not-found so the
+			// engine can surface ErrVersionNotFound instead of silently recomputing a value.
+			return nil, fmt.Errorf("%w: version %d of %s", api.ErrVersionNotFound, version, fd.FQN)
+		}
 		return nil, nil
 	} else if err != nil {
-		return nil, err
-	}
-	if err != nil {
 		return nil, err
 	}
 
@@ -109,29 +115,61 @@ func (s *state) Update(ctx context.Context, fd api.FeatureDescriptor, keys api.K
 	return s.Append(ctx, fd, keys, value, ts)
 }
 
-func (s *state) keepVersions(ctx context.Context, tx redis.Cmdable, fd api.FeatureDescriptor, keys api.Keys, ts time.Time) error {
+// retentionArgs returns the fixed script arguments describing version retention and TTL.
+func retentionArgs(fd api.FeatureDescriptor) (keepVersions int64, overTTLMs int64) {
 	if fd.KeepPrevious == nil {
-		return nil
+		return 0, 0
+	}
+	keepVersions = int64(fd.KeepPrevious.Versions)
+	if fd.KeepPrevious.Over > 0 {
+		overTTLMs = fd.KeepPrevious.Over.Milliseconds()
+	}
+	return keepVersions, overTTLMs
+}
+
+// casPrimitive applies a compare-and-swap write through luaCASPrimitive. It is the single
+// entry point for every non-window mutation so that:
+//   - a write whose timestamp is not strictly newer than the stored one is rejected
+//     (a late backfill can never overwrite a fresher result);
+//   - historical-version rotation happens atomically with the value write, so version N
+//     always reflects the Nth retained write and cannot interleave with another batch.
+func (s *state) casPrimitive(ctx context.Context, fd api.FeatureDescriptor, keys api.Keys, op string, ts time.Time, argv ...any) error {
+	key, err := primitiveKey(fd, keys, 0)
+	if err != nil {
+		return err
 	}
 
-	for i := int(fd.KeepPrevious.Versions) - 1; i >= 0; i-- {
-		oldK, err := primitiveKey(fd, keys, uint(i))
-		if err != nil {
-			return err
-		}
-		newK, err := primitiveKey(fd, keys, uint(i)+1)
-		if err != nil {
-			return err
-		}
-		tx.Copy(ctx, oldK, newK, s.dbID, true)
-		if fd.KeepPrevious.Over == 0 {
-			tx.Persist(ctx, newK)
-		} else {
-			setTimestamp(ctx, tx, newK, ts, time.Duration(i+1)*fd.KeepPrevious.Over)
-		}
+	keep, over := retentionArgs(fd)
+	args := []any{
+		ts.UnixMicro(),
+		fd.Staleness.Milliseconds(),
+		keep,
+		over,
+		op,
 	}
+	args = append(args, argv...)
 
+	res, err := luaCASPrimitive.Run(ctx, s.client, []string{key}, args...).Int64()
+	if err != nil {
+		return err
+	}
+	if res == 0 {
+		return casWriteRejected
+	}
 	return nil
+}
+
+// listElements converts a slice value into the string elements the Lua script RPUSHes.
+func listElements(value any) ([]any, error) {
+	rv := reflect.ValueOf(value)
+	if rv.Kind() != reflect.Slice && rv.Kind() != reflect.Array {
+		return nil, fmt.Errorf("expected a list value, got %T", value)
+	}
+	out := make([]any, 0, rv.Len())
+	for i := 0; i < rv.Len(); i++ {
+		out = append(out, api.ScalarString(rv.Index(i).Interface()))
+	}
+	return out, nil
 }
 
 func (s *state) Set(ctx context.Context, fd api.FeatureDescriptor, keys api.Keys, value any, ts time.Time) error {
@@ -142,34 +180,21 @@ func (s *state) Set(ctx context.Context, fd api.FeatureDescriptor, keys api.Keys
 		return fmt.Errorf("timestamp %s is too old", ts)
 	}
 
-	key, err := primitiveKey(fd, keys, 0)
+	if fd.Primitive.Scalar() {
+		return s.casPrimitive(ctx, fd, keys, "set", ts, api.ScalarString(value))
+	}
+
+	elems, err := listElements(value)
 	if err != nil {
 		return err
 	}
-
-	tx := s.client.TxPipeline()
-	if err := s.keepVersions(ctx, tx, fd, keys, ts); err != nil {
-		return fmt.Errorf("failed to keep versions while updating value: %w", err)
+	if len(elems) == 0 {
+		// Sentinel consumed by the Lua script: the live key is DELeted with nothing pushed.
+		elems = []any{emptyListSentinel}
 	}
-
-	if fd.Primitive.Scalar() {
-		tx.Set(ctx, key, api.ScalarString(value), fd.Staleness)
-	} else {
-		tx.Del(ctx, key)
-		var kv []any
-		for i := 0; i < reflect.ValueOf(value).Len(); i++ {
-			kv = append(kv, reflect.ValueOf(value).Index(i).Interface())
-		}
-		tx.RPush(ctx, key, kv...)
-		if fd.Staleness > 0 {
-			tx.PExpire(ctx, key, fd.Staleness)
-		}
-	}
-	setTimestamp(ctx, tx, key, ts, fd.Staleness)
-
-	_, err = tx.Exec(ctx)
-	return err
+	return s.casPrimitive(ctx, fd, keys, "setlist", ts, elems...)
 }
+
 func (s *state) Append(ctx context.Context, fd api.FeatureDescriptor, keys api.Keys, value any, ts time.Time) error {
 	if fd.ValidWindow() {
 		return fmt.Errorf("cannot append a windowed feature")
@@ -181,25 +206,11 @@ func (s *state) Append(ctx context.Context, fd api.FeatureDescriptor, keys api.K
 		return fmt.Errorf("`Append` only supports slices and arrays")
 	}
 
-	key, err := primitiveKey(fd, keys, 0)
+	elems, err := listElements(value)
 	if err != nil {
 		return err
 	}
-
-	tx := s.client.TxPipeline()
-
-	if err := s.keepVersions(ctx, tx, fd, keys, ts); err != nil {
-		return fmt.Errorf("failed to keep versions while updating value: %w", err)
-	}
-
-	tx.RPush(ctx, key, value)
-	if fd.Staleness > 0 {
-		tx.PExpire(ctx, key, fd.Staleness)
-	}
-	setTimestamp(ctx, tx, key, ts, fd.Staleness)
-
-	_, err = tx.Exec(ctx)
-	return err
+	return s.casPrimitive(ctx, fd, keys, "append", ts, elems...)
 }
 
 func (s *state) Incr(ctx context.Context, fd api.FeatureDescriptor, keys api.Keys, value any, ts time.Time) error {
@@ -210,34 +221,17 @@ func (s *state) Incr(ctx context.Context, fd api.FeatureDescriptor, keys api.Key
 		return fmt.Errorf("timestamp %s is too old", ts)
 	}
 	if !fd.Primitive.Scalar() {
-		return fmt.Errorf("`Ince` only supports sclars")
+		return fmt.Errorf("`Incr` only supports scalars")
 	}
 
-	key, err := primitiveKey(fd, keys, 0)
-	if err != nil {
-		return err
-	}
-
-	tx := s.client.TxPipeline()
-
-	if err := s.keepVersions(ctx, tx, fd, keys, ts); err != nil {
-		return fmt.Errorf("failed to keep versions while updating value: %w", err)
-	}
-
+	var delta any
 	switch v := value.(type) {
 	case int:
-		tx.IncrBy(ctx, key, int64(v))
+		delta = v
 	case float64:
-		tx.IncrByFloat(ctx, key, v)
+		delta = v
 	default:
-		return fmt.Errorf("`Incr` only supports scalar numberic values")
+		return fmt.Errorf("`Incr` only supports scalar numeric values")
 	}
-
-	if fd.Staleness > 0 {
-		tx.PExpire(ctx, key, fd.Staleness)
-	}
-	setTimestamp(ctx, tx, key, ts, fd.Staleness)
-
-	_, err = tx.Exec(ctx)
-	return err
+	return s.casPrimitive(ctx, fd, keys, "incr", ts, delta)
 }

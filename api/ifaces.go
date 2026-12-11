@@ -154,3 +154,11 @@ type ManagerEngine interface {
 	RuntimeManager
 	Engine
 }
+
+// Shutdowner is implemented by components that own background work (for example the
+// engine's asynchronous cache backfills) and must release it deterministically when the
+// process is stopping. It is intentionally separate from ManagerEngine so lightweight test
+// doubles are not forced to implement lifecycle plumbing.
+type Shutdowner interface {
+	Shutdown()
+}

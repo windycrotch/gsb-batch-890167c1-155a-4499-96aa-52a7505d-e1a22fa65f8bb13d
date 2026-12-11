@@ -50,41 +50,39 @@ func (p Pipeline) apply(ctx context.Context, keys api.Keys, first api.Value) (ap
 	return next(ctx, p.FeatureDescriptor, keys, first)
 }
 
-func handlerWithTimeout(next api.MiddlewareHandler, c chan api.Value) api.MiddlewareHandler {
-	return func(ctx context.Context, fd api.FeatureDescriptor, keys api.Keys, val api.Value) (api.Value, error) {
-		c <- val
-		if next == nil {
-			return val, nil
-		}
-		return next(ctx, fd, keys, val)
-	}
-}
-
+// applyWithTimeout runs the middleware chain in a goroutine while enforcing ctx's deadline.
+//
+// The result channel is buffered with room for a single value. When the context ends the
+// caller returns immediately and the worker goroutine still completes its final send
+// without blocking, then exits: no goroutine (and no source/network connection it holds)
+// is leaked after a timeout or cancellation. The terminal error is delivered through the
+// same channel, avoiding the previous shared-variable data race.
 func (p Pipeline) applyWithTimeout(ctx context.Context, keys api.Keys, first api.Value) (api.Value, error) {
-	c := make(chan api.Value)
+	type result struct {
+		val api.Value
+		err error
+	}
+	c := make(chan result, 1)
 
 	var next api.MiddlewareHandler
-	next = handlerWithTimeout(nil, c)
+	next = func(ctx context.Context, fd api.FeatureDescriptor, keys api.Keys, val api.Value) (api.Value, error) {
+		return val, nil
+	}
 	for i := len(p.Middlewares) - 1; i >= 0; i-- {
-		next = handlerWithTimeout(p.Middlewares[i](next), c)
+		next = p.Middlewares[i](next)
 	}
 
-	var err error
-	go func(first api.Value) {
-		_, e := next(ctx, p.FeatureDescriptor, keys, first)
-		err = e
-		close(c)
-	}(first)
+	go func() {
+		v, err := next(ctx, p.FeatureDescriptor, keys, first)
+		c <- result{val: v, err: err}
+	}()
 
-	for {
-		select {
-		case <-ctx.Done():
-			return first, ctx.Err()
-		case g, ok := <-c:
-			if !ok {
-				return first, err
-			}
-			first = g
-		}
+	select {
+	case <-ctx.Done():
+		// The worker keeps running until its own call returns (its source requests share
+		// ctx and will abort), but it can never block on the send because c is buffered.
+		return first, ctx.Err()
+	case res := <-c:
+		return res.val, res.err
 	}
 }
