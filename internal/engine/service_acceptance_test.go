@@ -1272,11 +1272,17 @@ func TestServiceReadyLatency(t *testing.T) {
 // P99 of the stop-to-exit latency over many cycles is <= 2s.
 // ---------------------------------------------------------------------------
 
-func TestServiceStopBudget(t *testing.T) {
-	const n = 30
+// accStopBudgetCycles starts n in-process services and times each Stop until
+// the listener is gone, returning the per-cycle stop latencies. Every cycle
+// also asserts the port no longer accepts connections after Stop.
+func accStopBudgetCycles(t *testing.T, n int, hold time.Duration) []time.Duration {
+	t.Helper()
 	durations := make([]time.Duration, 0, n)
 	for i := 0; i < n; i++ {
 		h := newAccHarness(t)
+		if hold > 0 {
+			h.configFor = func(string, int) accSvcCfg { return accSvcCfg{hold: hold} }
+		}
 		s, err := h.startService("db")
 		if err != nil {
 			t.Fatalf("start service %d: %v", i, err)
@@ -1291,10 +1297,35 @@ func TestServiceStopBudget(t *testing.T) {
 			t.Fatalf("service %d still accepts connections after Stop returned", i)
 		}
 	}
+	return durations
+}
+
+// A7: a single service stop returns only once the listener/process is gone;
+// P99 of the stop-to-exit latency over many cycles is <= 2s.
+func TestServiceStopBudget(t *testing.T) {
+	durations := accStopBudgetCycles(t, 30, 0)
 	p50 := accPercentile(durations, 0.50)
 	p99 := accPercentile(durations, 0.99)
-	t.Logf("stop -> exit over %d cycles: p50=%v p99=%v max=%v", n, p50, p99, accMaxDur(durations))
+	t.Logf("stop -> exit over %d cycles: p50=%v p99=%v max=%v", len(durations), p50, p99, accMaxDur(durations))
 	if p99 > 2*time.Second {
 		t.Fatalf("P99 stop-to-exit latency %v exceeds the 2s budget (samples=%v)", p99, durations)
+	}
+}
+
+// TestServiceCleanup backs the legacy toolchain probe
+// `go test ./internal/engine -run TestServiceCleanup -count=3 -v`: stopping
+// services, including one still inside its stop grace, returns within the
+// budget and releases the port every time. It is the cleanup-timing
+// counterpart of TestServiceStopBudget and stays stable under -count=3.
+func TestServiceCleanup(t *testing.T) {
+	// Prompt stops (the common case) and grace-held stops both must clean up.
+	fast := accStopBudgetCycles(t, 12, 0)
+	held := accStopBudgetCycles(t, 6, 120*time.Millisecond)
+	all := append(append([]time.Duration(nil), fast...), held...)
+	p99 := accPercentile(all, 0.99)
+	t.Logf("service cleanup over %d cycles (incl. grace-held): p99=%v max=%v",
+		len(all), p99, accMaxDur(all))
+	if p99 > 2*time.Second {
+		t.Fatalf("P99 cleanup latency %v exceeds the 2s budget (samples=%v)", p99, all)
 	}
 }
