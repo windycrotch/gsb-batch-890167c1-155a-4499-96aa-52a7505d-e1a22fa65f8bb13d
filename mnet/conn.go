@@ -1,0 +1,155 @@
+package mnet
+
+import (
+	"io"
+	"log"
+	"math/rand"
+	"net"
+	"sync"
+	"time"
+
+	"github.com/Hucaru/Valhalla/mpacket"
+)
+
+type MConn interface {
+	String() string
+	Send(mpacket.Packet)
+	Cleanup()
+	Close() error
+}
+
+func serverReader(conn net.Conn, eRecv chan *Event, headerSize int) {
+	eRecv <- &Event{Type: MEServerConnected, Conn: conn, Time: time.Now().UnixMilli()}
+
+	header := true
+	readSize := headerSize
+
+	for {
+		buffer := make([]byte, readSize)
+
+		if _, err := io.ReadFull(conn, buffer); err != nil {
+			eRecv <- &Event{Type: MEServerDisconnect, Conn: conn, Time: time.Now().UnixMilli()}
+			break
+		}
+
+		if header {
+			readSize = int(buffer[0]) | int(buffer[1])<<8
+		} else {
+			readSize = headerSize
+			eRecv <- &Event{Type: MEServerPacket, Conn: conn, Packet: buffer, Time: time.Now().UnixMilli()}
+		}
+
+		header = !header
+	}
+}
+
+type baseConn struct {
+	net.Conn
+	eSend  chan mpacket.Packet
+	eRecv  chan *Event
+	reader func()
+	closed bool
+
+	closeOnce sync.Once
+
+	interServer bool
+
+	latency int
+	jitter  int
+	pSend   chan func()
+}
+
+func (bc *baseConn) Reader() {
+	bc.reader()
+}
+
+func (bc *baseConn) Writer() {
+	for {
+		p, ok := <-bc.eSend
+		if !ok {
+			return
+		}
+
+		tmp := make(mpacket.Packet, len(p))
+		copy(tmp, p)
+
+		if bc.interServer {
+			size := len(tmp) - 2
+			tmp[0] = byte(size & 0xff)
+			tmp[1] = byte((size >> 8) & 0xff)
+		}
+
+		if bc.latency > 0 {
+			now := time.Now().UnixNano()
+			sendTime := now + int64(rand.Intn(bc.jitter)+bc.latency)*1000000
+			bc.pSend <- func() {
+				now := time.Now().UnixNano()
+				delta := sendTime - now
+
+				if delta > 0 {
+					time.Sleep(time.Duration(delta))
+				}
+
+				_, _ = bc.Conn.Write(tmp)
+			}
+		} else {
+			_, _ = bc.Conn.Write(tmp)
+		}
+	}
+}
+
+func (bc *baseConn) Send(p mpacket.Packet) {
+	if bc.closed {
+		return
+	}
+
+	defer func() {
+		if r := recover(); r != nil {
+			// Another goroutine may close the queue while a send is in flight.
+		}
+	}()
+
+	select {
+	case bc.eSend <- p:
+	default:
+		log.Printf("disconnecting %s: send queue full", bc)
+		_ = bc.Close()
+	}
+}
+
+func (bc *baseConn) SendQueueLen() int {
+	if bc == nil || bc.eSend == nil {
+		return 0
+	}
+
+	return len(bc.eSend)
+}
+
+func (bc *baseConn) SendQueueCap() int {
+	if bc == nil || bc.eSend == nil {
+		return 0
+	}
+
+	return cap(bc.eSend)
+}
+
+func (bc *baseConn) String() string {
+	return bc.Conn.RemoteAddr().String()
+}
+
+func (bc *baseConn) Cleanup() {
+	bc.closeOnce.Do(func() {
+		bc.closed = true
+		if bc.eSend != nil {
+			close(bc.eSend)
+		}
+	})
+}
+
+func (bc *baseConn) Close() error {
+	bc.Cleanup()
+	if bc.Conn != nil {
+		return bc.Conn.Close()
+	}
+	return nil
+}

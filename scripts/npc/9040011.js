@@ -1,0 +1,1 @@
+npc.sendOk("#e<Notice>#n\r\nAre you part of a guild with courage and trust? Then challenge Guild Party Quest.\r\n\r\n#bTo Participate:#k\r\n1. At least 6 guild members must enter together.\r\n2. Only the Guild Master or a Jr. Master may register the run.\r\n3. If fewer than 6 guild members remain, or the registered leader leaves, the run will end.");
