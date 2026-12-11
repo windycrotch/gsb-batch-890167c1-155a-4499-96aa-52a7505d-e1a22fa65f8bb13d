@@ -1,0 +1,175 @@
+# Terraform Provider testing workflow.
+name: Terraform Provider Tests
+
+# This GitHub action runs your tests for each pull request and push.
+# Optionally, you can turn it on using a schedule for regular testing.
+on:
+  pull_request:
+    types:
+      - opened
+      - reopened
+      - synchronize
+      - ready_for_review
+    paths-ignore:
+      - "*.md"
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - "*.md"
+  workflow_dispatch:
+  workflow_call:
+
+# Testing only needs permissions to read the repository contents.
+permissions:
+  contents: read
+
+# Define the latest Terraform version to use for upload of coverage report
+env:
+  LATEST_TF_VERSION: 1.17.*
+
+jobs:
+  # Ensure project builds before running testing matrix
+  build:
+    name: Build
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: "go.mod"
+          cache: false
+      - run: |
+          go mod download
+          go mod tidy
+      - run: go build -v .
+      - name: Run linters
+        uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v3.7.1
+        with:
+          version: latest
+          skip-cache: true
+
+  generate:
+    if: github.event.pull_request.draft == false
+    name: Docu Generation
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: "go.mod"
+          cache: false
+      - run: go generate ./...
+      - name: git diff
+        run: |
+          git diff --compact-summary --exit-code || \
+            (echo; echo "Unexpected difference in directories after code generation. Run 'go generate ./...' command and commit."; exit 1)
+
+  gofix:
+    if: github.event.pull_request.draft == false
+    name: Go Fix
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: "go.mod"
+          cache: false
+      - run: go fix ./...
+      - name: git diff
+        run: |
+          git diff --compact-summary --exit-code || \
+            (echo; echo "Unexpected difference in directories after running 'go fix'. Run 'go fix ./...' command and commit."; exit 1)
+
+  fixtureDriftDetect:
+    if: github.event.pull_request.draft == false
+    name: Fixture Drift Detection
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Run fixture drift detection script
+        run: |
+          .github/scripts/fixtureDriftDetect.sh \
+          scc/provider/datasources/fixtures/ \
+          scc/provider/listresources/fixtures/ \
+          scc/provider/resources/fixtures/ \
+
+  # Run acceptance tests in a matrix with Terraform CLI versions
+  test:
+    if: github.event.pull_request.draft == false
+    name: Terraform Provider Acceptance Tests
+    needs: build
+    runs-on: ubuntu-latest
+    # Timeout for tests set to 25 minutes to safeguard long running tests (specifically for service instances)
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        # List of Terraform versions to be tested - last three versions are in scope
+        # Check https://endoflife.date/terraform for end of support dates
+        # '1.6.*' end of security support 10 Apr 2024
+        # '1.7.*' end of security support 26 Jun 2024
+        # '1.8.*' end of security support 26 Nov 2024
+        # '1.9.*' #end of security support 27 Feb 2025
+        # '1.10.*' end of security support 14 May 2025
+        # '1.11.*' end of security support 20 Aug 2025
+        # '1.12.*' end of security support 19 Nov 2025
+        # '1.13.*' end of security support 29 Apr 2026
+        # '1.14.*' end of security support 26 Aug 2026
+        terraform:
+          - "1.15.*"
+          - "1.16.*"
+          - "1.17.*"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: "go.mod"
+          cache: false
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e
+        with:
+          terraform_version: ${{ matrix.terraform }}
+          terraform_wrapper: false
+      - run: |
+          go mod download
+          go mod tidy
+      - run: go test -v -timeout=1800s -parallel=4 ./...
+        if: ${{ matrix.terraform != env.LATEST_TF_VERSION}}
+        env:
+          TF_ACC: "1"
+        timeout-minutes: 20
+        # For the latest version we also run coverage and use a dedicated action for a visual display of the test results
+      - uses: robherley/go-test-action@v1
+        if: ${{ matrix.terraform == env.LATEST_TF_VERSION}}
+        env:
+          TF_ACC: "1"
+        with:
+          testArguments: -v -cover -coverprofile=cover.out -timeout=1800s -parallel=4 ./...
+      # Upload coverage report for latest Terraform version only to avoid nameing issues in upload (see also https://github.com/actions/upload-artifact/tree/v4/?tab=readme-ov-file#breaking-changes)
+      - uses: actions/upload-artifact@v7
+        if: ${{ matrix.terraform == env.LATEST_TF_VERSION}}
+        with:
+          name: coverage-report
+          path: cover.out
+  sonarcloud:
+    if: github.event.pull_request.draft == false
+    name: SonarCloud
+    needs: test
+    runs-on: ubuntu-latest
+    environment:
+          name: scc
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0 # Shallow clones should be disabled for a better relevancy of analysis
+      - uses: actions/download-artifact@v8
+        with:
+          name: coverage-report
+      - name: SonarCloud Scan
+        uses: SonarSource/sonarqube-scan-action@70bad232163b09d998ea0707ee80c0ec80798c16 # v8.5.1
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
