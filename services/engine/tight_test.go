@@ -284,7 +284,7 @@ func TestTight_OneHourOnTheAir(t *testing.T) {
     segBytes, segs := r.e.res.segBytes, len(r.e.res.segs)
     r.e.res.mu.Unlock()
     if segBytes > maxSegCacheBytes || segs > 400 { t.Fatalf("the segment cache holds %d files, %d bytes", segs, segBytes) }
-    broker := r.e.pods.(notifyingPods).podSource.(*adBroker)
+    broker := r.e.pods.(*breakRegistry).inner.(*adBroker)
     broker.mu.Lock()
     pods := len(broker.pods)
     broker.mu.Unlock()

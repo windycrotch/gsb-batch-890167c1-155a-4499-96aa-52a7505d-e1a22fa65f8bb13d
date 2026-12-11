@@ -1,0 +1,57 @@
+==================================================================
++ A7/A8 schedule guards: go test ./pkg/schedule/ -run TestInsertIntoLiveBreakRejected|TestConcurrentNoOverlap -timeout 180s
+==================================================================
+=== RUN   TestInsertIntoLiveBreakRejected
+--- PASS: TestInsertIntoLiveBreakRejected (0.00s)
+=== RUN   TestConcurrentNoOverlap
+    conflict_test.go:161: concurrent inserts: 355 accepted, 445 rejected, 567 entries in final schedule
+--- PASS: TestConcurrentNoOverlap (0.03s)
+PASS
+ok  	ftvx/pkg/schedule	0.677s
+==================================================================
++ A1 decision locked (timely pod): go test ./services/engine/ -run ^TestAdBreakDecisionLocked$ -timeout 180s
+==================================================================
+=== RUN   TestAdBreakDecisionLocked
+--- PASS: TestAdBreakDecisionLocked (7.28s)
+PASS
+ok  	ftvx/services/engine	8.140s
+==================================================================
++ A2 give-up locked (late pod never switches): go test ./services/engine/ -run ^TestAdBreakGiveUpLocked$ -timeout 180s
+==================================================================
+=== RUN   TestAdBreakGiveUpLocked
+--- PASS: TestAdBreakGiveUpLocked (7.09s)
+PASS
+ok  	ftvx/services/engine	7.623s
+==================================================================
++ A3 resume at the interrupted second: go test ./services/engine/ -run ^TestResumeAfterBreak$ -timeout 180s
+==================================================================
+=== RUN   TestResumeAfterBreak
+--- PASS: TestResumeAfterBreak (8.80s)
+PASS
+ok  	ftvx/services/engine	9.509s
+==================================================================
++ A4 tick P95/P99 budget under ad timeout: go test ./services/engine/ -run ^TestTickBudgetUnderAdTimeout$ -timeout 180s
+==================================================================
+=== RUN   TestTickBudgetUnderAdTimeout
+    acceptance_probes_test.go:338: tick budget under sustained ad timeout: n=300 longTicks(>100ms)=12 min=0ns P50=0ns P95=1.5307ms P99=302.5544ms max=320.2507ms
+    acceptance_probes_test.go:341: slowest ticks: [301.7202ms 301.7766ms 301.9988ms 302.2308ms 302.5544ms 303.8817ms 309.5328ms 320.2507ms]
+--- PASS: TestTickBudgetUnderAdTimeout (6.79s)
+PASS
+ok  	ftvx/services/engine	7.313s
+==================================================================
++ A5 recovery: next break ready within 3 s: go test ./services/engine/ -run ^TestAdRecoveryAfterOutage$ -timeout 240s
+==================================================================
+=== RUN   TestAdRecoveryAfterOutage
+    acceptance_probes_test.go:407: ad server recovered at 06:16:58.462; next break 22:17:06 became ready after 43.6371ms
+--- PASS: TestAdRecoveryAfterOutage (17.37s)
+PASS
+ok  	ftvx/services/engine	17.847s
+==================================================================
++ A6 restart does not re-announce a live break: go test ./services/engine/ -run ^TestRestartNoReannounce$ -timeout 180s
+==================================================================
+=== RUN   TestRestartNoReannounce
+--- PASS: TestRestartNoReannounce (6.80s)
+PASS
+ok  	ftvx/services/engine	7.479s
+==================================================================
+ACCEPTANCE PROBES: ALL PASSED (see acceptance-out/acceptance-results.txt)

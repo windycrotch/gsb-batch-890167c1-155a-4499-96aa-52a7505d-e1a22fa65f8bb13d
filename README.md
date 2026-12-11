@@ -202,6 +202,19 @@ the decode times follow each other, ffmpeg decodes the whole stream with exactly
 SCTE-35 markers decode to the right breaks, SSE and webhook carry the same events, and the API refuses and accepts what it should.
 It writes `e2e-out/contact.png` (frames of the stream) so that you can look at the result. CI runs all of it on every pull request.
 
+### Ad-break decision lock acceptance
+
+The ad-slot consistency contract (one locked material decision per break, slate after an explicit give-up with no mid-break switch, resume at the
+interrupted second, tick P95/P99 budget under a dead ad server, recovery of the next break within 3 s, no re-announce after restart, and rejection
+of inserts into a live break) has dedicated probes with a self-made ad server and generated one-second sources:
+
+```bash
+bash tools/acceptance.sh          # the eight graded probes, report in acceptance-out/acceptance-results.txt
+bash tools/acceptance.sh --full   # plus the race-enabled schedule suite and the whole engine suite
+```
+
+The scenario matrix and measured timings are documented in [docs/acceptance.md](docs/acceptance.md).
+
 ## License
 
 MIT, see [LICENSE](LICENSE).
