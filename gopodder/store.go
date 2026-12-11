@@ -42,12 +42,24 @@ type Store interface {
 	ListDevices(ctx context.Context, username string) ([]Device, error)
 	UpsertDevice(ctx context.Context, username, deviceID string, dev DeviceUpdate) error
 	UpdateDeviceLastActivity(ctx context.Context, username, deviceID string, t time.Time) error
+	// TouchDeviceActivity coalesces a successful sync operation's activity
+	// timestamp and flushes it to devices.last_activity in batches.
+	TouchDeviceActivity(ctx context.Context, username, deviceID string, t time.Time)
+	// FlushDeviceActivity immediately persists all coalesced activity touches.
+	FlushDeviceActivity(ctx context.Context)
 	DeleteDevice(ctx context.Context, username, deviceID string) error
 
 	// Subscriptions
 	GetSubscriptions(ctx context.Context, username string) ([]string, error)
 	// GetSubscriptionChanges returns what changed from since up to, but not including, until.
 	GetSubscriptionChanges(ctx context.Context, username string, since, until int64) (*SubscriptionChanges, error)
+	// PushSubscriptionChanges applies an idempotent semantic add/remove batch:
+	// only real state transitions are appended to the monotonic change log, and
+	// the returned value is the user's current sync cursor (per-user seq).
+	PushSubscriptionChanges(ctx context.Context, username string, add, remove []string) (int64, error)
+	// PullSubscriptionChanges returns change-log events with seq > since and
+	// the next cursor (highest delivered seq, or since for an empty window).
+	PullSubscriptionChanges(ctx context.Context, username string, since int64) (*SubscriptionChanges, int64, error)
 	UpdateSubscriptions(ctx context.Context, username string, add, remove []string, timestamp int64) error
 	ReplaceSubscriptions(ctx context.Context, username string, desired []string, timestamp int64) error
 
@@ -120,7 +132,7 @@ type Device struct {
 	Caption       string     `json:"caption"`
 	Type          string     `json:"type"`
 	Subscriptions int64      `json:"subscriptions"`
-	LastActivity  *time.Time `json:"-"`
+	LastActivity  *time.Time `json:"last_activity,omitempty"`
 }
 
 type DeviceUpdate struct {

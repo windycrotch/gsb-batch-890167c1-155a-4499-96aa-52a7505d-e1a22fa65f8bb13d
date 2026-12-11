@@ -31,8 +31,9 @@ var migrationFS embed.FS
 const settingSchemaVersion = "schema_version"
 
 type SQLStore struct {
-	db      *sql.DB
-	queries *pggen.Queries
+	db       *sql.DB
+	queries  *pggen.Queries
+	activity *deviceActivityBatcher
 }
 
 func NewSQLiteStore(path string) (*SQLStore, error) {
@@ -66,7 +67,11 @@ func newSQLStore(db *sql.DB) (*SQLStore, error) {
 		_ = db.Close()
 		return nil, fmt.Errorf("running migrations: %w", err)
 	}
-	return &SQLStore{db: db, queries: pggen.New(db)}, nil
+	return &SQLStore{
+		db:       db,
+		queries:  pggen.New(db),
+		activity: newDeviceActivityBatcher(db, deviceActivityFlushInterval),
+	}, nil
 }
 
 // migrate brings the database to the current schema. A database without a
@@ -141,6 +146,10 @@ func (s *SQLStore) Ping(ctx context.Context) error {
 }
 
 func (s *SQLStore) Close() error {
+	// Flush coalesced device activity before the database handle closes.
+	if s.activity != nil {
+		s.activity.close(context.Background())
+	}
 	return s.db.Close()
 }
 
@@ -583,7 +592,7 @@ func (s *SQLStore) UpdateSubscriptions(ctx context.Context, username string, add
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	if err := s.applySubscriptionChanges(ctx, s.queries.WithTx(tx), username, add, remove, timestamp); err != nil {
+	if _, err := applySubscriptionChangesLoggedTx(ctx, tx, username, add, remove, timestamp); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -604,32 +613,10 @@ func (s *SQLStore) ReplaceSubscriptions(ctx context.Context, username string, de
 	}
 
 	add, remove := diffSubscriptions(existing, desired)
-	if err := s.applySubscriptionChanges(ctx, q, username, add, remove, timestamp); err != nil {
+	if _, err := applySubscriptionChangesLoggedTx(ctx, tx, username, add, remove, timestamp); err != nil {
 		return err
 	}
 	return tx.Commit()
-}
-
-func (s *SQLStore) applySubscriptionChanges(ctx context.Context, q *pggen.Queries, username string, add, remove []string, timestamp int64) error {
-	for _, url := range add {
-		if err := q.AddSubscription(ctx, pggen.AddSubscriptionParams{
-			Username: username,
-			Url:      url,
-			Created:  timestamp,
-		}); err != nil {
-			return err
-		}
-	}
-	for _, url := range remove {
-		if err := q.DeleteSubscription(ctx, pggen.DeleteSubscriptionParams{
-			Deleted:  sql.NullInt64{Int64: timestamp, Valid: true},
-			Username: username,
-			Url:      url,
-		}); err != nil {
-			return err
-		}
-	}
-	return nil
 }
 
 // Episodes

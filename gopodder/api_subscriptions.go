@@ -76,7 +76,7 @@ func (a *API) handleGetSubscriptions(w http.ResponseWriter, r *http.Request) {
 	}
 
 	a.logger.Debug("device pulled subscriptions", "username", username, "device", deviceID, "count", len(subs))
-	_ = a.store.UpdateDeviceLastActivity(r.Context(), username, deviceID, time.Now())
+	a.store.TouchDeviceActivity(r.Context(), username, deviceID, time.Now())
 	writeSubscriptions(w, r, username, subs)
 }
 
@@ -110,7 +110,7 @@ func (a *API) handleUploadSubscriptions(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	_ = a.store.UpdateDeviceLastActivity(r.Context(), username, deviceID, time.Now())
+	a.store.TouchDeviceActivity(r.Context(), username, deviceID, time.Now())
 	w.WriteHeader(http.StatusOK)
 }
 
@@ -124,26 +124,35 @@ func (a *API) handleGetSubscriptionChanges(w http.ResponseWriter, r *http.Reques
 
 	_ = a.store.UpsertDevice(r.Context(), username, deviceID, DeviceUpdate{})
 
+	// The cursor is the per-user monotonic change-log sequence. A pull returns
+	// every event with seq > since and hands back the highest delivered seq,
+	// so a change committed before the cursor was obtained is never in a gap
+	// and a cursor walk never repeats an event.
 	since := parseQueryInt64(r, "since", 0)
 
-	// The current second is still open: a change saved later in it would be
-	// missed if this answer already covered it. So answer up to now, exclusive,
-	// and hand out now as the next since.
-	now := time.Now().Unix()
-	changes, err := a.store.GetSubscriptionChanges(r.Context(), username, since, now)
+	changes, cursor, err := a.store.PullSubscriptionChanges(r.Context(), username, since)
 	if err != nil {
 		a.logger.Error("failed to get subscription changes", "err", err)
 		http.Error(w, "internal error", http.StatusInternalServerError)
 		return
 	}
 
-	a.logger.Debug("device pulled subscription changes", "username", username, "device", deviceID, "since", since, "add", len(changes.Add), "remove", len(changes.Remove))
+	a.logger.Debug("device pulled subscription changes", "username", username, "device", deviceID, "since", since, "cursor", cursor, "add", len(changes.Add), "remove", len(changes.Remove))
 	a.metrics.IncSyncOperation("pull")
-	_ = a.store.UpdateDeviceLastActivity(r.Context(), username, deviceID, time.Now())
+	a.store.TouchDeviceActivity(r.Context(), username, deviceID, time.Now())
+
+	add := changes.Add
+	if add == nil {
+		add = []string{}
+	}
+	remove := changes.Remove
+	if remove == nil {
+		remove = []string{}
+	}
 	writeJSON(w, http.StatusOK, subscriptionChangesResponse{
-		Add:       changes.Add,
-		Remove:    changes.Remove,
-		Timestamp: now,
+		Add:       add,
+		Remove:    remove,
+		Timestamp: cursor,
 	})
 }
 
@@ -161,17 +170,26 @@ func (a *API) handleUploadSubscriptionChanges(w http.ResponseWriter, r *http.Req
 		return
 	}
 
-	beforeFilter := len(req.Add)
-	req.Add = filterValidURLs(req.Add)
-	if len(req.Add) < beforeFilter {
-		a.logger.Warn("some subscription URLs were rejected (only http/https allowed)", "username", username, "device", deviceID, "rejected", beforeFilter-len(req.Add))
-	}
-	a.logger.Debug("device pushed subscription changes", "username", username, "device", deviceID, "add", len(req.Add), "remove", len(req.Remove))
-
+	// Reject a URL present on both sides before any filtering or database
+	// write: the request is atomic and must leave no trace. Check the raw
+	// lists so an overlap is caught even if the shared URL would later be
+	// filtered as an unsupported protocol.
 	if hasOverlap(req.Add, req.Remove) {
 		http.Error(w, "same feed in add and remove", http.StatusBadRequest)
 		return
 	}
+
+	beforeFilterAdd := len(req.Add)
+	req.Add = filterValidURLs(req.Add)
+	if len(req.Add) < beforeFilterAdd {
+		a.logger.Warn("some subscription add URLs were rejected (only http/https allowed)", "username", username, "device", deviceID, "rejected", beforeFilterAdd-len(req.Add))
+	}
+	beforeFilterRemove := len(req.Remove)
+	req.Remove = filterValidURLs(req.Remove)
+	if len(req.Remove) < beforeFilterRemove {
+		a.logger.Warn("some subscription remove URLs were rejected (only http/https allowed)", "username", username, "device", deviceID, "rejected", beforeFilterRemove-len(req.Remove))
+	}
+	a.logger.Debug("device pushed subscription changes", "username", username, "device", deviceID, "add", len(req.Add), "remove", len(req.Remove))
 
 	if err := a.store.UpsertDevice(r.Context(), username, deviceID, DeviceUpdate{}); err != nil {
 		a.logger.Error("failed to ensure device exists", "err", err)
@@ -181,16 +199,20 @@ func (a *API) handleUploadSubscriptionChanges(w http.ResponseWriter, r *http.Req
 
 	a.warnUnmatchedRemovals(r.Context(), username, deviceID, req.Remove)
 
-	now := time.Now().Unix()
-	if err := a.store.UpdateSubscriptions(r.Context(), username, req.Add, req.Remove, now); err != nil {
+	// The store collapses the batch to the effective state transitions and
+	// appends one log event per transition. A repeated identical batch finds
+	// every URL already in the requested state, appends nothing and gets the
+	// same cursor back, so clients do not re-pull in a loop.
+	cursor, err := a.store.PushSubscriptionChanges(r.Context(), username, req.Add, req.Remove)
+	if err != nil {
 		a.logger.Error("failed to update subscriptions", "err", err)
 		http.Error(w, "internal error", http.StatusInternalServerError)
 		return
 	}
 	a.metrics.IncSyncOperation("push")
-	_ = a.store.UpdateDeviceLastActivity(r.Context(), username, deviceID, time.Now())
+	a.store.TouchDeviceActivity(r.Context(), username, deviceID, time.Now())
 	writeJSON(w, http.StatusOK, subscriptionChangeResponse{
-		Timestamp:  now + 1,
+		Timestamp:  cursor,
 		UpdateURLs: [][]string{},
 	})
 }

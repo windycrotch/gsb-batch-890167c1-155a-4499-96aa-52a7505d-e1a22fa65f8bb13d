@@ -383,54 +383,78 @@ func TestHandleUploadSubscriptionChanges_UnmatchedRemoval(t *testing.T) {
 	})
 }
 
+// The push response cursor is the per-user monotonic change-log sequence. A
+// first real change returns a positive cursor and every later effective batch
+// advances it; repeating the same batch keeps it stable (see the dedicated
+// idempotency probe).
 func TestHandleUploadSubscriptionChanges_TimestampAdvances(t *testing.T) {
 	store := newFixtureStore(t)
 	addUser(t, store, User{Username: "testuser", PWHash: testHash("testpass")})
 	api := newTestAPI(store)
 	handler := api.Handler()
 
-	before := time.Now().Unix()
-	body := `{"add":["http://new.com/feed"],"remove":[]}`
-	r := authedRequest(http.MethodPost, "/api/2/subscriptions/testuser/phone1.json", body)
-	w := httptest.NewRecorder()
-	handler.ServeHTTP(w, r)
-
-	if w.Code != http.StatusOK {
-		t.Fatalf("status = %d, want %d", w.Code, http.StatusOK)
+	push := func(body string) subscriptionChangeResponse {
+		t.Helper()
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, authedRequest(http.MethodPost, "/api/2/subscriptions/testuser/phone1.json", body))
+		if w.Code != http.StatusOK {
+			t.Fatalf("status = %d, want %d: %s", w.Code, http.StatusOK, w.Body.String())
+		}
+		var resp subscriptionChangeResponse
+		if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		return resp
 	}
 
-	var resp subscriptionChangeResponse
-	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
-		t.Fatalf("unmarshal: %v", err)
+	first := push(`{"add":["http://new.com/feed"],"remove":[]}`)
+	if first.Timestamp <= 0 {
+		t.Errorf("first response timestamp (%d) should be a positive cursor", first.Timestamp)
 	}
-
-	if resp.Timestamp <= before {
-		t.Errorf("response timestamp (%d) should be strictly greater than request time (%d)", resp.Timestamp, before)
+	second := push(`{"add":["http://other.com/feed"],"remove":[]}`)
+	if second.Timestamp <= first.Timestamp {
+		t.Errorf("cursor should advance with new changes: first=%d second=%d", first.Timestamp, second.Timestamp)
 	}
 }
 
+// The pull cursor is the monotonic change-log sequence: after seeding one
+// change the answer carries that event's sequence, and an empty follow-up pull
+// at that cursor returns the same cursor instead of moving backwards.
 func TestHandleGetSubscriptionChanges_TimestampAdvances(t *testing.T) {
 	store := newFixtureStore(t)
 	addUser(t, store, User{Username: "testuser", PWHash: testHash("testpass")})
+	must(t, store.UpdateSubscriptions(t.Context(), "testuser", []string{"http://new.com/feed"}, nil, time.Now().Unix()))
 	api := newTestAPI(store)
 	handler := api.Handler()
 
-	before := time.Now().Unix()
-	r := authedRequest(http.MethodGet, "/api/2/subscriptions/testuser/phone1.json?since=0", "")
-	w := httptest.NewRecorder()
-	handler.ServeHTTP(w, r)
-
-	if w.Code != http.StatusOK {
-		t.Fatalf("status = %d, want %d", w.Code, http.StatusOK)
+	pull := func(since int64) subscriptionChangesResponse {
+		t.Helper()
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, authedRequest(http.MethodGet, fmt.Sprintf("/api/2/subscriptions/testuser/phone1.json?since=%d", since), ""))
+		if w.Code != http.StatusOK {
+			t.Fatalf("status = %d, want %d: %s", w.Code, http.StatusOK, w.Body.String())
+		}
+		var resp subscriptionChangesResponse
+		if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		return resp
 	}
 
-	var resp subscriptionChangesResponse
-	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
-		t.Fatalf("unmarshal: %v", err)
+	first := pull(0)
+	if first.Timestamp == 0 {
+		t.Fatal("response timestamp should be the delivered event's sequence, got 0")
+	}
+	if !slices.Contains(first.Add, "http://new.com/feed") {
+		t.Errorf("expected seeded change in add, got add=%v remove=%v", first.Add, first.Remove)
 	}
 
-	if after := time.Now().Unix(); resp.Timestamp < before || resp.Timestamp > after {
-		t.Errorf("response timestamp (%d) should be the request time (%d to %d), not ahead of it", resp.Timestamp, before, after)
+	second := pull(first.Timestamp)
+	if second.Timestamp != first.Timestamp {
+		t.Errorf("empty pull at the head cursor returned %d, want stable %d", second.Timestamp, first.Timestamp)
+	}
+	if len(second.Add) != 0 || len(second.Remove) != 0 {
+		t.Errorf("cursor replay delivered changes again: add=%v remove=%v", second.Add, second.Remove)
 	}
 }
 
@@ -491,8 +515,11 @@ func TestHandleGetSubscriptionChanges(t *testing.T) {
 		if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
 			t.Fatalf("unmarshal: %v", err)
 		}
-		if resp.Timestamp == 0 {
-			t.Error("expected non-zero timestamp")
+		// The cursor is the per-user monotonic change sequence: a fresh account
+		// with no changes answers cursor 0, and it only advances after a real
+		// transition (see TestHandleGetSubscriptionChanges_Since).
+		if resp.Timestamp < 0 {
+			t.Errorf("timestamp/cursor = %d, want non-negative sequence", resp.Timestamp)
 		}
 		if resp.Add == nil {
 			t.Error("add should not be nil")
@@ -526,6 +553,8 @@ func TestHandleGetSubscriptionChanges(t *testing.T) {
 func TestHandleGetSubscriptionChanges_Since(t *testing.T) {
 	store := newFixtureStore(t)
 	addUser(t, store, User{Username: "testuser", PWHash: testHash("testpass")})
+	// Three effective transitions get per-user sequences 1 (add a), 2 (add b),
+	// 3 (remove a). The cursor is the sequence, not a wall-clock second.
 	must(t, store.UpdateSubscriptions(t.Context(), "testuser", []string{"http://a.com"}, nil, 100))
 	must(t, store.UpdateSubscriptions(t.Context(), "testuser", []string{"http://b.com"}, nil, 200))
 	must(t, store.UpdateSubscriptions(t.Context(), "testuser", nil, []string{"http://a.com"}, 300))
@@ -534,11 +563,13 @@ func TestHandleGetSubscriptionChanges_Since(t *testing.T) {
 	cases := []struct {
 		since       string
 		add, remove []string
+		wantCursor  int64
 	}{
-		{since: "0", add: []string{"http://b.com"}, remove: []string{"http://a.com"}},
-		{since: "150", add: []string{"http://b.com"}, remove: []string{"http://a.com"}},
-		{since: "250", add: []string{}, remove: []string{"http://a.com"}},
-		{since: "350", add: []string{}, remove: []string{}},
+		{since: "0", add: []string{"http://a.com", "http://b.com"}, remove: []string{"http://a.com"}, wantCursor: 3},
+		{since: "1", add: []string{"http://b.com"}, remove: []string{"http://a.com"}, wantCursor: 3},
+		{since: "2", add: []string{}, remove: []string{"http://a.com"}, wantCursor: 3},
+		{since: "3", add: []string{}, remove: []string{}, wantCursor: 3},
+		{since: "999", add: []string{}, remove: []string{}, wantCursor: 999},
 	}
 	for _, tc := range cases {
 		t.Run("since="+tc.since, func(t *testing.T) {
@@ -551,6 +582,9 @@ func TestHandleGetSubscriptionChanges_Since(t *testing.T) {
 			must(t, json.Unmarshal(w.Body.Bytes(), &resp))
 			if !slices.Equal(resp.Add, tc.add) || !slices.Equal(resp.Remove, tc.remove) {
 				t.Errorf("add = %v, remove = %v, want add = %v, remove = %v", resp.Add, resp.Remove, tc.add, tc.remove)
+			}
+			if resp.Timestamp != tc.wantCursor {
+				t.Errorf("timestamp = %d, want cursor %d", resp.Timestamp, tc.wantCursor)
 			}
 		})
 	}
