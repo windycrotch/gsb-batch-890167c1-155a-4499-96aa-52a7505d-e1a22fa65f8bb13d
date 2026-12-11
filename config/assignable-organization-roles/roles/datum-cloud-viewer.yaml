@@ -1,0 +1,46 @@
+apiVersion: iam.miloapis.com/v1alpha1
+kind: Role
+metadata:
+  name: viewer
+  annotations:
+    kubernetes.io/display-name: Viewer
+    kubernetes.io/description: "View access to all Datum Cloud resources in the organization"
+    taxonomy.miloapis.com/sort-order: "20"
+    taxonomy.miloapis.com/product: "Access Everything"
+spec:
+  launchStage: Beta
+  inheritedRoles:
+    - name: networking.datumapis.com-viewer
+      namespace: milo-system
+    - name: telemetry.miloapis.com-viewer
+      namespace: milo-system
+    - name: quota.miloapis.com-organization-quota-manager
+      namespace: milo-system
+    - name: resourcemanager.miloapis.com-organization-viewer
+      namespace: milo-system
+    - name: resourcemanager.miloapis.com-project-viewer
+      namespace: milo-system
+    - name: dns.networking.miloapis.com-dns-viewer
+      namespace: milo-system
+    - name: ipam.miloapis.com-viewer
+      namespace: milo-system
+    - name: iam-user-invitations-reader
+      namespace: milo-system
+    - name: activity.miloapis.com-viewer
+      namespace: milo-system
+    - name: search.miloapis.com-searcher
+      namespace: milo-system
+    - name: notes-viewer
+      namespace: milo-system
+    - name: identity-service-account-keys-viewer
+      namespace: milo-system
+    - name: iam-service-accounts-viewer
+      namespace: milo-system
+    - name: billing.miloapis.com-viewer
+      namespace: milo-system
+    - name: services.miloapis.com-entitlement-viewer
+      namespace: milo-system
+    - name: compute.datumapis.com-viewer
+      namespace: milo-system
+    - name: locations.miloapis.com-location-viewer
+      namespace: milo-system

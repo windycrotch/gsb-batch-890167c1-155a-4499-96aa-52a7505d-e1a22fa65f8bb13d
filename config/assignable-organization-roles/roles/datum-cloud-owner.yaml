@@ -1,0 +1,46 @@
+apiVersion: iam.miloapis.com/v1alpha1
+kind: Role
+metadata:
+  name: owner
+  annotations:
+    kubernetes.io/display-name: Owner
+    kubernetes.io/description: "Full access to all Datum Cloud resources in the organization"
+    taxonomy.miloapis.com/sort-order: "10"
+    taxonomy.miloapis.com/product: "Access Everything"
+spec:
+  launchStage: Beta
+  inheritedRoles:
+    - name: viewer
+      namespace: datum-cloud
+    - name: core-admin
+      namespace: milo-system
+    - name: iam-organization-admin
+      namespace: milo-system
+    - name: networking.datumapis.com-admin
+      namespace: milo-system
+    - name: telemetry.miloapis.com-admin
+      namespace: milo-system
+    - name: resourcemanager.miloapis.com-project-admin
+      namespace: milo-system
+    - name: resourcemanager.miloapis.com-organization-admin
+      namespace: milo-system
+    - name: dns.networking.miloapis.com-dns-admin
+      namespace: milo-system
+    - name: iam-user-invitations-admin
+      namespace: milo-system
+    - name: notes-admin
+      namespace: milo-system
+    - name: identity-service-account-keys-admin
+      namespace: milo-system
+    - name: iam-service-accounts-admin
+      namespace: milo-system
+    - name: billing.miloapis.com-admin
+      namespace: milo-system
+    - name: services.miloapis.com-entitlement-admin
+      namespace: milo-system
+    - name: compute.datumapis.com-admin
+      namespace: milo-system
+    - name: networking.datumapis.com-locationbinding-viewer
+      namespace: milo-system
+    - name: stripe.billing.miloapis.com-stripe-payment-method-viewer
+      namespace: milo-system
