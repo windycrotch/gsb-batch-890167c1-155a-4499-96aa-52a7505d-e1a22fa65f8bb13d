@@ -29,7 +29,12 @@ func (w loadWorker) Run(ctx context.Context) interface{} {
 }
 ```
 ## Back pressure
-At most `PoolSize` items are in flight at any time (accepted from the input channel but not yet sent to the output channel). If the item at the head of the queue is slow, `Process` stops reading from the input channel once that window is full, instead of buffering completed results without bound.
+At most `PoolSize` items are in flight at any time (accepted from the input channel but not yet sent to the output channel). If the item at the head of the queue is slow, `Process` stops reading from the input channel once that window is full, instead of buffering completed results without bound. A slot is reserved before the next input item is consumed and released only after the ordered result is handed to the output channel, so a blocked head limits the producer's accepted items to `PoolSize` (plus at most the one item the producer has handed to the unbuffered input channel).
+
+## Cancellation and shutdown
+`Process` converges on every ending: the input channel is closed normally, the passed `context.Context` is cancelled, or the two happen at nearly the same time. The output channel is owned by the single ordered-emitter goroutine and is closed exactly once; delivered results stay in submission order with no duplicates. On cancellation, intake and dispatch stop, queued work is not started, and the output channel is closed promptly (the lifecycle tests assert closure within 200ms) without waiting for work that ignores `ctx`. Work functions should still select on `ctx.Done()` inside long-running `Run` implementations so in-flight work returns as soon as cancellation is requested.
+
+The `lifecycle_test.go` suite is repeatable (for example `go test ./... -run 'TestCancel|TestOrder' -count=5 -v` and `go test ./... -run TestBatchLatencyBudget -count=5 -v`) and covers the three shutdown paths, the 200ms close budget, the `PoolSize + 1` head-blocking bound, cancellation stopping backlog work, slot release across cancelled batches, and the P95 latency budget (pool 10, 1000 zero-load items, P95 ≤ 50ms).
 
 ## Demo 
 [Go Playground](https://go.dev/play/p/60b_x0YHzYu)
