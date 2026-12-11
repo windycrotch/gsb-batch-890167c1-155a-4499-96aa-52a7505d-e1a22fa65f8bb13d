@@ -25,8 +25,20 @@ var defaultConfig = Config{
 }
 
 func ReadConfig() (Config, error) {
+	return ReadConfigFrom(ConfigJsonPath)
+}
+
+// ReadConfigFrom reads, standardises and parses the configuration file at path.
+// A parse error is returned to the caller without applying any partial state.
+// The returned configuration starts from the built-in defaults for omitted
+// scalar fields, but every map field is fresh: json.Unmarshal merges into an
+// existing map instead of replacing it, and reusing defaultConfig's shared
+// maps across reloads would keep servers that were removed from the file.
+func ReadConfigFrom(path string) (Config, error) {
 	config := defaultConfig
-	contents, err := os.ReadFile(ConfigJsonPath)
+	config.Servers = map[string]ServerConfig{}
+	config.Logging.Actions = nil
+	contents, err := os.ReadFile(path)
 	if err != nil {
 		return config, err
 	}

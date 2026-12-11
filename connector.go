@@ -9,8 +9,10 @@ import (
 	"net/http"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/gorilla/websocket"
 	"github.com/puzpuzpuz/xsync/v3"
@@ -25,6 +27,10 @@ type Logger struct {
 	Zap *zap.SugaredLogger
 	LoggingConfig
 	Lock sync.RWMutex
+	// fileWriter is the active lumberjack sink. It is closed when the logger is
+	// replaced during a config reload so repeated reloads do not leak file
+	// handles (and the memory/handle growth that comes with them).
+	fileWriter *lumberjack.Logger
 }
 
 // Info calls the underlying zap.Logger if the action should be logged.
@@ -36,19 +42,28 @@ func (l *Logger) Info(action string, args ...interface{}) {
 	}
 }
 
-// CreateZapLogger creates a new zap.Logger instance.
-func CreateZapLogger(config LoggingConfig) *zap.SugaredLogger {
+// createZapLoggerWithSink creates a zap.Logger instance and returns the
+// underlying lumberjack sink (nil when file logging is disabled).
+func createZapLoggerWithSink(config LoggingConfig) (*zap.SugaredLogger, *lumberjack.Logger) {
 	var w zapcore.WriteSyncer
+	var fileWriter *lumberjack.Logger
 	if config.Enabled {
-		w = zapcore.AddSync(&lumberjack.Logger{
+		fileWriter = &lumberjack.Logger{
 			Filename: filepath.Join(config.Path, "octyne.log"),
 			MaxSize:  1, // megabytes
-		})
+		}
+		w = zapcore.AddSync(fileWriter)
 	} else {
 		w = zapcore.AddSync(io.Discard)
 	}
 	return zap.New(zapcore.NewCore(
-		zapcore.NewJSONEncoder(zap.NewProductionEncoderConfig()), w, zap.InfoLevel)).Sugar()
+		zapcore.NewJSONEncoder(zap.NewProductionEncoderConfig()), w, zap.InfoLevel)).Sugar(), fileWriter
+}
+
+// CreateZapLogger creates a new zap.Logger instance.
+func CreateZapLogger(config LoggingConfig) *zap.SugaredLogger {
+	logger, _ := createZapLoggerWithSink(config)
+	return logger
 }
 
 // ExposedProcess contains Process along with connected clients and cached output.
@@ -57,6 +72,108 @@ type ExposedProcess struct {
 	Clients     *xsync.MapOf[chan interface{}, string]
 	Console     string
 	ConsoleLock sync.RWMutex
+
+	// consoleLines tracks the number of retained lines so the scrollback cap
+	// can be enforced without re-splitting the whole buffer on every line.
+	consoleLines int
+	// consoleClosed is set once the console stream has been terminated.
+	consoleClosed atomic.Bool
+	consoleOnce   sync.Once
+	pumpDone      chan struct{}
+}
+
+// appendConsoleLine appends one line to the capped scrollback buffer. The cap
+// is exactly consoleScrollbackLimit lines; oldest lines are dropped first.
+func (ep *ExposedProcess) appendConsoleLine(line string) {
+	ep.ConsoleLock.Lock()
+	defer ep.ConsoleLock.Unlock()
+	if ep.consoleLines == 0 {
+		ep.Console = line
+	} else {
+		ep.Console += "\n" + line
+	}
+	ep.consoleLines++
+	if ep.consoleLines > consoleScrollbackLimit {
+		// Remove the oldest line (up to and including its trailing newline).
+		if idx := strings.IndexByte(ep.Console, '\n'); idx >= 0 {
+			ep.Console = ep.Console[idx+1:]
+		}
+		ep.consoleLines--
+	}
+}
+
+// snapshotConsole returns the current scrollback as a single string for a newly
+// attached subscriber.
+func (ep *ExposedProcess) snapshotConsole() string {
+	ep.ConsoleLock.RLock()
+	defer ep.ConsoleLock.RUnlock()
+	return ep.Console
+}
+
+// consoleIsClosed reports whether the stream has been terminated.
+func (ep *ExposedProcess) consoleIsClosed() bool {
+	return ep.consoleClosed.Load()
+}
+
+// safeClientSend delivers a message to a subscriber channel without ever
+// panicking on a channel that was closed while a disconnect was being
+// processed.
+func safeClientSend(ch chan interface{}, message interface{}) {
+	defer func() { _ = recover() }()
+	ch <- message
+}
+
+// broadcastConsoleEnd sends the explicit terminal signal (nil) to every
+// subscriber after all buffered output lines have been delivered, then clears
+// the client set. Channel ordering guarantees each subscriber reads its lines
+// before the nil sentinel.
+func (ep *ExposedProcess) broadcastConsoleEnd() {
+	ep.consoleClosed.Store(true)
+	ep.Clients.Range(func(connection chan interface{}, _ string) bool {
+		safeClientSend(connection, nil)
+		return true
+	})
+	ep.Clients.Clear()
+}
+
+// closeConsole terminates the console pump by closing the pipe writer. The
+// pump drains remaining output, stops scanning and broadcasts the end signal.
+// It is idempotent.
+func (ep *ExposedProcess) closeConsole() {
+	ep.consoleOnce.Do(func() {
+		ep.consoleClosed.Store(true)
+		if ep.Process != nil && ep.Process.Input != nil {
+			_ = ep.Process.Input.Close()
+		}
+	})
+}
+
+// startConsolePump runs the single line reader for this process for its whole
+// lifetime. There is exactly one pump per ExposedProcess; it never recreates
+// its scanner, so restarting a child generation (which reuses the same pipe)
+// can never cause historical lines to be re-read or re-pushed.
+func (ep *ExposedProcess) startConsolePump() {
+	ep.pumpDone = make(chan struct{})
+	go func() {
+		defer close(ep.pumpDone)
+		scanner := bufio.NewScanner(ep.Output)
+		buf := make([]byte, 0, 64*1024) // Support up to 1 MB lines.
+		scanner.Buffer(buf, 1024*1024)
+		for scanner.Scan() {
+			line := scanner.Text()
+			ep.appendConsoleLine(line)
+			ep.Clients.Range(func(connection chan interface{}, _ string) bool {
+				safeClientSend(connection, line)
+				return true
+			})
+		}
+		if err := scanner.Err(); err != nil {
+			log.Println("Error in " + ep.Name + " console: " + err.Error())
+		}
+		// The output pipe was closed during removal: signal every subscriber
+		// that the console stream has ended instead of leaving it hanging.
+		ep.broadcastConsoleEnd()
+	}()
 }
 
 // Ticket is a one-time ticket usable by browsers to quickly authenticate with the WebSocket API.
@@ -74,6 +191,11 @@ type Connector struct {
 	*Logger
 	Processes *xsync.MapOf[string, *ExposedProcess]
 	Tickets   *xsync.MapOf[string, Ticket]
+
+	// reconcileMu serialises configuration reconciliation (initial boot,
+	// PATCH /config and GET /config/reload) so that concurrent reloads can
+	// never observe a half-applied desired set or create duplicate processes.
+	reconcileMu sync.Mutex
 }
 
 // GetIP gets an IP address from http.Request.RemoteAddr.
@@ -112,8 +234,9 @@ func InitializeConnector(config *Config) *Connector {
 		log.Fatalln("An error occurred while initializing the authenticator!", err)
 	}
 	// Create the connector.
+	zapLogger, fileWriter := createZapLoggerWithSink(config.Logging)
 	connector := &Connector{
-		Logger:        &Logger{LoggingConfig: config.Logging, Zap: CreateZapLogger(config.Logging)},
+		Logger:        &Logger{LoggingConfig: config.Logging, Zap: zapLogger, fileWriter: fileWriter},
 		Processes:     xsync.NewMapOf[string, *ExposedProcess](),
 		Tickets:       xsync.NewMapOf[string, Ticket](),
 		Authenticator: &auth.ReplaceableAuthenticator{Engine: authenticator},
@@ -193,42 +316,35 @@ func (connector *Connector) GetMux(webUi bool) *http.ServeMux {
 	return mux
 }
 
-// AddProcess adds a process to the connector to be accessed via the HTTP API.
-func (connector *Connector) AddProcess(proc *Process) {
+// AddProcess registers a process with the connector to be accessed via the
+// HTTP API and starts its single console pump. It returns the exposed wrapper.
+func (connector *Connector) AddProcess(proc *Process) *ExposedProcess {
 	process := &ExposedProcess{
-		Process: proc,
-		Clients: xsync.NewMapOf[chan interface{}, string](),
-		Console: "",
+		Process:  proc,
+		Clients:  xsync.NewMapOf[chan interface{}, string](),
+		Console:  "",
+		pumpDone: make(chan struct{}),
 	}
+	proc.exposed = process
 	connector.Processes.Store(process.Name, process)
-	// Run a function which will monitor the console output of this process.
-	go (func() {
-		for {
-			scanner := bufio.NewScanner(process.Output)
-			scanner.Split(bufio.ScanLines)
-			buf := make([]byte, 0, 64*1024) // Support up to 1 MB lines.
-			scanner.Buffer(buf, 1024*1024)
-			for scanner.Scan() {
-				m := scanner.Text()
-				// Truncate the console scrollback to 2500 to prevent excess memory usage and download cost.
-				// TODO: These limits aren't exactly the best, it maxes up to 2.5 GB.
-				(func() {
-					process.ConsoleLock.Lock()
-					defer process.ConsoleLock.Unlock()
-					truncate := strings.Split(process.Console, "\n")
-					if len(truncate) >= 2500 {
-						process.Console = strings.Join(truncate[len(truncate)-2500:], "\n")
-					}
-					process.Console = process.Console + "\n" + m
-					process.Clients.Range(func(connection chan interface{}, _ string) bool {
-						connection <- m
-						return true
-					})
-				})()
-			}
-			log.Println("Error in " + process.Name + " console: " + scanner.Err().Error())
+	process.startConsolePump()
+	return process
+}
+
+// removeExposedIfSame deletes the registry entry for ep only when the map still
+// points at that exact instance. This prevents a stale teardown of an old
+// generation/instance from removing a newer entry created by a remove+re-add
+// reload sequence.
+func (connector *Connector) removeExposedIfSame(ep *ExposedProcess) {
+	if ep == nil {
+		return
+	}
+	connector.Processes.Compute(ep.Name, func(old *ExposedProcess, loaded bool) (*ExposedProcess, bool) {
+		if loaded && old == ep {
+			return old, true // delete
 		}
-	})()
+		return old, false // keep the current entry
+	})
 }
 
 func httpError(w http.ResponseWriter, errMsg string, code int) {
@@ -277,16 +393,46 @@ func writeJsonStructRes(w http.ResponseWriter, resp interface{}) error {
 	return json.NewEncoder(w).Encode(resp)
 }
 
-// UpdateConfig updates the connector with the new Config passed in arguments.
+// ReloadConfigFile reads, standardises and parses the configuration at path and
+// only applies it when the whole file is valid. A read/parse failure returns
+// an error without touching the running state, so a failed reload can never
+// leave the panel with a half-updated process set.
+func (connector *Connector) ReloadConfigFile(path string) (Config, error) {
+	config, err := ReadConfigFrom(path)
+	if err != nil {
+		return Config{}, err
+	}
+	connector.UpdateConfig(&config)
+	return config, nil
+}
+
+// UpdateConfig converges the running process set with the desired configuration
+// in config. It is the single reconciliation entry point used by boot,
+// PATCH /config and GET /config/reload.
+//
+// The reconcile lock makes concurrent or repeated reloads idempotent: a server
+// already present is updated in place (never duplicated), servers missing from
+// the registry are created exactly once, and servers absent from the new config
+// are marked for removal and torn down after their child exits.
 func (connector *Connector) UpdateConfig(config *Config) {
-	// Update logged actions.
+	// Update logged actions / logger sink. This never fails: a new sink is
+	// always constructed and the previous file handle is closed to avoid leaks
+	// across hundreds of reloads.
 	func() {
 		connector.Logger.Lock.Lock()
 		defer connector.Logger.Lock.Unlock()
-		connector.Logger.Zap.Sync()
-		connector.Logger.Zap = CreateZapLogger(config.Logging)
+		if connector.Logger.Zap != nil {
+			_ = connector.Logger.Zap.Sync()
+		}
+		if connector.Logger.fileWriter != nil {
+			_ = connector.Logger.fileWriter.Close()
+		}
+		zapLogger, fileWriter := createZapLoggerWithSink(config.Logging)
+		connector.Logger.Zap = zapLogger
 		connector.Logger.LoggingConfig = config.Logging
+		connector.Logger.fileWriter = fileWriter
 	}()
+
 	// Replace authenticator if changed. We are guaranteed that Authenticator is Replaceable.
 	replaceableAuthenticator := connector.Authenticator.(*auth.ReplaceableAuthenticator)
 	replaceableAuthenticator.EngineMutex.Lock()
@@ -304,29 +450,68 @@ func (connector *Connector) UpdateConfig(config *Config) {
 			newAuthenticator, err = auth.NewMemoryAuthenticator(UsersJsonPath)
 		}
 		if err != nil {
-			// TODO: Propagate the error upwards to the user? Failed config reload should be reverted.
+			// Keep the previous authenticator and its working state: a failed
+			// authenticator swap must not degrade the running panel/API.
 			log.Println("Failed to update authenticator during config reload!", err)
 		} else {
-			redisAuthenticator.Close()
+			if usingRedis {
+				redisAuthenticator.Close()
+			}
 			replaceableAuthenticator.Engine = newAuthenticator
 		}
 	}
-	// Add new processes.
-	for key := range config.Servers {
-		if _, ok := connector.Processes.Load(key); !ok {
-			go CreateProcess(key, config.Servers[key], connector)
+
+	// Serialise the actual process-set reconciliation against every other
+	// reload/apply. The lock is held only for map bookkeeping and lifecycle
+	// intent calls; child supervision runs in its own goroutines.
+	connector.reconcileMu.Lock()
+	defer connector.reconcileMu.Unlock()
+
+	// Upsert desired servers in a deterministic order so concurrent observers
+	// and repeated reloads converge identically.
+	names := make([]string, 0, len(config.Servers))
+	for name := range config.Servers {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		serverConfig := config.Servers[name]
+		existing, exists := connector.Processes.Load(name)
+		if !exists {
+			// CreateProcess registers the ExposedProcess before starting the
+			// child, so a concurrent reload will observe the entry and never
+			// create a second one.
+			CreateProcess(name, serverConfig, connector)
+			continue
+		}
+		proc := existing.Process
+		proc.ServerConfigMutex.Lock()
+		proc.ServerConfig = serverConfig
+		proc.ServerConfigMutex.Unlock()
+		// A name that was removed by an earlier reconcile but whose old instance
+		// is still tearing down must be replaced by a fresh instance; otherwise
+		// the stale monitor's cleanup could fight the new configuration.
+		proc.lifeMu.Lock()
+		removing := proc.removing
+		proc.lifeMu.Unlock()
+		if removing {
+			fresh := CreateProcess(name, serverConfig, connector)
+			// The new entry is stored under the same key by AddProcess; the old
+			// instance's compare-and-delete will no-op because the map now points
+			// at the fresh ExposedProcess.
+			_ = fresh
+		} else {
+			// The server is still desired: clear any stale deletion marker.
+			proc.ToDelete.Store(false)
 		}
 	}
-	// Modify/remove existing processes.
+
+	// Remove servers no longer present in the desired configuration. MarkRemoved
+	// stops the child and the monitor removes the map entry + ends the console
+	// once the process has actually exited.
 	connector.Processes.Range(func(key string, value *ExposedProcess) bool {
-		serverConfig, ok := config.Servers[key]
-		if ok {
-			value.Process.ServerConfigMutex.Lock()
-			defer value.Process.ServerConfigMutex.Unlock()
-			value.Process.ServerConfig = serverConfig
-			value.ToDelete.Swap(false)
-		} else {
-			value.ToDelete.Swap(true)
+		if _, ok := config.Servers[key]; !ok {
+			value.Process.MarkRemoved(connector)
 		}
 		return true
 	})

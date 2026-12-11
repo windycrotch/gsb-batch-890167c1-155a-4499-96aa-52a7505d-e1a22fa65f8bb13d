@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -91,19 +92,19 @@ func configReloadEndpoint(connector *Connector, w http.ResponseWriter, r *http.R
 	if user == "" || !hasPerm {
 		return
 	}
-	// Read the new config.
-	config, err := ReadConfig()
+	// Read the new config through the same validate-first path as startup:
+	// an unreadable or invalid file returns an error and leaves the running
+	// state untouched (no half-applied reload).
+	config, err := connector.ReloadConfigFile(ConfigJsonPath)
 	if err != nil {
-		log.Println("An error occurred while attempting to read config! " + err.Error())
+		log.Println("An error occurred while attempting to read/reload config! " + err.Error())
 		httpError(w, "An error occurred while reading config!", http.StatusInternalServerError)
 		return
 	}
-	// Reload the config.
-	connector.UpdateConfig(&config)
 	// Send the response.
 	connector.Info("config.reload", "ip", GetIP(r), "user", user)
 	writeJsonStringRes(w, "{\"success\":true}")
-	info.Println("Config reloaded successfully!")
+	info.Println("Config reloaded successfully! Servers: " + strconv.Itoa(len(config.Servers)))
 }
 
 // GET /servers
@@ -236,29 +237,27 @@ func serverEndpointPost(connector *Connector, w http.ResponseWriter, r *http.Req
 		return
 	}
 	operation := strings.ToUpper(body.String())
-	// Check whether the operation is correct or not.
+	// Check whether the operation is correct or not. Every click is delivered
+	// as an explicit lifecycle intent and serialised per process, so rapid
+	// interleaved START/STOP calls converge to the last effective operation
+	// instead of being dropped by a stale Online check.
 	switch operation {
 	case "START":
-		// Start process if required.
-		if process.Online.Load() != 1 {
-			err = process.StartProcess(connector)
-			connector.Info("server.start", "ip", GetIP(r), "user", user, "server", id)
-		}
+		// Start process (idempotent: a healthy generation is a no-op).
+		err = process.StartProcess(connector)
+		connector.Info("server.start", "ip", GetIP(r), "user", user, "server", id)
 		// Send a response.
 		res := make(map[string]bool)
 		res["success"] = err == nil
 		writeJsonStructRes(w, res) // skipcq GSC-G104
 	case "STOP", "KILL", "TERM":
-		// Stop process if required.
-		if process.Online.Load() == 1 {
-			// Octyne 2.x should drop STOP or move it to SIGTERM.
-			if operation == "KILL" || operation == "STOP" {
-				process.KillProcess()
-				connector.Info("server.kill", "ip", GetIP(r), "user", user, "server", id)
-			} else {
-				process.StopProcess()
-				connector.Info("server.stop", "ip", GetIP(r), "user", user, "server", id)
-			}
+		// Octyne 2.x should drop STOP or move it to SIGTERM.
+		if operation == "KILL" || operation == "STOP" {
+			process.KillProcess()
+			connector.Info("server.kill", "ip", GetIP(r), "user", user, "server", id)
+		} else {
+			process.StopProcess()
+			connector.Info("server.stop", "ip", GetIP(r), "user", user, "server", id)
 		}
 		// Send a response.
 		res := make(map[string]bool)
@@ -378,6 +377,12 @@ func consoleEndpoint(connector *Connector, w http.ResponseWriter, r *http.Reques
 				if !ok {
 					break
 				} else if data == nil {
+					// Explicit end-of-stream for a removed process: send a proper
+					// WebSocket close frame so panel clients observe the terminal
+					// signal instead of a hang or a bare connection drop.
+					_ = c.SetWriteDeadline(time.Now().Add(timeout))
+					_ = c.WriteMessage(websocket.CloseMessage,
+						websocket.FormatCloseMessage(websocket.CloseNormalClosure, "server removed"))
 					c.Close()
 					break
 				} else if r.RemoteAddr != "@" {
@@ -407,10 +412,13 @@ func consoleEndpoint(connector *Connector, w http.ResponseWriter, r *http.Reques
 		})()
 		// Add connection to the process after sending current console output.
 		(func() {
-			process.ConsoleLock.RLock()
-			defer process.ConsoleLock.RUnlock()
-			writeChannel <- process.Console
+			writeChannel <- process.snapshotConsole()
 			process.Clients.Store(writeChannel, token)
+			// If removal completed while this connection was being upgraded,
+			// make sure the new subscriber still receives the end signal.
+			if process.consoleIsClosed() {
+				safeClientSend(writeChannel, nil)
+			}
 		})()
 		// Read messages from the user and execute them.
 		for {

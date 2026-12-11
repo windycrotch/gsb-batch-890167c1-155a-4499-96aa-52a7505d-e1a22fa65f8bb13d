@@ -33,7 +33,7 @@ func portToString(port uint16, defaultPort uint16) string {
 	return ":" + strconv.Itoa(int(port))
 }
 
-var info *log.Logger
+var info = log.New(os.Stdout, "[Octyne] ", log.Flags())
 var ConfigJsonPath = "config.json"
 var UsersJsonPath = "users.json"
 
@@ -62,13 +62,8 @@ func main() {
 	// Setup logging.
 	log.SetOutput(os.Stderr)
 	log.SetPrefix("[Octyne] ")
-	info = log.New(os.Stdout, "[Octyne] ", log.Flags())
+	info.SetOutput(os.Stdout)
 
-	// Get a slice of server names.
-	servers := make([]string, 0, len(config.Servers))
-	for k := range config.Servers {
-		servers = append(servers, k)
-	}
 	info.Println("Config read successfully!")
 
 	// Setup daemon connector.
@@ -80,14 +75,19 @@ func main() {
 		} else if err := connector.Logger.Zap.Sync(); err != nil {
 			log.Println("Error when syncing the logger!", err)
 		}
-		// TODO: connector.Processes.Range(func(key string, value *ExposedProcess) bool { value.StopProcess() })
+		connector.Processes.Range(func(_ string, value *ExposedProcess) bool {
+			value.Process.KillProcess()
+			return true
+		})
 		os.Exit(exitCode)
 	})()
 
-	// Run processes, passing the daemon connector.
-	for _, name := range servers {
-		go CreateProcess(name, config.Servers[name], connector)
-	}
+	// Converge the configured servers into the registry synchronously. This is
+	// the same idempotent reconciliation used by config reloads, so every
+	// configured process is registered (and started when enabled) before the
+	// API begins serving; an immediate reload can never race boot-time creation
+	// and spawn duplicates.
+	connector.UpdateConfig(&config)
 
 	// Listen.
 	apiPort := portToString(config.Port, defaultConfig.Port)
@@ -158,6 +158,11 @@ func main() {
 		sig := <-c
 		log.Printf("Caught signal %s: shutting down.", sig)
 		exitCode = 0
+		// Stop every managed process tree before closing the listeners.
+		connector.Processes.Range(func(_ string, value *ExposedProcess) bool {
+			value.Process.KillProcess()
+			return true
+		})
 		apiServer.Close() // Close both servers, then call the defers in main()
 	}(sigc)
 
