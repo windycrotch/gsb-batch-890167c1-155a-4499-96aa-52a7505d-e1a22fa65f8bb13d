@@ -129,11 +129,21 @@ func (i *IPAMService) AcquireChildPrefix(ctx context.Context, req *v1.AcquireChi
 	if req.GetChildCidr() != "" {
 		resp, err = i.ipamer.AcquireSpecificChildPrefix(ctx, parentCidr, childCidr)
 		if err != nil {
+			if errors.Is(err, goipam.ErrOptimisticLockError) {
+				// A conflict is transient, do not report it as an internal
+				// error. The caller may retry the request.
+				return nil, connect.NewError(connect.CodeAborted, err)
+			}
 			return nil, connect.NewError(connect.CodeInvalidArgument, err)
 		}
 	} else {
 		resp, err = i.ipamer.AcquireChildPrefix(ctx, parentCidr, uint8(length)) // nolint:gosec
 		if err != nil {
+			if errors.Is(err, goipam.ErrOptimisticLockError) {
+				// A conflict is transient, do not report it as an internal
+				// error. The caller may retry the request.
+				return nil, connect.NewError(connect.CodeAborted, err)
+			}
 			return nil, connect.NewError(connect.CodeInvalidArgument, err)
 		}
 	}
@@ -159,6 +169,12 @@ func (i *IPAMService) ReleaseChildPrefix(ctx context.Context, req *v1.ReleaseChi
 
 	err = i.ipamer.ReleaseChildPrefix(ctx, prefix)
 	if err != nil {
+		if errors.Is(err, goipam.ErrOptimisticLockError) {
+			return nil, connect.NewError(connect.CodeAborted, err)
+		}
+		if errors.Is(err, goipam.ErrNotFound) {
+			return nil, connect.NewError(connect.CodeNotFound, err)
+		}
 		return nil, connect.NewError(connect.CodeInvalidArgument, err)
 	}
 	return &v1.ReleaseChildPrefixResponse{

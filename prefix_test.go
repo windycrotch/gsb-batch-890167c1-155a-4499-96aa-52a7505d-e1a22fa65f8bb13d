@@ -1916,6 +1916,7 @@ func TestChildPrefixParallel(t *testing.T) {
 
 		var (
 			g1, _    = errgroup.WithContext(ctx)
+			mu       sync.Mutex
 			children []*Prefix
 		)
 
@@ -1926,7 +1927,9 @@ func TestChildPrefixParallel(t *testing.T) {
 					return fmt.Errorf("error acquiring prefix %d: %w", i, err)
 				}
 
+				mu.Lock()
 				children = append(children, child)
+				mu.Unlock()
 
 				return nil
 			})

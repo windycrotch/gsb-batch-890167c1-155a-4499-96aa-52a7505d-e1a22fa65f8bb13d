@@ -150,8 +150,54 @@ func (i *ipamer) DeletePrefix(ctx context.Context, cidr string) (*Prefix, error)
 	if p == nil {
 		return nil, fmt.Errorf("%w: delete prefix:%s", ErrNotFound, cidr)
 	}
+
+	if p.ParentCidr != "" {
+		// A child prefix is deleted by releasing it from its parent, so that
+		// the parent never keeps a reference to a prefix that does not exist
+		// anymore.
+		unlockParent := i.childPrefixLocks.Lock(parentLockKey(namespace, canonicalCidr(p.ParentCidr)))
+		defer unlockParent()
+
+		// Also lock the child itself so no grandchild can be allocated while it
+		// is being removed. Locks are taken from parent to child, never the
+		// other way around.
+		unlockChild := i.childPrefixLocks.Lock(parentLockKey(namespace, canonicalCidr(p.Cidr)))
+		defer unlockChild()
+
+		// Re-read under the lock, the checks must not race with concurrent
+		// changes to the child.
+		child, err := i.PrefixFrom(ctx, cidr)
+		if err != nil {
+			return nil, fmt.Errorf("%w: delete prefix:%s %w", ErrNotFound, cidr, err)
+		}
+		if child.hasChildPrefixes() {
+			return nil, fmt.Errorf("prefix %s has child prefixes, delete prefix not possible", child.Cidr)
+		}
+		if child.hasIPs() {
+			return nil, fmt.Errorf("prefix %s has ips, delete prefix not possible", child.Cidr)
+		}
+		if err := i.releaseChildPrefixLocked(ctx, namespace, child.ParentCidr, child.Cidr); err != nil {
+			return nil, fmt.Errorf("delete prefix:%s %w", cidr, err)
+		}
+		return child, nil
+	}
+
+	unlock := i.childPrefixLocks.Lock(parentLockKey(namespace, p.Cidr))
+	defer unlock()
+
+	// Re-read after acquiring the lock so the checks below cannot race with a
+	// concurrent child prefix allocation.
+	p, err = i.PrefixFrom(ctx, cidr)
+	if err != nil {
+		return nil, fmt.Errorf("%w: unable to find prefix for cidr:%s error:%s", ErrNotFound, cidr, err.Error())
+	}
 	if p.hasIPs() {
 		return nil, fmt.Errorf("prefix %s has ips, delete prefix not possible", p.Cidr)
+	}
+	if p.hasChildPrefixes() {
+		// Deleting the parent would leave child prefixes behind that point to
+		// a parent that does not exist anymore.
+		return nil, fmt.Errorf("prefix %s has child prefixes, delete prefix not possible", p.Cidr)
 	}
 	prefix, err := i.storage.DeletePrefix(ctx, *p, namespace)
 	if err != nil {
@@ -162,25 +208,47 @@ func (i *ipamer) DeletePrefix(ctx context.Context, cidr string) (*Prefix, error)
 }
 
 func (i *ipamer) AcquireChildPrefix(ctx context.Context, parentCidr string, length uint8) (*Prefix, error) {
+	return i.acquireChildPrefix(ctx, parentCidr, "", int(length))
+}
+
+func (i *ipamer) AcquireSpecificChildPrefix(ctx context.Context, parentCidr, childCidr string) (*Prefix, error) {
+	return i.acquireChildPrefix(ctx, parentCidr, childCidr, 0)
+}
+
+// acquireChildPrefix serializes all child prefix allocations below the same
+// parent prefix. Without that, concurrent allocations read the same parent
+// state, compute the same free child prefix and one of them overwrites the
+// other's reservation in the parent.
+func (i *ipamer) acquireChildPrefix(ctx context.Context, parentCidr, childCidr string, length int) (*Prefix, error) {
 	namespace := namespaceFromContext(ctx)
+	unlock := i.childPrefixLocks.Lock(parentLockKey(namespace, canonicalCidr(parentCidr)))
+	defer unlock()
+
 	var prefix *Prefix
 	err := retryOnOptimisticLock(func() error {
 		var err error
-		prefix, err = i.acquireChildPrefixInternal(ctx, namespace, parentCidr, "", int(length))
+		prefix, err = i.acquireChildPrefixInternal(ctx, namespace, parentCidr, childCidr, length)
 		return err
 	})
 	return prefix, err
 }
 
-func (i *ipamer) AcquireSpecificChildPrefix(ctx context.Context, parentCidr, childCidr string) (*Prefix, error) {
-	namespace := namespaceFromContext(ctx)
-	var prefix *Prefix
-	err := retryOnOptimisticLock(func() error {
-		var err error
-		prefix, err = i.acquireChildPrefixInternal(ctx, namespace, parentCidr, childCidr, 0)
-		return err
-	})
-	return prefix, err
+// parentLockKey returns the key used to serialize mutations of the child
+// prefixes of a parent prefix. The namespace is part of the key so that the
+// same cidr in different namespaces does not share a lock.
+func parentLockKey(namespace, cidr string) string {
+	return namespace + "@" + cidr
+}
+
+// canonicalCidr returns the masked representation of cidr, or cidr itself if
+// it cannot be parsed. It is used to make differently written but equal cidrs
+// map to the same lock.
+func canonicalCidr(cidr string) string {
+	p, err := netip.ParsePrefix(cidr)
+	if err != nil {
+		return cidr
+	}
+	return p.Masked().String()
 }
 
 // acquireChildPrefixInternal will return a Prefix with a smaller length from the given Prefix.
@@ -224,7 +292,6 @@ func (i *ipamer) acquireChildPrefixInternal(ctx context.Context, namespace, pare
 		}
 		ipsetBuilder.RemovePrefix(cpipprefix)
 	}
-
 	ipset, err := ipsetBuilder.IPSet()
 	if err != nil {
 		return nil, fmt.Errorf("error constructing ipset:%w", err)
@@ -264,61 +331,168 @@ func (i *ipamer) acquireChildPrefixInternal(ctx context.Context, namespace, pare
 		return nil, fmt.Errorf("acquired child prefix:%s is not valid", cp.String())
 	}
 
-	child := &Prefix{
-		Cidr:       cp.String(),
-		ParentCidr: parentCidr,
-	}
-
-	parent.availableChildPrefixes[child.Cidr] = false
-	parent.isParent = true
-
-	_, err = i.storage.UpdatePrefix(ctx, *parent, namespace)
-	if err != nil {
-		return nil, fmt.Errorf("unable to update parent prefix:%v error:%w", parent, err)
-	}
-	child, err = i.newPrefix(child.Cidr, parentCidr)
+	child, err := i.newPrefix(cp.String(), parentCidr)
 	if err != nil {
 		return nil, fmt.Errorf("unable to persist created child:%w", err)
 	}
-	_, err = i.storage.CreatePrefix(ctx, *child, namespace)
-	if err != nil {
-		return nil, fmt.Errorf("unable to update parent prefix:%v error:%w", child, err)
+
+	// Reserve the child prefix in the parent first, then create the child
+	// itself. If creating the child fails, the reservation is rolled back so
+	// the parent never references a child that does not exist.
+	if parent.availableChildPrefixes == nil {
+		parent.availableChildPrefixes = make(map[string]bool)
+	}
+	parent.availableChildPrefixes[child.Cidr] = false
+	parent.isParent = true
+
+	if _, err := i.storage.UpdatePrefix(ctx, *parent, namespace); err != nil {
+		return nil, fmt.Errorf("unable to update parent prefix:%v error:%w", parent, err)
 	}
 
-	return child, nil
+	createdChild, err := i.storage.CreatePrefix(ctx, *child, namespace)
+	if err != nil {
+		// The child may already exist from an earlier, partially completed
+		// attempt. In that case keep the reservation and return the stored
+		// record, so a retry of the same request observes a consistent result.
+		if existing, readErr := i.storage.ReadPrefix(ctx, child.Cidr, namespace); readErr == nil {
+			if existing.ParentCidr == parent.Cidr {
+				return &existing, nil
+			}
+			return nil, fmt.Errorf("unable to create child prefix:%q error:%w", child.Cidr, err)
+		}
+
+		if rollbackErr := i.rollbackChildReservation(ctx, namespace, parent.Cidr, child.Cidr); rollbackErr != nil {
+			return nil, fmt.Errorf("unable to create child prefix:%q error:%w, rollback failed:%w", child.Cidr, err, rollbackErr)
+		}
+		return nil, fmt.Errorf("unable to create child prefix:%q error:%w", child.Cidr, err)
+	}
+
+	return &createdChild, nil
+}
+
+// rollbackChildReservation removes a child prefix reservation from the parent
+// after creating the child prefix failed. It re-reads the parent on every
+// attempt so it cannot silently drop a concurrent change to it.
+func (i *ipamer) rollbackChildReservation(ctx context.Context, namespace, parentCidr, childCidr string) error {
+	return retryOnOptimisticLock(func() error {
+		parent, err := i.PrefixFrom(ctx, parentCidr)
+		if err != nil {
+			return err
+		}
+		if _, occupied := parent.availableChildPrefixes[childCidr]; !occupied {
+			return nil
+		}
+		delete(parent.availableChildPrefixes, childCidr)
+		parent.isParent = parent.hasChildPrefixes()
+		_, err = i.storage.UpdatePrefix(ctx, *parent, namespace)
+		return err
+	})
 }
 
 func (i *ipamer) ReleaseChildPrefix(ctx context.Context, child *Prefix) error {
 	namespace := namespaceFromContext(ctx)
+	// Determine the parent from the stored child record, the passed prefix may
+	// be stale or may carry no parent information at all.
+	storedChild, err := i.PrefixFrom(ctx, child.Cidr)
+	if err != nil {
+		return fmt.Errorf("%w: unable to find prefix for cidr:%q error:%s", ErrNotFound, child.Cidr, err.Error())
+	}
+	if storedChild.ParentCidr == "" {
+		// Not a child prefix, report it the same way as a missing parent did
+		// before.
+		_, parentErr := i.PrefixFrom(ctx, storedChild.ParentCidr)
+		return fmt.Errorf("%w: unable to find prefix for cidr:%q error:%s", ErrNotFound, storedChild.ParentCidr, parentErr)
+	}
+
+	unlock := i.childPrefixLocks.Lock(parentLockKey(namespace, canonicalCidr(storedChild.ParentCidr)))
+	defer unlock()
+
+	// Also lock the child itself so a concurrent allocation of a grandchild
+	// cannot add one while the child is being removed. Locks are always taken
+	// from parent to child, never the other way around.
+	unlockChild := i.childPrefixLocks.Lock(parentLockKey(namespace, storedChild.Cidr))
+	defer unlockChild()
+
 	return retryOnOptimisticLock(func() error {
-		return i.releaseChildPrefixInternal(ctx, namespace, child)
+		return i.releaseChildPrefixInternal(ctx, namespace, storedChild.Cidr)
 	})
 }
 
 // releaseChildPrefixInternal will mark this child Prefix as available again.
-func (i *ipamer) releaseChildPrefixInternal(ctx context.Context, namespace string, child *Prefix) error {
-	parent, err := i.PrefixFrom(ctx, child.ParentCidr)
+func (i *ipamer) releaseChildPrefixInternal(ctx context.Context, namespace, childCidr string) error {
+	// Always work with the stored child record, the passed one may be stale
+	// or only partially filled in by the caller.
+	storedChild, err := i.PrefixFrom(ctx, childCidr)
 	if err != nil {
-		return fmt.Errorf("%w: unable to find prefix for cidr:%q error:%s", ErrNotFound, child.ParentCidr, err.Error())
+		return fmt.Errorf("%w: unable to find child prefix for cidr:%q error:%s", ErrNotFound, childCidr, err.Error())
 	}
-	if parent == nil || !parent.isParent {
-		return fmt.Errorf("prefix:%q is no child prefix", child.Cidr)
+	if storedChild.ParentCidr == "" {
+		// Not a child prefix, report it the same way as a missing parent.
+		return fmt.Errorf("%w: unable to find prefix for cidr:%q", ErrNotFound, storedChild.ParentCidr)
 	}
-	if len(child.ips) > 2 {
+
+	return i.releaseChildPrefixLocked(ctx, namespace, storedChild.ParentCidr, storedChild.Cidr)
+}
+
+// releaseChildPrefixLocked deletes the stored child prefix and marks it as
+// available in its parent. The caller must hold the childPrefixLocks lock for
+// the parent.
+func (i *ipamer) releaseChildPrefixLocked(ctx context.Context, namespace, parentCidr, childCidr string) error {
+	parent, err := i.PrefixFrom(ctx, parentCidr)
+	if err != nil {
+		return fmt.Errorf("%w: unable to find prefix for cidr:%q error:%s", ErrNotFound, parentCidr, err.Error())
+	}
+	child, err := i.PrefixFrom(ctx, childCidr)
+	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			// The child is already gone, so nothing is left to release.
+			// Ensure the parent does not keep a stale reservation for it.
+			return i.markChildAvailable(ctx, namespace, parent, childCidr)
+		}
+		return err
+	}
+	if child.ParentCidr != parent.Cidr {
+		return fmt.Errorf("prefix:%q is no child of prefix:%q", childCidr, parentCidr)
+	}
+	if child.hasChildPrefixes() {
+		return fmt.Errorf("prefix %s has child prefixes, deletion not possible", child.Cidr)
+	}
+	if child.hasIPs() {
 		return fmt.Errorf("prefix %s has ips, deletion not possible", child.Cidr)
 	}
 
-	parent.availableChildPrefixes[child.Cidr] = true
-	_, err = i.storage.UpdatePrefix(ctx, *parent, namespace)
-	if err != nil {
-		return fmt.Errorf("unable to update parent:%q to release child prefix:%q :%w", child.ParentCidr, child.Cidr, err)
-	}
-
-	_, err = i.DeletePrefix(ctx, child.Cidr)
+	// Delete the child first. If that fails the parent still references an
+	// existing child, which is consistent. Only afterwards give the address
+	// space back to the parent.
+	_, err = i.storage.DeletePrefix(ctx, *child, namespace)
 	if err != nil {
 		return fmt.Errorf("unable to delete child prefix:%q :%w", child.Cidr, err)
 	}
 
+	if err := i.markChildAvailable(ctx, namespace, parent, child.Cidr); err != nil {
+		// Restore the child so the state stays consistent, the release can be
+		// retried afterwards.
+		if _, recreateErr := i.storage.CreatePrefix(ctx, *child, namespace); recreateErr != nil {
+			return fmt.Errorf("unable to release child prefix:%q in parent:%q error:%w, restore failed:%w", child.Cidr, parent.Cidr, err, recreateErr)
+		}
+		return fmt.Errorf("unable to release child prefix:%q in parent:%q error:%w", child.Cidr, parent.Cidr, err)
+	}
+
+	return nil
+}
+
+// markChildAvailable removes the child prefix from the parents occupied
+// prefixes.
+func (i *ipamer) markChildAvailable(ctx context.Context, namespace string, parent *Prefix, childCidr string) error {
+	if _, occupied := parent.availableChildPrefixes[childCidr]; !occupied {
+		return nil
+	}
+	delete(parent.availableChildPrefixes, childCidr)
+	parent.isParent = parent.hasChildPrefixes()
+	_, err := i.storage.UpdatePrefix(ctx, *parent, namespace)
+	if err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -707,6 +881,16 @@ func (p *Prefix) availablePrefixes() (uint64, []string) {
 		totalAvailable = math.MaxInt32
 	}
 	return totalAvailable, availablePrefixes
+}
+
+// hasChildPrefixes will return true if there are occupied child prefixes
+func (p *Prefix) hasChildPrefixes() bool {
+	for _, available := range p.availableChildPrefixes {
+		if !available {
+			return true
+		}
+	}
+	return false
 }
 
 // acquiredPrefixes return the amount of acquired prefixes of this prefix if this is a parent prefix

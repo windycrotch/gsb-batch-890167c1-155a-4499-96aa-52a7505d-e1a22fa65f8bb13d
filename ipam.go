@@ -76,6 +76,10 @@ type Ipamer interface {
 type ipamer struct {
 	mu      sync.Mutex
 	storage Storage
+	// childPrefixLocks serializes mutations of the child prefixes below the
+	// same parent prefix per namespace. It prevents concurrent allocations
+	// from computing and reserving the same free child prefix.
+	childPrefixLocks keyedLocks
 }
 
 // New returns a Ipamer with in memory storage for networks, prefixes and ips.
