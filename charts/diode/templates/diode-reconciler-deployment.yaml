@@ -1,0 +1,131 @@
+{{- if .Values.diodeReconciler.enabled -}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "diode.reconciler.servicename" . }}
+  namespace: {{ include "diode.namespace" . }}
+  labels:
+    {{- include "diode.labels" . | nindent 4 }}
+    app: {{ include "diode.reconciler.servicename" . }}
+    app.kubernetes.io/component: {{ include "diode.reconciler.servicename" . }}
+  {{- if or .Values.global.commonAnnotations .Values.diodeReconciler.annotations }}
+  annotations:
+    {{- if .Values.diodeReconciler.annotations }}
+    {{- include "common.tplvalues.render" ( dict "value" .Values.diodeReconciler.annotations "context" $ ) | nindent 4 }}
+    {{- end }}
+    {{- if .Values.global.commonAnnotations }}
+    {{- include "common.tplvalues.render" ( dict "value" .Values.global.commonAnnotations "context" $ ) | nindent 4 }}
+    {{- end }}
+  {{-  end }}
+spec:
+  replicas: {{ .Values.diodeReconciler.replicaCount }}
+  selector:
+    matchLabels:
+      {{- include "diode.selectorlabels" . | nindent 6 }}
+      app: {{ include "diode.reconciler.servicename" . }}
+      app.kubernetes.io/component: {{ include "diode.reconciler.servicename" . }}
+  template:
+    metadata:
+      annotations:
+        checksum/config-reconciler: {{ include (printf "%s/diode-reconciler-configmap.yaml" $.Template.BasePath) . | sha256sum }}
+      labels:
+        {{- include "diode.selectorlabels" . | nindent 8 }}
+        app: {{ include "diode.reconciler.servicename" . }}
+        app.kubernetes.io/component: {{ include "diode.reconciler.servicename" . }}
+    spec:
+      serviceAccountName: {{ include "diode.reconciler.serviceaccountname" . }}
+      {{- if .Values.diodeReconciler.image.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml .Values.diodeReconciler.image.imagePullSecrets | nindent 8 }}
+      {{- end }}
+      {{- with .Values.diodeReconciler.podSecurityContext }}
+      securityContext:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      initContainers:
+        {{- if .Values.global.diode.reconciler.waitForRedis }}
+        - name: wait-for-redis
+          image: {{ include "diode.busybox.image" . }}
+          imagePullPolicy: {{ include "diode.busybox.imagepullpolicy" . }}
+          {{- with .Values.global.diode.busybox.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          command:
+            - sh
+            - -c
+            - |
+              until nc -z {{ include "diode.redis.hostname" . }} {{ include "diode.redis.port" . }}; do
+                echo "Waiting for Redis server";
+                sleep 3;
+              done;
+              echo "Redis server is up and running";
+        {{- end }}
+        {{- if .Values.global.diode.reconciler.waitForPostgres }}
+        - name: wait-for-postgres
+          image: {{ include "diode.busybox.image" . }}
+          imagePullPolicy: {{ include "diode.busybox.imagepullpolicy" . }}
+          {{- with .Values.global.diode.busybox.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          command:
+            - sh
+            - -c
+            - |
+              until nc -z {{ include "diode.postgresql.hostname" . }} {{ include "diode.postgresql.port" . }}; do
+                echo "Waiting for PostgreSQL server";
+                sleep 3;
+              done;
+              echo "PostgreSQL server is up and running";
+        {{- end }}
+        {{- if .Values.diodeReconciler.extraInitContainers }}
+        {{- include "common.tplvalues.render" ( dict "value" .Values.diodeReconciler.extraInitContainers "context" $ ) | nindent 8 }}
+        {{- end }}
+      containers:
+        - name: {{ include "diode.reconciler.servicename" . }}
+          image: "{{ .Values.diodeReconciler.image.repository }}:{{ .Values.diodeReconciler.image.tag }}"
+          imagePullPolicy: {{ .Values.diodeReconciler.image.pullPolicy | default "IfNotPresent" }}
+          ports:
+            - containerPort: {{ .Values.diodeReconciler.containerPort | default 8081 }}
+          {{- with .Values.diodeReconciler.securityContext }}
+          securityContext:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- with .Values.diodeReconciler.resources }}
+          resources:
+            {{- toYaml .| nindent 12 }}
+          {{- end }}
+          env:
+            {{- if or (not .Values.diodeReconciler.existingSecret) (include "diode.postgresql.externalcredentials" .) }}
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "diode.postgresql.secretname" . }}
+                  key: {{ include "diode.postgresql.secretkey" . }}
+            {{- end }}
+            {{- if .Values.diodeReconciler.extraEnvs }}
+            {{- include "common.tplvalues.render" (dict "value" .Values.diodeReconciler.extraEnvs "context" $) | nindent 12 }}
+            {{- end }}
+          envFrom:
+            - configMapRef:
+                name: {{ include "diode.reconciler.configmap" . }}
+            - secretRef:
+                name: {{ include "diode.reconciler.secret" . }}
+            - secretRef:
+                name: {{ include "diode.auth.oauth2.secret" . }}
+          volumeMounts:
+            {{- if .Values.diodeReconciler.extraVolumeMounts }}
+            {{- include "common.tplvalues.render" (dict "value" .Values.diodeReconciler.extraVolumeMounts "context" $) | nindent 12 }}
+            {{- end }}
+            - name: oauth2-secret
+              mountPath: /etc/config/oauth2/client
+              readOnly: true
+      volumes:
+        {{- if .Values.diodeReconciler.extraVolumes }}
+        {{- include "common.tplvalues.render" (dict "value" .Values.diodeReconciler.extraVolumes "context" $) | nindent 8 }}
+        {{- end }}
+        - name: oauth2-secret
+          secret:
+            secretName: {{ include "diode.auth.oauth2.secret" . }}
+{{- end }}

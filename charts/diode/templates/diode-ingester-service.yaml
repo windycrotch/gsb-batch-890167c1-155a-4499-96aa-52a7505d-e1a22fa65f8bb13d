@@ -1,0 +1,23 @@
+{{- if .Values.diodeIngester.enabled -}}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "diode.ingester.servicename" . }}
+  namespace: {{ include "diode.namespace" . }}
+  labels:
+    {{- include "diode.labels" . | nindent 4 }}
+    app: {{ include "diode.ingester.servicename" . }}
+    app.kubernetes.io/component: {{ include "diode.ingester.servicename" . }}
+  {{- if .Values.global.commonAnnotations }}
+  annotations: {{- include "common.tplvalues.render" ( dict "value" .Values.global.commonAnnotations "context" $ ) | nindent 4 }}
+  {{- end }}
+spec:
+  type: ClusterIP
+  selector:
+    app: {{ include "diode.ingester.servicename" . }}
+  ports:
+    - name: grpc
+      port: {{ .Values.diodeIngester.containerPort }}
+      targetPort: {{ .Values.diodeIngester.containerPort }}
+      protocol: TCP
+{{- end }}

@@ -1,0 +1,149 @@
+name: Semantic Release - Get Next Version
+on:
+  workflow_call:
+    inputs:
+      app_name:
+        type: string
+        required: true
+      app_dir:
+        type: string
+        required: true
+    outputs:
+      new-release-published:
+        value: ${{ jobs.get-next-version.outputs.new-release-published }}
+      new-release-version:
+        value: ${{ jobs.get-next-version.outputs.new-release-version }}
+      short-sha:
+        value: ${{ jobs.get-next-version.outputs.short-sha }}
+
+env:
+  GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+  SLACK_SEMANTIC_RELEASE_WEBHOOK: ${{ secrets.SLACK_OBSERVABILITY_RELEASE_WEBHOOK }}
+
+permissions:
+  contents: write
+
+jobs:
+  get-next-version:
+    name: Semantic release get next version
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: ${{ inputs.app_dir }}
+    env:
+      APP_NAME: ${{ inputs.app_name }}
+      APP_DIR: ${{ inputs.app_dir }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "lts/*"
+      - name: Write package.json
+        uses: DamianReeves/write-file-action@6929a9a6d1807689191dcc8bbe62b54d70a32b42 # v1.3
+        with:
+          path: ${{ env.APP_DIR }}/package.json
+          write-mode: overwrite
+          contents: |
+            {
+              "name": "${{ env.APP_NAME }}",
+              "version": "1.0.0",
+              "devDependencies": {
+                "semantic-release-export-data": "^1.0.1",
+                "semantic-release": "25.0.0-beta.6",
+                "@semantic-release/changelog": "^6.0.3",
+                "@semantic-release/commit-analyzer": "^9.0.2",
+                "@semantic-release/github": "^8.0.0",
+                "@semantic-release/release-notes-generator": "^10.0.0"
+              }
+            }
+      - name: Write .releaserc.json
+        uses: DamianReeves/write-file-action@6929a9a6d1807689191dcc8bbe62b54d70a32b42 # v1.3
+        with:
+          path: ${{ env.APP_DIR }}/.releaserc.json
+          write-mode: overwrite
+          contents: |
+            {
+              "branches": "release",
+              "repositoryUrl": "https://github.com/netboxlabs/diode",
+              "debug": "true",
+              "tagFormat": "${{ env.APP_NAME }}/v${version}",
+              "plugins": [
+                ["semantic-release-export-data"],
+                ["@semantic-release/commit-analyzer", {
+                  "releaseRules": [
+                    { "message": "*", "release": "patch"},
+                    { "message": "fix*", "release": "patch" },
+                    { "message": "feat*", "release": "minor" },
+                    { "message": "perf*",  "release": "major" }
+                  ]
+                }],
+                "@semantic-release/release-notes-generator",
+                [
+                  "@semantic-release/changelog",
+                  {
+                    "changelogFile": "CHANGELOG.md",
+                    "changelogTitle": "# Semantic Versioning Changelog"
+                  }
+                ],
+                [
+                  "@semantic-release/github",
+                  {
+                    "assets": [
+                      {
+                        "path": "release/**"
+                      }
+                    ]
+                  }
+                ]
+              ]
+            }
+      - name: setup semantic-release
+        run: npm install --legacy-peer-deps
+      - name: release dry-run
+        env:
+          SLACK_WEBHOOK: ${{ secrets.SLACK_OBSERVABILITY_RELEASE_WEBHOOK }}
+        run: npx semantic-release --debug --dry-run
+        id: get-next-version
+      - name: Set short sha output
+        id: short-sha
+        run: echo "short-sha=${GITHUB_SHA::7}" >> $GITHUB_OUTPUT
+      - name: Set release version
+        if: steps.get-next-version.outputs.new-release-published != ''
+        id: release-version
+        env:
+          SHORT_SHA: ${{ steps.short-sha.outputs.short-sha }}
+          NEXT_RELEASE_VERSION: ${{ steps.get-next-version.outputs.new-release-version }}
+        run: |
+          echo "release-version=`echo $NEXT_RELEASE_VERSION | sed 's/${APP_NAME}-v//g'`" >> $GITHUB_OUTPUT
+          
+          # store version in file for this app
+          mkdir -p versions
+          echo "$NEXT_RELEASE_VERSION" > "versions/${{ env.APP_NAME}}_${{ env.SHORT_SHA }}.txt"
+
+      - name: Upload version artifact
+        if: steps.get-next-version.outputs.new-release-published != ''
+        uses: actions/upload-artifact@v4
+        env:
+          SHORT_SHA: ${{ steps.short-sha.outputs.short-sha }}
+        with:
+          name: version-${{ env.APP_NAME }}_${{ env.SHORT_SHA }}
+          path: ${{ env.APP_DIR }}/versions/${{ env.APP_NAME }}_${{ env.SHORT_SHA }}.txt
+          retention-days: 1
+
+    outputs:
+      new-release-published: ${{ steps.get-next-version.outputs.new-release-published }}
+      new-release-version: ${{ steps.release-version.outputs.release-version }}
+      short-sha: ${{ steps.short-sha.outputs.short-sha }}
+
+  confirm-version:
+    name: Next version ${{ needs.get-next-version.outputs.new-release-version }}
+    runs-on: ubuntu-latest
+    needs: get-next-version
+    if: needs.get-next-version.outputs.new-release-published == 'true'
+    steps:
+      - uses: actions/checkout@v4
+      - name: Confirm version
+        env:
+          NEXT_RELEASE_VERSION: ${{ needs.get-next-version.outputs.new-release-version }}
+          NEXT_RELEASE_SHORT_SHA: ${{ needs.get-next-version.outputs.short-sha }}
+        run: echo "The new release version is $NEXT_RELEASE_VERSION commit $NEXT_RELEASE_SHORT_SHA"

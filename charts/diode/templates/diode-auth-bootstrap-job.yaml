@@ -1,0 +1,91 @@
+{{- if .Values.diodeAuthBootstrap.enabled -}}
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ include "diode.auth.bootstrapjobname" . }}
+  namespace: {{ include "diode.namespace" . }}
+  labels:
+    {{- include "diode.labels" . | nindent 4 }}
+    app.kubernetes.io/component: {{ include "diode.auth.bootstrapjobname" . }}
+  {{- if or .Values.global.commonAnnotations .Values.diodeAuthBootstrap.job.annotations }}
+  annotations:
+    {{- if .Values.diodeAuthBootstrap.job.annotations }}
+    {{- include "common.tplvalues.render" ( dict "value" .Values.diodeAuthBootstrap.job.annotations "context" $ ) | nindent 4 }}
+    {{- end }}
+    {{- if .Values.global.commonAnnotations }}
+    {{- include "common.tplvalues.render" ( dict "value" .Values.global.commonAnnotations "context" $ ) | nindent 4 }}
+    {{- end }}
+  {{-  end }}
+spec:
+  backoffLimit: {{ .Values.diodeAuthBootstrap.job.backoffLimit }}
+  template:
+    metadata:
+      labels:
+        {{- include "diode.selectorlabels" . | nindent 8 }}
+        app.kubernetes.io/component: {{ include "diode.auth.bootstrapjobname" . }}
+    spec:
+      serviceAccountName: {{ include "diode.auth.serviceaccountname" . }}
+      {{- if .Values.diodeAuthBootstrap.image.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml .Values.diodeAuthBootstrap.image.imagePullSecrets | nindent 8 }}
+      {{- end }}
+      {{- with .Values.diodeAuthBootstrap.job.podSecurityContext }}
+      securityContext:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      initContainers:
+        {{- if .Values.hydra.enabled }}
+        - name: wait-for-oauth2-server
+          image: {{ include "diode.busybox.image" . }}
+          imagePullPolicy: {{ include "diode.busybox.imagepullpolicy" . }}
+          {{- with .Values.global.diode.busybox.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          command:
+            - sh
+            - -c
+            - |
+              host={{ include "diode.hydra.public.hostname" . }}
+              port={{ include "diode.hydra.public.port" . }}
+              until nc -z $host $port; do
+                echo "Waiting for OAuth2 server";
+                sleep 3;
+              done;
+              echo "OAuth2 server is up and running";
+        {{- end }}
+        {{- if .Values.diodeAuthBootstrap.job.extraInitContainers }}
+        {{- include "common.tplvalues.render" ( dict "value" .Values.diodeAuthBootstrap.job.extraInitContainers "context" $ ) | nindent 8 }}
+        {{- end }}
+      containers:
+        - name: {{ include "diode.auth.bootstrapjobname" . }}
+          image: "{{ .Values.diodeAuthBootstrap.image.repository }}:{{ .Values.diodeAuthBootstrap.image.tag }}"
+          imagePullPolicy: {{ .Values.diodeAuthBootstrap.image.pullPolicy | default "IfNotPresent" }}
+          command: ["/bin/sh", "/etc/config/oauth2/bootstrap-clients.sh"]
+          {{- with .Values.diodeAuthBootstrap.job.securityContext }}
+          securityContext:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- with .Values.diodeAuthBootstrap.job.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          env:
+            - name: HYDRA_ADMIN_URL
+              value: {{ include "diode.hydra.admin.url" . }}
+          volumeMounts:
+            {{- if .Values.diodeAuthBootstrap.job.extraVolumeMounts }}
+            {{- include "common.tplvalues.render" (dict "value" .Values.diodeAuthBootstrap.job.extraVolumeMounts "context" $) | nindent 12 }}
+            {{- end }}
+            - name: oauth2-secret
+              mountPath: /etc/config/oauth2/client
+              readOnly: true
+      volumes:
+        {{- if .Values.diodeAuthBootstrap.job.extraVolumes }}
+        {{- include "common.tplvalues.render" (dict "value" .Values.diodeAuthBootstrap.job.extraVolumes "context" $) | nindent 8 }}
+        {{- end }}
+        - name: oauth2-secret
+          secret:
+            secretName: {{ include "diode.auth.oauth2.secret" . }}
+      restartPolicy: OnFailure
+{{- end }}

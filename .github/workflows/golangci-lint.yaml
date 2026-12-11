@@ -1,0 +1,34 @@
+name: Go - lint
+on:
+  push:
+    branches:
+      - "!release"
+    paths:
+      - "diode-server/**"
+  pull_request:
+    paths:
+      - "diode-server/**"
+
+permissions:
+  contents: read
+
+jobs:
+  golangci:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: diode-server/go.mod
+          cache-dependency-path: diode-server/go.sum
+      - name: Lint
+        uses: golangci/golangci-lint-action@e7fa5ac41e1cf5b7d48e45e42232ce7ada589601 #v9.1.0
+        with:
+          # Pinned: v2.13.0 bundles staticcheck v0.8.0-rc.1, whose nilness
+          # analyzer panics on the sentry-go dependency.
+          # https://github.com/golangci/golangci-lint/issues/6733
+          version: v2.12.2
+          working-directory: diode-server
+          args: --config ../.github/golangci.yaml

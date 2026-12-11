@@ -1,0 +1,42 @@
+mockname: "{{.InterfaceName}}"
+filename: "{{.InterfaceName | lower }}.go"
+with-expecter: true
+issue-845-fix: true
+resolve-type-alias: False
+disable-func-mocks: true
+packages:
+  github.com/netboxlabs/diode/diode-server/netboxdiodeplugin:
+    config:
+      all: true
+      dir: "{{.InterfaceDir}}/mocks"
+      outpkg: mocks
+  github.com/netboxlabs/diode/diode-server/ingester:
+    config:
+      all: true
+      dir: "{{.InterfaceDir}}/mocks"
+      outpkg: mocks
+  github.com/netboxlabs/diode/diode-server/reconciler:
+    config:
+      all: true
+      dir: "{{.InterfaceDir}}/mocks"
+      outpkg: mocks
+  github.com/netboxlabs/diode/diode-server/graph:
+    config:
+      all: true
+      dir: "{{.InterfaceDir}}/mocks"
+      outpkg: mocks
+  github.com/netboxlabs/diode/diode-server/entitymatcher:
+    config:
+      all: true
+      dir: "{{.InterfaceDir}}/mocks"
+      outpkg: mocks
+  github.com/netboxlabs/diode/diode-server/auth:
+    config:
+      all: true
+      dir: "{{.InterfaceDir}}/mocks"
+      outpkg: mocks
+  github.com/netboxlabs/diode/diode-server/telemetry:
+    config:
+      all: true
+      dir: "{{.InterfaceDir}}/mocks"
+      outpkg: mocks

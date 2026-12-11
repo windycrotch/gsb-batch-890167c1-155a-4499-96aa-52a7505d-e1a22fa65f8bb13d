@@ -1,0 +1,13 @@
+version: v2
+inputs:
+  - proto_file: diode/v1/ingester.proto
+plugins:
+  - local: protoc-gen-go
+    out: ../../diode-sdk-go/
+    opt: module=github.com/netboxlabs/diode-sdk-go
+  - remote: buf.build/grpc/go:v1.3.0
+    out: ../../diode-sdk-go/
+    opt: module=github.com/netboxlabs/diode-sdk-go
+  - remote: buf.build/bufbuild/validate-go:v1.0.4
+    out: ../../diode-sdk-go/
+    opt: module=github.com/netboxlabs/diode-sdk-go
