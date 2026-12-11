@@ -1,0 +1,21 @@
+# mechanic — minimal values
+# The absolute minimum required to run mechanic.
+# Copy this file and fill in the three required fields.
+#
+# Install:
+#   kubectl create namespace mechanic
+#   # Create required secrets first — see NOTES.txt in the chart
+#   helm install mechanic charts/mechanic/ -n mechanic -f values-minimal.yaml
+
+gitops:
+  repo: "myorg/my-gitops-repo"        # required: GitHub org/repo
+  manifestRoot: "kubernetes"           # required: path within repo to manifests
+
+agentType: opencode
+
+# All other values use safe defaults:
+#   stabilisationWindow: 120s
+#   maxConcurrentJobs:   3
+#   agentRBACScope:      cluster
+#   networkPolicy:       disabled
+#   minSeverity:         low (all findings dispatched)

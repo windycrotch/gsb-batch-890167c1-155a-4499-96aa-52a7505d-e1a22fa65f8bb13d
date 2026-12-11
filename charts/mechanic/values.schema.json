@@ -1,0 +1,379 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "nameOverride": {
+      "type": "string",
+      "description": "Override the chart name component used in resource names."
+    },
+    "fullnameOverride": {
+      "type": "string",
+      "description": "Override the fully-qualified app name used in resource names."
+    },
+    "imagePullSecrets": {
+      "type": "array",
+      "description": "Image pull secrets for the watcher Deployment.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "name": { "type": "string" }
+        },
+        "required": ["name"]
+      }
+    },
+    "podAnnotations": {
+      "type": "object",
+      "description": "Annotations added to the watcher Pod."
+    },
+    "podLabels": {
+      "type": "object",
+      "description": "Extra labels added to the watcher Pod."
+    },
+    "serviceAccount": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "annotations": {
+          "type": "object",
+          "description": "Annotations to add to the watcher ServiceAccount. Use for IRSA, GCP Workload Identity, etc."
+        }
+      }
+    },
+    "nodeSelector": {
+      "type": "object",
+      "description": "Node selector for the watcher Deployment Pod."
+    },
+    "tolerations": {
+      "type": "array",
+      "description": "Tolerations for the watcher Deployment Pod."
+    },
+    "affinity": {
+      "type": "object",
+      "description": "Affinity rules for the watcher Deployment Pod."
+    },
+    "watcher": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "image": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "repository": { "type": "string" },
+            "tag": { "type": "string" },
+            "pullPolicy": {
+              "type": "string",
+              "enum": ["Always", "IfNotPresent", "Never"]
+            }
+          }
+        },
+        "logLevel": {
+          "type": "string",
+          "enum": ["debug", "info", "warn", "error"]
+        },
+        "stabilisationWindowSeconds": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "maxConcurrentJobs": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "remediationJobTTLSeconds": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "sinkType": {
+          "type": "string"
+        },
+        "injectionDetectionAction": {
+          "type": "string",
+          "enum": ["log", "suppress"]
+        },
+        "maxInvestigationRetries": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Maximum investigation retries per RemediationJob before permanently failing."
+        },
+        "watchNamespaces": {
+          "type": "string",
+          "description": "Comma-separated namespaces the watcher monitors. Empty = all namespaces."
+        },
+        "excludeNamespaces": {
+          "type": "string",
+          "description": "Comma-separated namespaces the watcher ignores. Empty = no exclusions."
+        },
+        "dryRun": {
+          "type": "boolean",
+          "description": "Enable dry-run mode. Blocks write operations; stores investigation reports in a ConfigMap."
+        },
+        "prAutoClose": {
+          "type": "boolean",
+          "description": "Automatically close open GitHub PRs when the underlying finding resolves."
+        },
+        "correlation": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {
+              "type": "boolean",
+              "description": "Enable multi-signal correlation. When false, every finding dispatches immediately."
+            },
+            "windowSeconds": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "Seconds to hold Pending jobs before dispatching (correlation window)."
+            },
+            "multiPodThreshold": {
+              "type": "integer",
+              "minimum": 1,
+              "description": "Minimum number of pods failing on the same node to trigger MultiPodSameNodeRule."
+            }
+          }
+        },
+        "resources": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "Resource requests and limits for the watcher Deployment container.",
+          "properties": {
+            "requests": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "cpu": { "type": "string" },
+                "memory": { "type": "string" }
+              }
+            },
+            "limits": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "cpu": { "type": "string" },
+                "memory": { "type": "string" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "agent": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "image": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "repository": { "type": "string" },
+            "tag": { "type": "string" }
+          }
+        },
+        "type": {
+          "type": "string",
+          "enum": ["opencode", "claude"],
+          "description": "Agent runner type. Controls which AI agent binary runs inside the Job."
+        },
+        "resources": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "requests": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "cpu": { "type": "string" },
+                "memory": { "type": "string" }
+              }
+            },
+            "limits": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "cpu": { "type": "string" },
+                "memory": { "type": "string" }
+              }
+            }
+          }
+        },
+        "activeDeadlineSeconds": {
+          "type": "integer",
+          "minimum": 60,
+          "description": "Hard timeout in seconds for agent investigation Jobs."
+        },
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "scope": {
+              "type": "string",
+              "enum": ["cluster", "namespace"],
+              "description": "RBAC scope for the agent Job. When 'namespace', watchNamespaces must also be set."
+            },
+            "watchNamespaces": {
+              "type": "string",
+              "description": "Comma-separated namespaces the agent is permitted to read when scope is 'namespace'."
+            }
+          }
+        },
+        "prompt": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "coreOverride": {
+              "type": "string",
+              "description": "Full core prompt content override."
+            },
+            "agentOverride": {
+              "type": "string",
+              "description": "Full agent-specific prompt content override for the selected agent type."
+            }
+          }
+        },
+        "selfRemediation": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "maxDepth": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 10,
+              "description": "Maximum self-remediation chain depth. 0 disables self-remediation."
+            },
+            "cooldownSeconds": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 3600,
+              "description": "Minimum time between allowed self-remediations in seconds. 0 disables circuit breaker."
+            },
+            "disableCascadeCheck": {
+              "type": "boolean",
+              "description": "Disable cascade check."
+            },
+            "cascadeNamespaceThreshold": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "Number of failing namespaces that triggers a cascade abort."
+            },
+            "cascadeNodeCacheTTLSeconds": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "How long in seconds node failure data is cached for cascade detection."
+            }
+          }
+        },
+        "security": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "hardening": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "enabled": {
+                  "type": "boolean",
+                  "description": "Block kubectl get/describe secret(s), get all, exec, and port-forward in agent Jobs."
+                },
+                "extraRedactPatterns": {
+                  "type": "array",
+                  "items": { "type": "string" },
+                  "description": "Additional RE2 regex patterns applied by the watcher and agent redact binary."
+                }
+              }
+            },
+            "kyverno": {
+              "type": "object",
+              "additionalProperties": false,
+              "description": "Optional Kyverno ClusterPolicy enforcing agent hardening rules. Requires Kyverno v1.9+.",
+              "properties": {
+                "enabled": {
+                  "type": "boolean",
+                  "description": "Enable the Kyverno ClusterPolicy. Default: false."
+                },
+                "allowedImagePrefix": {
+                  "type": "string",
+                  "description": "Image prefix enforced on mechanic-agent Job containers. Empty disables image enforcement."
+                }
+              }
+            },
+            "networkPolicy": {
+              "type": "object",
+              "additionalProperties": false,
+              "description": "NetworkPolicy restricting agent Job egress. Requires a CNI that enforces NetworkPolicy.",
+              "properties": {
+                "enabled": {
+                  "type": "boolean"
+                },
+                "apiServerPort": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 65535,
+                  "description": "Port used by the Kubernetes API server. Standard is 6443."
+                },
+                "additionalEgressRules": {
+                  "type": "array",
+                  "description": "Optional additional egress rules appended verbatim to the NetworkPolicy spec."
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "gitops": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["repo", "manifestRoot"],
+      "properties": {
+        "repo": {
+          "type": "string",
+          "description": "GitHub repository in org/repo format. Required."
+        },
+        "manifestRoot": {
+          "type": "string",
+          "description": "Path within the repository containing Kubernetes manifests. Required."
+        }
+      }
+    },
+    "createNamespace": {
+      "type": "boolean",
+      "description": "Create Release.Namespace if it does not exist."
+    },
+    "rbac": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "create": {
+          "type": "boolean",
+          "description": "Create RBAC resources. Set to false if you manage RBAC externally."
+        }
+      }
+    },
+    "metrics": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "description": "Expose a metrics Service on port 8080."
+        },
+        "serviceMonitor": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {
+              "type": "boolean",
+              "description": "Create a Prometheus Operator ServiceMonitor CR."
+            },
+            "interval": { "type": "string" },
+            "scrapeTimeout": { "type": "string" },
+            "labels": {
+              "type": "object",
+              "description": "Additional labels for the ServiceMonitor."
+            }
+          }
+        }
+  }
+}
+
+}

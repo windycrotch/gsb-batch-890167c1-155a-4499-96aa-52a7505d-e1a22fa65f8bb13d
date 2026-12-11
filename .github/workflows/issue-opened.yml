@@ -1,0 +1,28 @@
+# Issue Opened — thin caller delegating to the reusable workflow in
+# lenaxia/ai-workflows (issue-opened.yml). The reusable workflow runs the
+# issue-responder AI, posts the command footer, and configures git identity.
+#
+# Pinned to ai-workflows v0.2.9 — bump by editing the tag below (or via
+# propagate.yml in ai-workflows).
+#
+# Registered consumer: lenaxia/k8s-mechanic
+# (see ai-workflows/consumers/k8s-mechanic.yaml).
+name: Issue Opened
+
+on:
+  issues:
+    types: [opened]
+
+permissions:
+  id-token: write
+  contents: read
+  issues: write
+  pull-requests: write
+
+jobs:
+  respond:
+    uses: lenaxia/ai-workflows/.github/workflows/issue-opened.yml@v0.2.31
+    secrets: inherit
+    with:
+      version: v0.2.9
+      project_name: k8s-mechanic

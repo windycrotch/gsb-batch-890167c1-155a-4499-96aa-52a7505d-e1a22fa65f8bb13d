@@ -1,0 +1,34 @@
+apiVersion: v2
+name: mechanic
+description: Kubernetes-native SRE remediation bot — watches cluster failures, spawns an LLM agent, and opens GitOps pull requests with proposed fixes.
+type: application
+version: 0.4.6
+appVersion: v0.4.6
+kubeVersion: ">=1.28.0-0"
+keywords:
+  - kubernetes
+  - sre
+  - remediation
+  - gitops
+  - ai
+  - llm
+  - opencode
+home: https://github.com/lenaxia/k8s-mechanic
+sources:
+  - https://github.com/lenaxia/k8s-mechanic
+maintainers:
+  - name: lenaxia
+    url: https://github.com/lenaxia
+annotations:
+  artifacthub.io/license: Apache-2.0
+  artifacthub.io/signKey: |
+    fingerprint: ""
+    url: https://github.com/lenaxia.gpg
+  artifacthub.io/changes: |
+    - kind: changed
+      description: "Resource requests and limits are now optional (default nil) for both watcher and agent — no limits are applied unless explicitly configured"
+    - kind: added
+      description: "AGENT_ACTIVE_DEADLINE_SECONDS env var makes agent Job timeout configurable via Helm (default 1800s)"
+  artifacthub.io/containsSecurityUpdates: "true"
+  artifacthub.io/recommendations: |
+    - url: https://artifacthub.io/packages/helm/cert-manager/cert-manager

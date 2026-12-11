@@ -1,0 +1,34 @@
+# PR Review — thin caller delegating to the reusable workflow in
+# lenaxia/ai-workflows (pr-review.yml). The reusable workflow appends the
+# formal-blocking-review directive (submit via `gh pr review` as APPROVE /
+# REQUEST_CHANGES) and skips automation bots (renovate[bot],
+# github-actions[bot], …) at the job level.
+#
+# No `if:` filter is needed for the common automation bots at @v0.2.9+ — the
+# reusable workflow handles them. k8s-mechanic's Renovate PRs are separately
+# analyzed by renovate-analysis.yml.
+#
+# Pinned to ai-workflows v0.2.9 — bump by editing the tag below (or via
+# propagate.yml in ai-workflows).
+#
+# Registered consumer: lenaxia/k8s-mechanic
+# (see ai-workflows/consumers/k8s-mechanic.yaml).
+name: PR Review
+
+on:
+  pull_request:
+    types: [opened, synchronize]
+
+permissions:
+  id-token: write
+  contents: read
+  issues: write
+  pull-requests: write
+
+jobs:
+  review:
+    uses: lenaxia/ai-workflows/.github/workflows/pr-review.yml@v0.2.31
+    secrets: inherit
+    with:
+      version: v0.2.9
+      project_name: k8s-mechanic
