@@ -29,6 +29,23 @@ func (h *HealthStatus) UpdateSinkStatus(statuses map[string]bool) {
 	h.sinkStatus.Store(statuses)
 }
 
+// RecordSinkHealth applies one delivery-derived health observation for a
+// sink immediately — a failed availability attempt marks it unhealthy, the
+// first successful delivery after an outage marks it healthy. The periodic
+// monitor's full HealthCheckAll remains the authoritative probe and replaces
+// the map on its next tick; this hook only makes /readiness converge within
+// the same delivery that proved the sink's state, instead of waiting up to
+// the monitor interval.
+func (h *HealthStatus) RecordSinkHealth(name string, healthy bool) {
+	current, _ := h.sinkStatus.Load().(map[string]bool)
+	next := make(map[string]bool, len(current)+1)
+	for sink, ok := range current {
+		next[sink] = ok
+	}
+	next[name] = healthy
+	h.sinkStatus.Store(next)
+}
+
 func (h *HealthStatus) SinkStatuses() map[string]bool {
 	return h.sinkStatus.Load().(map[string]bool)
 }

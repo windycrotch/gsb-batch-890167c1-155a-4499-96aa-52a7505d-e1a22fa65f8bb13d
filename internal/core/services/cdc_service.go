@@ -20,7 +20,21 @@ type CDCServiceConfig struct {
 	// held for an unavailable sink (defaults 1s and 30s).
 	StallBackoffInitial time.Duration
 	StallBackoffMax     time.Duration
+	// ShutdownBudget bounds how long Stop waits for in-flight batch handlers
+	// after signaling shutdown. A downstream waiting in backoff or inside a
+	// context-aware delivery is canceled immediately; the budget is the
+	// hard upper bound for the exit flow (default 2s, the delivery SLO).
+	ShutdownBudget time.Duration
+	// OnStallChange, when set, is called with the sink name and true when a
+	// sink enters the stalled set and false when its stall converges away.
+	// It lets the HTTP readiness layer update its health verdict from real
+	// delivery results without waiting for the periodic health monitor.
+	OnStallChange StallChangeFunc
 }
+
+// defaultShutdownBudget is the maximum time the service spends waiting for
+// held/in-flight deliveries once a stop signal arrives.
+const defaultShutdownBudget = 2 * time.Second
 
 type cdcService struct {
 	config    CDCServiceConfig
@@ -31,6 +45,19 @@ type cdcService struct {
 	wg        sync.WaitGroup
 	shutdown  chan struct{}
 	stopOnce  sync.Once
+
+	// rootCtx is canceled as soon as Stop begins. Every batch context is
+	// derived from the caller's context AND this root, so a shutdown cancels
+	// in-flight sink calls even when the batch was started with
+	// context.Background (the common case in tests and direct callers).
+	rootCtx    context.Context
+	rootCancel context.CancelFunc
+
+	// admitMu guards stopping and the WaitGroup Add/Wait ordering: a batch
+	// admitted before Stop flips stopping is tracked by wg; every later batch
+	// is rejected before it can touch a sink.
+	admitMu  sync.RWMutex
+	stopping bool
 }
 
 type CDCServiceParams struct {
@@ -48,25 +75,27 @@ func NewCDCService(params CDCServiceParams) ports.CDCService {
 	if cfg.StallBackoffMax < cfg.StallBackoffInitial {
 		cfg.StallBackoffMax = max(30*time.Second, cfg.StallBackoffInitial)
 	}
+	if cfg.ShutdownBudget <= 0 {
+		cfg.ShutdownBudget = defaultShutdownBudget
+	}
 	logger := params.Logger.With(slog.String("component", "cdc_service"))
+	rootCtx, rootCancel := context.WithCancel(context.Background())
 	return &cdcService{
-		config:    cfg,
-		walReader: params.WALReader,
-		registry:  params.Registry,
-		logger:    logger,
-		stalls:    newStalls(logger),
-		shutdown:  make(chan struct{}),
+		config:     cfg,
+		walReader:  params.WALReader,
+		registry:   params.Registry,
+		logger:     logger,
+		stalls:     newStalls(logger, cfg.OnStallChange),
+		shutdown:   make(chan struct{}),
+		rootCtx:    rootCtx,
+		rootCancel: rootCancel,
 	}
 }
 
-// Stalls lists the sinks the pipeline is waiting for.
+// Stalls lists the sinks the pipeline is currently waiting for, in stable
+// lexicographic order.
 func (s *cdcService) Stalls() []domain.SinkStall {
-	sinks := s.registry.All()
-	order := make([]string, len(sinks))
-	for i, sink := range sinks {
-		order[i] = sink.Name()
-	}
-	return s.stalls.list(order)
+	return s.stalls.list()
 }
 
 func (s *cdcService) Start(ctx context.Context) error {
@@ -102,21 +131,44 @@ func (s *cdcService) Start(ctx context.Context) error {
 
 func (s *cdcService) Stop(ctx context.Context) error {
 	s.logger.Info("stopping CDC service")
-	s.stopOnce.Do(func() { close(s.shutdown) })
+	s.stopOnce.Do(func() {
+		// Close admission first so no new batch can register with the
+		// WaitGroup after the wait below starts, then signal every waiting
+		// hold and cancel every in-flight batch context.
+		s.admitMu.Lock()
+		s.stopping = true
+		s.admitMu.Unlock()
 
-	s.logger.Debug("waiting for in-flight events to complete")
+		close(s.shutdown)
+		s.rootCancel()
+	})
+
+	s.logger.Debug("waiting for in-flight events to complete",
+		slog.Duration("budget", s.config.ShutdownBudget))
 	done := make(chan struct{})
 	go func() {
 		s.wg.Wait()
 		close(done)
 	}()
 
+	// Never exceed the caller's deadline or the service's own 2s budget: a
+	// downstream that is merely waiting in backoff or honoring its context
+	// exits immediately once shutdown is signaled; the cap keeps the exit
+	// flow bounded even for a sink that ignores cancellation.
+	waitCtx, cancelWait := context.WithTimeout(ctx, s.config.ShutdownBudget)
+	defer cancelWait()
 	select {
 	case <-done:
 		s.logger.Debug("all in-flight events completed")
-	case <-ctx.Done():
-		s.logger.Warn("shutdown timeout exceeded, some events may not have completed")
+	case <-waitCtx.Done():
+		s.logger.Warn("shutdown budget exceeded, some events may not have completed",
+			slog.Duration("budget", s.config.ShutdownBudget))
 	}
+
+	// No handler is still publishing stall state once wg drained (or the
+	// budget expired and cancellation was delivered); drop the published
+	// stall set so a post-stop read cannot show an episode that is over.
+	s.stalls.reset()
 
 	if err := s.walReader.Stop(ctx); err != nil {
 		s.logger.Error("failed to stop WAL reader", slog.String("error", err.Error()))
@@ -137,8 +189,24 @@ func (s *cdcService) Stop(ctx context.Context) error {
 // events are redelivered after reconnect — sinks must tolerate duplicates
 // (at-least-once delivery).
 func (s *cdcService) handleBatch(ctx context.Context, events []domain.CDCEvent) error {
+	// Admission and WaitGroup Add are serialized with Stop's flip of
+	// stopping, so Wait can never race an Add and no batch reaches a sink
+	// after Stop has begun.
+	s.admitMu.RLock()
+	if s.stopping {
+		s.admitMu.RUnlock()
+		return domain.ErrShuttingDown
+	}
 	s.wg.Add(1)
+	s.admitMu.RUnlock()
 	defer s.wg.Done()
+
+	// Cancel this batch when the service stops even if the caller's context
+	// is never canceled (direct calls and tests pass context.Background).
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	stopCancelWatcher := context.AfterFunc(s.rootCtx, cancel)
+	defer stopCancelWatcher()
 
 	select {
 	case <-s.shutdown:
@@ -262,9 +330,19 @@ func (s *cdcService) processSink(
 	done, err := deliver(ctx, sink, events)
 	if domain.IsUnavailable(err) {
 		err = s.hold(ctx, sink, events[done:], err)
-	} else {
+	}
+
+	// Reconcile the published stall state with the final result of this
+	// sink's round in one place. A nil outcome, a data (Permanent) failure or
+	// any non-availability error means the sink answered and the episode is
+	// over: drop the record, its attempt count and its last error so the
+	// panel and readiness converge within this single delivery. A final
+	// Unavailable error only survives a shutdown/cancellation that ended the
+	// wait without a successful delivery; Stop resets the set afterwards.
+	if err == nil || !domain.IsUnavailable(err) {
 		s.stalls.clear(sink.Name())
 	}
+
 	duration := time.Since(start)
 
 	metrics.SinkBatchDuration.WithLabelValues(sink.Name()).Observe(duration.Seconds())

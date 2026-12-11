@@ -387,6 +387,7 @@ func newCDCService(
 	cfg *config.Config,
 	reader ports.WALReader,
 	registry ports.SinkRegistry,
+	health *server.HealthStatus,
 	logger *slog.Logger,
 ) ports.CDCService {
 	// The backfill progress table lives in the source database and churns
@@ -399,6 +400,13 @@ func newCDCService(
 		excluded[cfg.Backfill.StateTable] = struct{}{}
 	}
 
+	walStreaming := func() bool {
+		if status, ok := reader.(interface{ Streaming() bool }); ok {
+			return status.Streaming()
+		}
+		return true
+	}
+
 	return services.NewCDCService(services.CDCServiceParams{
 		WALReader: reader,
 		Registry:  registry,
@@ -406,6 +414,22 @@ func newCDCService(
 		Config: services.CDCServiceConfig{
 			ParallelSinks:  cfg.ParallelSinks,
 			ExcludedTables: excluded,
+			// A stall transition is delivery-proven state: push it straight
+			// into the readiness health status so /readiness converges on the
+			// first successful delivery after recovery instead of waiting for
+			// the 10s health monitor tick.
+			OnStallChange: func(sinkName string, stalled bool) {
+				health.RecordSinkHealth(sinkName, !stalled)
+				statuses := health.SinkStatuses()
+				allHealthy := true
+				for _, healthy := range statuses {
+					if !healthy {
+						allHealthy = false
+						break
+					}
+				}
+				health.SetReady(allHealthy && walStreaming())
+			},
 		},
 	})
 }
