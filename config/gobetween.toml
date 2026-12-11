@@ -199,6 +199,16 @@ protocol = "udp"
 #  fails = 5                       # (optional) consecutive number of checks that should fail, to mark backend as unhealthy
 #  passes = 2                      # (optional) consecutive number of checks that should pass, to mark backend as healthy
 #
+#  # Drain budget: when a backend turns unhealthy it enters the draining phase:
+#  # new connections are no longer elected to it, while existing connections
+#  # keep being forwarded for this duration. Connections still open after the
+#  # budget are closed; active_connections then converges to zero in real
+#  # time and the backend is reported as phase="drained". A healthy result
+#  # before the budget ends cancels the drain and returns the same backend
+#  # entry to the pool. "0" (default) degrades to immediate removal.
+#  # May also be set at [servers.default] level as drain_timeout / drain_budget.
+#  drain_timeout = "2s"
+#
 #  # The status when a backend is first discovered (default healthy)
 #  initial_status = "healthy"      # (optional) "healthy" | "unhealthy"
 #

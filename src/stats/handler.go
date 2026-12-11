@@ -8,6 +8,7 @@ package stats
 
 import (
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/yyyar/gobetween/core"
@@ -33,8 +34,19 @@ type Handler struct {
 	/* Backends counters */
 	BackendsCounter *counters.BackendsBandwidthCounter
 
-	/* Current stats */
+	/* Current stats; guarded by mu */
+	mu          sync.RWMutex
 	latestStats Stats
+
+	/*
+	 * LiveBackends, when set, returns the authoritative current backend
+	 * snapshots (including drain phase and per-backend active connection
+	 * counts) directly from the scheduler. The periodic Backends channel
+	 * push remains as a fallback / for metrics, but management reads use
+	 * this live provider so counters converge as connections end instead
+	 * of waiting for the 2s refresh.
+	 */
+	LiveBackends func() []core.Backend
 
 	/* ----- channels ----- */
 
@@ -117,20 +129,26 @@ func (this *Handler) Start() {
 
 			/* New server stats available */
 			case b := <-this.ServerStats:
+				this.mu.Lock()
 				this.latestStats.RxTotal = b.RxTotal
 				this.latestStats.TxTotal = b.TxTotal
 				this.latestStats.RxSecond = b.RxSecond
 				this.latestStats.TxSecond = b.TxSecond
+				this.mu.Unlock()
 
 				metrics.ReportHandleStatsChange(fmt.Sprintf("%s", this.Name), b)
 
 			/* New server backends with stats available */
 			case backends := <-this.Backends:
+				this.mu.Lock()
 				this.latestStats.Backends = backends
+				this.mu.Unlock()
 
 			/* New sever connections count available */
 			case connections := <-this.Connections:
+				this.mu.Lock()
 				this.latestStats.ActiveConnections = connections
+				this.mu.Unlock()
 
 				metrics.ReportHandleConnectionsChange(fmt.Sprintf("%s", this.Name), connections)
 
@@ -152,4 +170,28 @@ func (this *Handler) Start() {
  */
 func (this *Handler) Stop() {
 	this.stopChan <- true
+}
+
+/**
+ * CurrentStats returns a concurrency-safe snapshot of the server stats.
+ *
+ * When a LiveBackends provider is registered (the scheduler), the backend
+ * list is fetched on every call instead of using the periodically pushed
+ * copy. This makes active connection counters and drain phases converge in
+ * real time as connections end, rather than lagging behind the 2s stats
+ * refresh interval.
+ */
+func (this *Handler) CurrentStats() Stats {
+
+	this.mu.RLock()
+	s := this.latestStats
+	this.mu.RUnlock()
+
+	if this.LiveBackends != nil {
+		if backends := this.LiveBackends(); backends != nil {
+			s.Backends = backends
+		}
+	}
+
+	return s
 }

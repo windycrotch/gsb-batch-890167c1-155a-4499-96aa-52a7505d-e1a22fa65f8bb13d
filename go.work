@@ -1,0 +1,14 @@
+go 1.24
+
+// Workspace wiring for the evaluation layout:
+//   - root module (main.go + ./test) is github.com/yyyar/gobetween/main
+//   - ./src is the library module github.com/yyyar/gobetween
+//
+// This lets the acceptance probes run exactly as recorded, e.g.
+//   go test ./src/server/tcp/... -run TestDrainNormal
+// from the repository root, while `go build .` and `go test ./test/...`
+// keep working from the root module.
+use (
+	.
+	./src
+)

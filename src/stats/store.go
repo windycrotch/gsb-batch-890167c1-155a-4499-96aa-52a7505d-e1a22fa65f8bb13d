@@ -30,5 +30,5 @@ func GetStats(name string) interface{} {
 	if !ok {
 		return nil
 	}
-	return handler.latestStats // TODO: syncronize?
+	return handler.CurrentStats()
 }

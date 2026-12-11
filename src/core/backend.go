@@ -24,11 +24,37 @@ type Backend struct {
 }
 
 /**
+ * Backend drain lifecycle phase reported through the management API.
+ *
+ * The phase is the single source of truth for whether a backend is eligible
+ * for new connections and whether it still owns in-flight connections:
+ *
+ *   - PhaseActive:  healthy (or healthcheck kind "none"), eligible for new
+ *                   connections.
+ *   - PhaseDraining: health check just reported unhealthy; new connections are
+ *                   no longer elected, but existing connections keep being
+ *                   forwarded inside the configured drain budget.
+ *   - PhaseDrained: drain has converged (old connections finished naturally,
+ *                   or the budget expired and the remaining connections were
+ *                   closed and their counters reached zero). The backend is
+ *                   fully removed from the selectable pool but the entry is
+ *                   retained so the management interface can observe the
+ *                   terminal state; a later healthy result moves it back to
+ *                   PhaseActive without creating a duplicate entry.
+ */
+const (
+	PhaseActive   = "active"
+	PhaseDraining = "draining"
+	PhaseDrained  = "drained"
+)
+
+/**
  * Backend status
  */
 type BackendStats struct {
 	Live               bool   `json:"live"`
 	Discovered         bool   `json:"discovered"`
+	Phase              string `json:"phase,omitempty"`
 	TotalConnections   int64  `json:"total_connections"`
 	ActiveConnections  uint   `json:"active_connections"`
 	RefusedConnections uint64 `json:"refused_connections"`

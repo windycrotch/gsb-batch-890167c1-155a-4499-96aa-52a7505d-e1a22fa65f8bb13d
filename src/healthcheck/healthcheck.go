@@ -7,6 +7,8 @@ package healthcheck
  */
 
 import (
+	"sync"
+
 	"github.com/yyyar/gobetween/config"
 	"github.com/yyyar/gobetween/core"
 )
@@ -60,6 +62,8 @@ type Healthcheck struct {
 
 	/* Channel to handle stop */
 	stop chan bool
+
+	stopOnce sync.Once
 }
 
 /**
@@ -208,5 +212,9 @@ func (this *Healthcheck) InitialBackendHealthCheckStatus() HealthCheckStatus {
  * Stop healthcheck
  */
 func (this *Healthcheck) Stop() {
-	this.stop <- true
+	this.stopOnce.Do(func() {
+		if this.stop != nil {
+			close(this.stop)
+		}
+	})
 }

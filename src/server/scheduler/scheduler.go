@@ -8,6 +8,8 @@ package scheduler
 
 import (
 	"fmt"
+	"net"
+	"sync"
 	"time"
 
 	"github.com/yyyar/gobetween/core"
@@ -42,6 +44,15 @@ type Op struct {
 	target core.Target
 	op     OpAction
 	param  interface{}
+
+	/*
+	 * conn is the client-side connection of a proxied TCP session when the
+	 * operation is a connection increment/decrement. It is tracked per
+	 * backend so that a drain budget expiry (or a backend deletion) can
+	 * close exactly the still-open sessions of that backend. UDP sessions
+	 * pass nil; UDP is outside the TCP drain path.
+	 */
+	conn net.Conn
 }
 
 /**
@@ -72,19 +83,39 @@ type Scheduler struct {
 	/* Current cached backends map */
 	backends map[core.Target]*core.Backend
 
+	/* Per-backend drain / connection-tracking runtime state */
+	runtimes map[core.Target]*backendRuntime
+
 	/* Stats */
 	StatsHandler *stats.Handler
+
+	/*
+	 * DrainBudget is the configured grace period for healthy->unhealthy
+	 * transitions. Zero means immediate removal (no drain window).
+	 */
+	DrainBudget time.Duration
 
 	/* ----- channels ----- */
 
 	/* Backend operation channel */
 	ops chan Op
 
-	/* Stop channel */
-	stop chan bool
+	/* Stop channel (closed once on Stop) */
+	stop chan struct{}
+
+	stopOnce sync.Once
 
 	/* Elect backend channel */
 	elect chan ElectRequest
+
+	/* Serialized external backend list updates (deletion / management) */
+	backendsUpdate chan []core.Backend
+
+	/* Live snapshot requests from the management API */
+	snapshot chan chan []core.Backend
+
+	/* Drain budget timer expirations */
+	drainFire chan drainFireEvent
 }
 
 /**
@@ -98,8 +129,15 @@ func (this *Scheduler) Start() {
 
 	this.ops = make(chan Op)
 	this.elect = make(chan ElectRequest)
-	this.stop = make(chan bool)
+	this.stop = make(chan struct{})
 	this.backends = make(map[core.Target]*core.Backend)
+	this.runtimes = make(map[core.Target]*backendRuntime)
+	this.backendsUpdate = make(chan []core.Backend)
+	this.snapshot = make(chan chan []core.Backend)
+	this.drainFire = make(chan drainFireEvent, 64)
+
+	// Serve management reads from the authoritative scheduler state.
+	this.StatsHandler.LiveBackends = this.LiveBackends
 
 	this.Discovery.Start()
 	this.Healthcheck.Start()
@@ -119,14 +157,30 @@ func (this *Scheduler) Start() {
 			// handle newly discovered backends
 			case backends := <-this.Discovery.Discover():
 				this.HandleBackendsUpdate(backends)
-				this.Healthcheck.In <- this.Targets()
-				this.StatsHandler.BackendsCounter.In <- this.Targets()
+				this.syncAuxiliaryTargets()
+
+			// externally requested backend list update (e.g. backend deleted)
+			case backends := <-this.backendsUpdate:
+				this.HandleBackendsUpdate(backends)
+				this.syncAuxiliaryTargets()
 
 			/* ------ healthcheck ----- */
 
 			// handle backend healthcheck result
 			case checkResult := <-this.Healthcheck.Out:
 				this.HandleBackendLiveChange(checkResult.Target, checkResult.Status == healthcheck.Healthy)
+
+			/* ----- drain ----- */
+
+			// drain budget elapsed for a backend
+			case fire := <-this.drainFire:
+				this.HandleDrainBudgetExpired(fire)
+
+			/* ----- management snapshots ----- */
+
+			// serve a live backend snapshot to the stats/management API
+			case reply := <-this.snapshot:
+				reply <- this.Backends()
 
 			/* ----- stats ----- */
 
@@ -209,25 +263,78 @@ func (this *Scheduler) HandleBackendStatsChange(target core.Target, bs *counters
 }
 
 /**
- * Updated backend live status
+ * Updated backend live status.
+ *
+ * This is the single healthy<->unhealthy transition point. An unhealthy
+ * result moves the backend into the draining phase: it is immediately
+ * excluded from election while existing sessions keep being forwarded
+ * until the drain budget expires. A healthy result cancels any pending
+ * drain and returns the same backend entry (same Target key) to the
+ * selectable pool.
  */
 func (this *Scheduler) HandleBackendLiveChange(target core.Target, live bool) {
 
+	log := logging.For("scheduler")
+
 	backend, ok := this.backends[target]
 	if !ok {
-		logging.For("scheduler").Warn("No backends for checkResult ", target)
+		log.Warn("No backends for checkResult ", target)
 		return
 	}
 
-	backend.Stats.Live = live
+	rt := this.runtime(target)
 
-	metrics.ReportHandleBackendLiveChange(fmt.Sprintf("%s", this.StatsHandler.Name), target, live)
+	// The backend has been deleted from discovery and its connections are
+	// being cleaned up; late health results must not resurrect it.
+	if rt.removing {
+		return
+	}
+
+	if live {
+		backend.Stats.Live = true
+
+		if rt.phase != drainServing {
+			// Recovery before drain completion (or after convergence): cancel
+			// the budget timer and rejoin the pool without touching the map
+			// key, so no duplicate entry or counter can be created.
+			rt.cancelTimer()
+			rt.phase = drainServing
+			rt.gen++
+			backend.Stats.Phase = core.PhaseActive
+			log.Info("Backend recovered and rejoining pool: ", target)
+		}
+
+		metrics.ReportHandleBackendLiveChange(fmt.Sprintf("%s", this.StatsHandler.Name), target, true)
+		return
+	}
+
+	// Unhealthy result. If the backend is already out of the selectable
+	// pool (e.g. initial_status=unhealthy or a repeated edge), there is no
+	// new transition to act on.
+	if !backend.Stats.Live && rt.phase == drainServing == false {
+		metrics.ReportHandleBackendLiveChange(fmt.Sprintf("%s", this.StatsHandler.Name), target, false)
+		return
+	}
+
+	backend.Stats.Live = false
+	this.beginDrain(target, backend, rt)
+
+	metrics.ReportHandleBackendLiveChange(fmt.Sprintf("%s", this.StatsHandler.Name), target, false)
 }
 
 /**
- * Update backends map
+ * Update backends map.
+ *
+ * Discovery updates reconcile the pool by Target key, so a backend that
+ * flaps in/out of discovery or health keeps the same map entry and the same
+ * counters. Backends that disappear from discovery while still healthy with
+ * live connections keep the historical grace behavior; backends that are
+ * already draining (or have no connections) are cleaned up together with
+ * their tracked connections and counters.
  */
 func (this *Scheduler) HandleBackendsUpdate(backends []core.Backend) {
+
+	log := logging.For("scheduler")
 
 	// first mark all existing backends as not discovered
 	for _, b := range this.backends {
@@ -247,20 +354,49 @@ func (this *Scheduler) HandleBackendsUpdate(backends []core.Backend) {
 
 		b := b // b has to be local variable in order to make unique pointers
 		b.Stats.Discovered = true
-		this.backends[b.Target] = &b
 
-		b.Stats.Live = this.Healthcheck.InitialBackendHealthCheckStatus() == healthcheck.Healthy
+		initialLive := this.Healthcheck.InitialBackendHealthCheckStatus() == healthcheck.Healthy
+		b.Stats.Live = initialLive
+
+		rt := this.runtime(b.Target)
+		if initialLive {
+			rt.phase = drainServing
+			b.Stats.Phase = core.PhaseActive
+		} else {
+			// Starting as unhealthy: nothing to drain, but keep the entry so
+			// later healthy checks can move it to the active phase.
+			rt.phase = drainDrained
+			b.Stats.Phase = core.PhaseDrained
+		}
+
+		this.backends[b.Target] = &b
 	}
 
-	//remove not discovered backends without active connections
+	// Reconcile backends that are no longer discovered.
 	for t, b := range this.backends {
-		if b.Stats.Discovered || b.Stats.ActiveConnections > 0 {
+		if b.Stats.Discovered {
 			continue
 		}
 
-		metrics.RemoveBackend(this.StatsHandler.Name, b)
+		rt := this.runtimes[t]
 
-		delete(this.backends, t)
+		// Healthy backend with live connections that vanished from discovery
+		// keeps serving them until they end (historical keeplast behavior).
+		if b.Stats.Live && (rt == nil || rt.phase == drainServing) && b.Stats.ActiveConnections > 0 {
+			continue
+		}
+
+		// No connections left: remove the entry and its metrics immediately.
+		if b.Stats.ActiveConnections == 0 || rt == nil {
+			log.Info("Removing undiscovered backend without active connections: ", t)
+			this.removeBackend(t)
+			continue
+		}
+
+		// The backend was deleted while draining: cancellation of the budget
+		// is moot -- close its connections now and clean up as they end.
+		log.Info("Backend deleted during drain, closing its connections: ", t)
+		this.beginRemoval(t, b, rt)
 	}
 }
 
@@ -269,15 +405,14 @@ func (this *Scheduler) HandleBackendsUpdate(backends []core.Backend) {
  */
 func (this *Scheduler) HandleBackendElect(req ElectRequest) {
 
-	// Filter only live and discovered backends
+	// Filter only backends that are discovered and in the serving phase.
+	// Draining/drained/removing backends are never elected, which is the
+	// same state the management API reports for them, so election and the
+	// observable pool can never disagree.
 	var backends []*core.Backend
 	for _, b := range this.backends {
-
-		if !b.Stats.Live {
-			continue
-		}
-
-		if !b.Stats.Discovered {
+		rt := this.runtime(b.Target)
+		if !backendEligible(b, rt) {
 			continue
 		}
 
@@ -315,6 +450,13 @@ func (this *Scheduler) HandleOp(op Op) {
 	backend, ok := this.backends[op.target]
 	if !ok {
 		log.Warn("Trying op ", op.op, " on not tracked target ", op.target)
+
+		// A connection increment can race with a backend that was fully
+		// removed (deletion cleanup reached zero first). The session is not
+		// tracked anymore; close its client side so it cannot linger.
+		if op.op == IncrementConnection && op.conn != nil {
+			_ = op.conn.Close()
+		}
 		return
 	}
 
@@ -324,10 +466,37 @@ func (this *Scheduler) HandleOp(op Op) {
 	case IncrementConnection:
 		backend.Stats.ActiveConnections++
 		backend.Stats.TotalConnections++
+
+		rt := this.runtime(op.target)
+		if op.conn != nil {
+			rt.conns[op.conn] = struct{}{}
+
+			// A connection whose election raced with a backend deletion is
+			// registered after the removal teardown started; close it too so
+			// no session (and no count) leaks.
+			if rt.removing {
+				_ = op.conn.Close()
+			}
+		}
 	case DecrementConnection:
-		backend.Stats.ActiveConnections--
+		if backend.Stats.ActiveConnections > 0 {
+			backend.Stats.ActiveConnections--
+		}
+
+		rt := this.runtimes[op.target]
+		if rt != nil && op.conn != nil {
+			delete(rt.conns, op.conn)
+		}
+
+		this.handleConnectionEnded(op.target, backend)
 	default:
 		log.Warn("Don't know how to handle op ", op.op)
+	}
+
+	// If the last decrement removed the backend from the map as part of a
+	// deletion cleanup, its metrics labels were already deleted.
+	if _, stillTracked := this.backends[op.target]; !stillTracked {
+		return
 	}
 
 	metrics.ReportHandleOp(fmt.Sprintf("%s", this.StatsHandler.Name), op.target, this.backends)
@@ -337,7 +506,45 @@ func (this *Scheduler) HandleOp(op Op) {
  * Stop scheduler
  */
 func (this *Scheduler) Stop() {
-	this.stop <- true
+	this.stopOnce.Do(func() {
+		close(this.stop)
+	})
+}
+
+/**
+ * ApplyBackendsUpdate serializes an external backend list update through the
+ * scheduler goroutine. It is the thread-safe entry point used by management
+ * actions (and tests) that remove or replace the pool outside of discovery.
+ */
+func (this *Scheduler) ApplyBackendsUpdate(backends []core.Backend) {
+	select {
+	case this.backendsUpdate <- backends:
+	case <-this.stop:
+	}
+}
+
+/**
+ * LiveBackends returns an authoritative copy of the current backends with
+ * their drain phase and counters. It is safe to call from management API
+ * goroutines and is serviced by the scheduler's single state loop, so the
+ * returned state is linearizable with election decisions.
+ */
+func (this *Scheduler) LiveBackends() []core.Backend {
+
+	reply := make(chan []core.Backend, 1)
+
+	select {
+	case this.snapshot <- reply:
+	case <-this.stop:
+		return nil
+	}
+
+	select {
+	case backends := <-reply:
+		return backends
+	case <-this.stop:
+		return nil
+	}
 }
 
 /**
@@ -358,33 +565,47 @@ func (this *Scheduler) TakeBackend(context core.Context) (*core.Backend, error) 
  * Increment connection refused count for backend
  */
 func (this *Scheduler) IncrementRefused(backend core.Backend) {
-	this.ops <- Op{backend.Target, IncrementRefused, nil}
+	this.ops <- Op{target: backend.Target, op: IncrementRefused, param: nil}
 }
 
 /**
- * Increment backend connection counter
+ * Increment backend connection counter.
+ *
+ * The optional conn is the proxied client connection for TCP sessions; it
+ * is registered for drain-time forced closure. UDP callers omit it.
  */
-func (this *Scheduler) IncrementConnection(backend core.Backend) {
-	this.ops <- Op{backend.Target, IncrementConnection, nil}
+func (this *Scheduler) IncrementConnection(backend core.Backend, conn ...net.Conn) {
+	var c net.Conn
+	if len(conn) > 0 {
+		c = conn[0]
+	}
+	this.ops <- Op{target: backend.Target, op: IncrementConnection, param: nil, conn: c}
 }
 
 /**
- * Decrement backends connection counter
+ * Decrement backends connection counter.
+ *
+ * The optional conn must match the one passed to IncrementConnection so the
+ * drain tracker can release the session.
  */
-func (this *Scheduler) DecrementConnection(backend core.Backend) {
-	this.ops <- Op{backend.Target, DecrementConnection, nil}
+func (this *Scheduler) DecrementConnection(backend core.Backend, conn ...net.Conn) {
+	var c net.Conn
+	if len(conn) > 0 {
+		c = conn[0]
+	}
+	this.ops <- Op{target: backend.Target, op: DecrementConnection, param: nil, conn: c}
 }
 
 /**
  * Increment Rx stats for backend
  */
 func (this *Scheduler) IncrementRx(backend core.Backend, c uint) {
-	this.ops <- Op{backend.Target, IncrementRx, c}
+	this.ops <- Op{target: backend.Target, op: IncrementRx, param: c}
 }
 
 /**
  * Increment Tx stats for backends
  */
 func (this *Scheduler) IncrementTx(backend core.Backend, c uint) {
-	this.ops <- Op{backend.Target, IncrementTx, c}
+	this.ops <- Op{target: backend.Target, op: IncrementTx, param: c}
 }

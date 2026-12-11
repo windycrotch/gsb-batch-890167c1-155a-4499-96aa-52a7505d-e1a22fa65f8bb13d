@@ -100,6 +100,7 @@ func New(name string, cfg config.Server) (*Server, error) {
 			Discovery:    discovery.New(cfg.Discovery.Kind, *cfg.Discovery),
 			Healthcheck:  healthcheck.New(cfg.Healthcheck.Kind, *cfg.Healthcheck),
 			StatsHandler: statsHandler,
+			DrainBudget:  cfg.DrainBudgetDuration(),
 		},
 	}
 
@@ -128,6 +129,34 @@ func New(name string, cfg config.Server) (*Server, error) {
  */
 func (this *Server) Cfg() config.Server {
 	return this.cfg
+}
+
+/**
+ * Addr returns the actual listening address after Start. It is useful for
+ * tests and operational tooling when the configured bind uses port 0.
+ */
+func (this *Server) Addr() net.Addr {
+	if this.listener == nil {
+		return nil
+	}
+	return this.listener.Addr()
+}
+
+/**
+ * Name returns the server's friendly name.
+ */
+func (this *Server) Name() string {
+	return this.name
+}
+
+/**
+ * ApplyBackendsUpdate pushes an externally supplied backend list into the
+ * scheduler's serialized state loop. It is the thread-safe entry point for
+ * management-driven pool changes such as removing a backend while it is
+ * draining.
+ */
+func (this *Server) ApplyBackendsUpdate(backends []core.Backend) {
+	this.scheduler.ApplyBackendsUpdate(backends)
 }
 
 /**
@@ -328,8 +357,8 @@ func (this *Server) handle(ctx *core.TcpContext) {
 		log.Error(err)
 		return
 	}
-	this.scheduler.IncrementConnection(*backend)
-	defer this.scheduler.DecrementConnection(*backend)
+	this.scheduler.IncrementConnection(*backend, clientConn)
+	defer this.scheduler.DecrementConnection(*backend, clientConn)
 
 	/* Send proxy protocol header if configured */
 	if this.cfg.ProxyProtocol != nil {

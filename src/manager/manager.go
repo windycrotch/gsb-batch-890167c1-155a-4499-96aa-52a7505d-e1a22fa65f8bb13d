@@ -428,6 +428,20 @@ func prepareConfig(name string, server config.Server, defaults config.Connection
 		return config.Server{}, errors.New("interval parsing error")
 	}
 
+	/* Drain budget validation (empty means default 0 = immediate removal) */
+	for _, raw := range []string{server.DrainTimeout, server.DrainBudget, server.Healthcheck.DrainTimeout, server.Healthcheck.DrainBudget} {
+		if raw == "" {
+			continue
+		}
+		d, err := time.ParseDuration(raw)
+		if err != nil {
+			return config.Server{}, errors.New("Could not parse drain_timeout duration: " + err.Error())
+		}
+		if d < 0 {
+			return config.Server{}, errors.New("drain_timeout should not be negative")
+		}
+	}
+
 	if server.BackendsTls != nil && ((server.BackendsTls.KeyPath == nil) != (server.BackendsTls.CertPath == nil)) {
 		return config.Server{}, errors.New("backend_tls.cert_path and .key_path should be specified together")
 	}

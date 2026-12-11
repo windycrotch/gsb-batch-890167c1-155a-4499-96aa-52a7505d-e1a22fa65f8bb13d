@@ -7,6 +7,8 @@ package config
  * @author Gene Ponomarenko <kikomdev@gmail.com>
  */
 
+import "time"
+
 /**
  * Config file top-level object
  */
@@ -131,6 +133,46 @@ type Server struct {
 
 	// Healthcheck configuration
 	Healthcheck *HealthcheckConfig `toml:"healthcheck" json:"healthcheck"`
+
+	// DrainTimeout is the maximum time a backend that just became unhealthy
+	// keeps forwarding existing connections before they are closed.
+	// Duration string (e.g. "2s", "500ms"); "0" (the default) means immediate
+	// removal with no draining grace. It overrides healthcheck.drain_timeout.
+	DrainTimeout string `toml:"drain_timeout" json:"drain_timeout,omitempty"`
+
+	// DrainBudget is an alias for DrainTimeout using the task terminology
+	// "drain budget". Accepted as both drain_budget and drain_timeout.
+	DrainBudget string `toml:"drain_budget" json:"drain_budget,omitempty"`
+}
+
+/**
+ * DrainBudgetDuration resolves the configured drain grace period for the
+ * server.
+ *
+ * Precedence: server.drain_timeout, server.drain_budget,
+ * healthcheck.drain_timeout, healthcheck.drain_budget.
+ * Empty/unparseable values resolve to zero (immediate removal); manager
+ * validation rejects explicitly invalid durations before a server starts.
+ */
+func (s Server) DrainBudgetDuration() time.Duration {
+	raw := s.DrainTimeout
+	if raw == "" {
+		raw = s.DrainBudget
+	}
+	if raw == "" && s.Healthcheck != nil {
+		raw = s.Healthcheck.DrainTimeout
+		if raw == "" {
+			raw = s.Healthcheck.DrainBudget
+		}
+	}
+	if raw == "" || raw == "0" || raw == "0s" {
+		return 0
+	}
+	d, err := time.ParseDuration(raw)
+	if err != nil || d < 0 {
+		return 0
+	}
+	return d
 }
 
 /**
@@ -306,6 +348,14 @@ type HealthcheckConfig struct {
 	Passes   int    `toml:"passes" json:"passes"`
 	Fails    int    `toml:"fails" json:"fails"`
 	Timeout  string `toml:"timeout" json:"timeout"`
+
+	// DrainTimeout is the drain budget applied when a checked backend
+	// transitions from healthy to unhealthy. Duration string like "2s";
+	// "0" disables draining and removes the backend immediately.
+	DrainTimeout string `toml:"drain_timeout" json:"drain_timeout,omitempty"`
+
+	// DrainBudget is an alias for DrainTimeout ("drain_budget").
+	DrainBudget string `toml:"drain_budget" json:"drain_budget,omitempty"`
 
 	// The liveness when a backend is first discovered (default healthy)
 	// healthy | unhealthy
