@@ -258,6 +258,8 @@ func (p *resourceProcessor) workflowTemplateGC(ctx context.Context, lw *v1alpha1
 		return
 	}
 
+	// Only non-rerun templates count toward the retention budget; rerun/resubmit
+	// templates are governed separately and must never be candidates here.
 	var templates []*argowfv1.WorkflowTemplate
 	for i := range list.Items {
 		wt := &list.Items[i]
@@ -267,30 +269,134 @@ func (p *resourceProcessor) workflowTemplateGC(ctx context.Context, lw *v1alpha1
 		templates = append(templates, wt)
 	}
 
-	sort.Slice(templates, func(i, j int) bool {
-		ti := adapter.GetTemplateTimestamp(templates[i].Name)
-		tj := adapter.GetTemplateTimestamp(templates[j].Name)
-		if ti != tj {
-			return ti > tj
-		}
-		return templates[i].CreationTimestamp.After(templates[j].CreationTimestamp.Time)
+	// In-use versions (referenced by a WorkflowTemplateRef on a live Workflow or
+	// CronWorkflow) must never be evicted, otherwise a running execution would
+	// lose the template it started with. The set is computed once and consulted
+	// for every candidate.
+	protected, protectErr := p.referencedWorkflowTemplates(ctx, lw)
+	if protectErr != nil {
+		// If we cannot determine what is referenced, refuse to evict anything:
+		// deleting a still-referenced template is irrecoverable, while skipping a
+		// GC cycle merely delays cleanup to the next reconcile.
+		logger.Error(protectErr, "Skipping WorkflowTemplate gc: could not resolve referenced templates",
+			"lakeWorkflow", lw.Name)
+		return
+	}
+
+	// Newest first. The ordering is a strict total order (timestamp, then
+	// creation time, then name) so the retained set is deterministic under
+	// concurrent reconciles and never flip-flops between orderings.
+	sort.SliceStable(templates, func(i, j int) bool {
+		return templateNewer(templates[i], templates[j])
 	})
 
 	if len(templates) <= maxWorkflowTemplateCount {
 		return
 	}
 
-	for _, wt := range templates[maxWorkflowTemplateCount:] {
+	// Evict oldest-first until the retained count fits the budget. A protected
+	// (still-referenced) version is skipped but counts toward the retained total,
+	// so eviction continues with the next-oldest unreferenced version to keep the
+	// retained set at the budget whenever possible. If every remaining version is
+	// referenced, protection wins over the budget (never delete a live reference).
+	remaining := len(templates)
+	for i := len(templates) - 1; i >= 0 && remaining > maxWorkflowTemplateCount; i-- {
+		wt := templates[i]
+		if _, ok := protected[wt.Name]; ok {
+			logger.Info("Skipping WorkflowTemplate gc: still referenced by a live execution",
+				"name", wt.Name, "lakeWorkflow", lw.Name)
+			continue
+		}
 		if err := p.resourceManager.Delete(ctx, wt.Name, lw.Namespace, &argowfv1.WorkflowTemplate{}); err != nil {
+			if errors.IsNotFound(err) {
+				remaining--
+				continue
+			}
 			logger.Error(err, "Failed to delete WorkflowTemplate",
 				"name", wt.Name, "lakeWorkflow", lw.Name)
 			continue
 		}
+		remaining--
 		logger.Info("Delete WorkflowTemplate for GC",
 			"name", wt.Name, "lakeWorkflow", lw.Name, "timestamp", adapter.GetTemplateTimestamp(wt.Name))
 	}
 	logger.Info("WorkflowTemplate GC completed",
-		"lakeWorkflow", lw.Name, "maxKept", maxWorkflowTemplateCount)
+		"lakeWorkflow", lw.Name, "maxKept", maxWorkflowTemplateCount, "retained", remaining)
+}
+
+// templateNewer reports whether a is strictly newer than b under the total
+// ordering used by GC: template timestamp, then creation time, then name.
+func templateNewer(a, b *argowfv1.WorkflowTemplate) bool {
+	ta := adapter.GetTemplateTimestamp(a.Name)
+	tb := adapter.GetTemplateTimestamp(b.Name)
+	if ta != tb {
+		return ta > tb
+	}
+	if !a.CreationTimestamp.Equal(&b.CreationTimestamp) {
+		return a.CreationTimestamp.After(b.CreationTimestamp.Time)
+	}
+	return a.Name > b.Name
+}
+
+// referencedWorkflowTemplates returns the WorkflowTemplate names that must not be
+// evicted because something still depends on them:
+//
+//   - Templates referenced by a *running* Workflow. A running execution keeps
+//     using the version it started with, so that version must survive until the
+//     run finishes. Completed/failed workflows are intentionally NOT protected:
+//     their pods already ran and rerun creates a fresh (token-derived) template,
+//     so pinning their old versions would let the history backlog grow past the
+//     retention budget forever.
+//   - Templates referenced by a CronWorkflow. A live schedule needs its template
+//     to spawn the next run.
+//
+// Both resources are listed by the LakeFlow name label. If either listing fails
+// the caller refuses to evict anything (see workflowTemplateGC).
+func (p *resourceProcessor) referencedWorkflowTemplates(ctx context.Context, lw *v1alpha1.LakeFlow) (map[string]struct{}, error) {
+	protected := make(map[string]struct{})
+
+	workflows := &argowfv1.WorkflowList{}
+	if err := p.resourceManager.List(ctx, lw.Namespace, workflows,
+		client.MatchingLabels{v1alpha1.WorkflowNameLabel: lw.Name},
+	); err != nil {
+		return nil, fmt.Errorf("failed to list workflows referencing templates: %w", err)
+	}
+	for i := range workflows.Items {
+		wf := &workflows.Items[i]
+		if !isActiveWorkflowPhase(wf.Status.Phase) {
+			continue
+		}
+		if ref := wf.Spec.WorkflowTemplateRef; ref != nil && ref.Name != "" {
+			protected[ref.Name] = struct{}{}
+		}
+	}
+
+	cronWorkflows := &argowfv1.CronWorkflowList{}
+	if err := p.resourceManager.List(ctx, lw.Namespace, cronWorkflows,
+		client.MatchingLabels{v1alpha1.WorkflowNameLabel: lw.Name},
+	); err != nil {
+		return nil, fmt.Errorf("failed to list cron workflows referencing templates: %w", err)
+	}
+	for i := range cronWorkflows.Items {
+		if ref := cronWorkflows.Items[i].Spec.WorkflowSpec.WorkflowTemplateRef; ref != nil && ref.Name != "" {
+			protected[ref.Name] = struct{}{}
+		}
+	}
+
+	return protected, nil
+}
+
+// isActiveWorkflowPhase reports whether a Workflow may still be executing (or
+// about to execute) and therefore still depends on its referenced template. An
+// empty phase means the Workflow exists but has not been observed yet, so it is
+// treated as active.
+func isActiveWorkflowPhase(phase argowfv1.WorkflowPhase) bool {
+	switch phase {
+	case argowfv1.WorkflowSucceeded, argowfv1.WorkflowFailed, argowfv1.WorkflowError:
+		return false
+	default:
+		return true
+	}
 }
 
 func isRerunWorkflowTemplate(template *argowfv1.WorkflowTemplate) bool {

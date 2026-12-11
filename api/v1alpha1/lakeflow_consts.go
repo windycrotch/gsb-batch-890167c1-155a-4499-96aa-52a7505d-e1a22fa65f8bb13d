@@ -47,6 +47,11 @@ const (
 	ConditionTypeParallelismEvaluated  WorkflowConditionType = "ParallelismEvaluated"
 	ConditionTypePolicyActive          WorkflowConditionType = "ParallelismPolicyActive"
 	ConditionTypeUsageUpdated          WorkflowConditionType = "UsageUpdated"
+	// ConditionTypeTriggerMigration reports the progress/outcome of a trigger-type
+	// migration (schedule <-> dependency/immediate). It is set only while a
+	// migration is being reconciled, and stays Failed when the bounded retry
+	// budget is exhausted so the operator never reports a silent success.
+	ConditionTypeTriggerMigration WorkflowConditionType = "TriggerMigration"
 )
 
 const (
@@ -92,6 +97,13 @@ const (
 	// resource names so creation is atomic, and is cleared together with the other
 	// rerun annotations on any terminal outcome.
 	RerunTokenAnnotation = WorkflowGroupName + "/rerun-token"
+
+	// TriggerMigrationAnnotation is operator-owned durable state for an in-flight
+	// trigger-type migration. It stores the target trigger class plus the number
+	// of failed attempts, so the bounded retry budget survives controller restarts
+	// and is not reset by a single transient error. It is removed once the
+	// migration converges.
+	TriggerMigrationAnnotation = WorkflowGroupName + "/trigger-migration"
 
 	// RerunLockLabel marks Lease objects used as the per-task rerun lock.
 	RerunLockLabel = WorkflowGroupName + "/rerun-lock"

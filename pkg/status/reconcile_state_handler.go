@@ -235,11 +235,16 @@ func (h *reconcileStateHandler) syncNormalWorkflowStatus(ctx context.Context, lw
 			"newPhase", newPhase)
 	}
 
-	// Update references based on workflow type
+	// Update references based on workflow type, but only toward the desired
+	// trigger intent. A leftover child Workflow from a previous schedule must not
+	// re-populate status.cronWorkflow after the trigger was migrated away from
+	// schedule; that would oscillate the status and make the migration look
+	// incomplete on every pass. Phase/finishedTime still sync below.
 	if workflowType == "scheduled" {
-		// For scheduled workflows, update cronWorkflow reference
+		// For scheduled workflows, update cronWorkflow reference — only when the
+		// desired trigger is still schedule.
 		cronWorkflowName := wf.Labels[v1alpha1.ArgoCronWorkflowLabel]
-		if cronWorkflowName != "" && lw.Status.CronWorkflow != cronWorkflowName {
+		if cronWorkflowName != "" && isScheduledTrigger(lw) && lw.Status.CronWorkflow != cronWorkflowName {
 			lw.Status.CronWorkflow = cronWorkflowName
 			lw.Status.WorkflowName = "" // Clear direct workflow reference for CronWorkflow
 			h.logger.Info("Updated cronWorkflow reference",
@@ -247,8 +252,9 @@ func (h *reconcileStateHandler) syncNormalWorkflowStatus(ctx context.Context, lw
 				"cronWorkflow", cronWorkflowName)
 		}
 	} else if workflowType == "dependency" {
-		// For dependency-triggered workflows, update workflowName reference
-		if lw.Status.WorkflowName != wf.Name {
+		// For dependency-triggered workflows, update workflowName reference — only
+		// when the desired trigger is not schedule.
+		if !isScheduledTrigger(lw) && lw.Status.WorkflowName != wf.Name {
 			lw.Status.WorkflowName = wf.Name
 			lw.Status.CronWorkflow = "" // Clear CronWorkflow reference for direct workflow
 			h.logger.Info("Updated workflowName reference",
@@ -261,8 +267,10 @@ func (h *reconcileStateHandler) syncNormalWorkflowStatus(ctx context.Context, lw
 	// Update finished time (trigger-aware: scheduled -> LastFinishedTime, otherwise -> FinishedAt)
 	_ = h.updateFinishedTime(ctx, lw, wf, nil)
 
-	// Sync executionState from CronWorkflow if applicable
-	if lw.Status.CronWorkflow != "" {
+	// Sync executionState from CronWorkflow only while schedule remains desired.
+	// Syncing it after a migration away from schedule would re-set executionState
+	// from a CronWorkflow that is about to be deleted.
+	if lw.Status.CronWorkflow != "" && isScheduledTrigger(lw) {
 		if err := h.syncExecutionStateFromCronWorkflow(ctx, lw); err != nil {
 			h.logger.Error(err, "Failed to sync executionState from CronWorkflow")
 			// Don't fail the whole sync, just log
@@ -285,8 +293,10 @@ func (h *reconcileStateHandler) syncNormalWorkflowStatus(ctx context.Context, lw
 // syncFromStatusReferences falls back to syncing from existing status references
 // when no workflow instances are found (e.g., initial state or all cleaned up by TTL)
 func (h *reconcileStateHandler) syncFromStatusReferences(ctx context.Context, lw *v1alpha1.LakeFlow) error {
-	// Try CronWorkflow first
-	if lw.Status.CronWorkflow != "" {
+	// Try CronWorkflow first, but only while schedule is still the desired
+	// trigger. After a migration away from schedule the old reference may linger
+	// in status for one cycle; syncing from it would resurrect a stale phase.
+	if lw.Status.CronWorkflow != "" && isScheduledTrigger(lw) {
 		h.logger.Info("Syncing from CronWorkflow reference",
 			"lakeflow", lw.Name,
 			"cronWorkflow", lw.Status.CronWorkflow)
@@ -543,6 +553,22 @@ func (h *reconcileStateHandler) syncCronWorkflowStatus(ctx context.Context, lw *
 
 // UpdateReconciliationStatus updates the status based on reconciliation results
 func (h *reconcileStateHandler) UpdateReconciliationStatus(ctx context.Context, lw *v1alpha1.LakeFlow, result *reconciler.ReconcileResult) error {
+	// Surface trigger-migration state independently of the resource outcome, so a
+	// migration failure is never masked by an otherwise-successful reconcile and
+	// a steady (converged) workflow produces no condition churn.
+	if result.Migration != nil {
+		h.updateTriggerMigrationCondition(lw, result.Migration)
+		if result.Migration.Phase == reconciler.MigrationFailed {
+			// Terminal for this generation: mark the failure explicitly and stop
+			// reprocessing. Bumping observedGeneration prevents the controller from
+			// spinning on a spec it has already declared failed, while the Failed
+			// condition keeps the failure visible. We deliberately do NOT report the
+			// ArgoResourceCreated condition as successful here.
+			lw.Status.ObservedGeneration = lw.Generation
+			return nil
+		}
+	}
+
 	switch result.Action {
 	case reconciler.ReconcileActionCreated:
 		updateCondition(lw, string(v1alpha1.ConditionTypeArgoResourceCreated), corev1.ConditionTrue, ReasonResourcesCreated, result.Message)
@@ -584,7 +610,29 @@ func (h *reconcileStateHandler) UpdateReconciliationStatus(ctx context.Context, 
 		updateCondition(lw, string(v1alpha1.ConditionTypeArgoResourceCreated), corev1.ConditionFalse, ReasonReconciliationError, result.Message)
 		h.logger.Error(result.Error, "Reconciliation failed", "lakeflow", lw.Name)
 		// Don't update ObservedGeneration on error - this generation has not been successfully reconciled
+		if result.Error == nil {
+			return fmt.Errorf("reconciliation failed: %s", result.Message)
+		}
 		return fmt.Errorf("reconciliation failed: %w", result.Error)
 	}
 	return nil
+}
+
+// updateTriggerMigrationCondition records the trigger-migration state as a
+// dedicated condition. A succeeded migration that has nothing left to do is
+// represented by a nil outcome and produces no condition, so steady-state
+// reconciles stay write-free. InProgress/Failed always surface, and Failed is
+// terminal until the spec (generation) changes.
+func (h *reconcileStateHandler) updateTriggerMigrationCondition(lw *v1alpha1.LakeFlow, outcome *reconciler.MigrationOutcome) {
+	switch outcome.Phase {
+	case reconciler.MigrationSucceeded:
+		updateCondition(lw, string(v1alpha1.ConditionTypeTriggerMigration), corev1.ConditionTrue,
+			"TriggerMigrationSucceeded", outcome.Message)
+	case reconciler.MigrationFailed:
+		updateCondition(lw, string(v1alpha1.ConditionTypeTriggerMigration), corev1.ConditionFalse,
+			"TriggerMigrationFailed", outcome.Message)
+	default:
+		updateCondition(lw, string(v1alpha1.ConditionTypeTriggerMigration), corev1.ConditionFalse,
+			"TriggerMigrationInProgress", outcome.Message)
+	}
 }

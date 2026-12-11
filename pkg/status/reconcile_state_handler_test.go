@@ -1,12 +1,16 @@
 package status
 
 import (
+	"context"
 	"testing"
 	"time"
 
 	argowfv1 "github.com/argoproj/argo-workflows/v3/pkg/apis/workflow/v1alpha1"
 	"github.com/pzhenzhou/lakeflow-controller/api/v1alpha1"
+	"github.com/pzhenzhou/lakeflow-controller/pkg/reconciler"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
@@ -206,4 +210,140 @@ func TestSyncStatus_MaxFinishTime(t *testing.T) {
 	// Should be stale because 10:04 < max(10:00, 10:05) = 10:05
 	isStale := handler.isWorkflowStale(lw, wf)
 	assert.True(t, isStale, "Workflow should be stale when older than max finish time")
+}
+
+// TestUpdateTriggerMigrationCondition exercises the condition mapping for each
+// migration phase, verifying the reported ConditionStatus and Reason.
+func TestUpdateTriggerMigrationCondition(t *testing.T) {
+	handler := &reconcileStateHandler{}
+	condType := string(v1alpha1.ConditionTypeTriggerMigration)
+
+	cases := []struct {
+		name       string
+		outcome    *reconciler.MigrationOutcome
+		wantStatus corev1.ConditionStatus
+		wantReason string
+	}{
+		{
+			name:       "succeeded",
+			outcome:    &reconciler.MigrationOutcome{Phase: reconciler.MigrationSucceeded, Message: "ok"},
+			wantStatus: corev1.ConditionTrue,
+			wantReason: "TriggerMigrationSucceeded",
+		},
+		{
+			name:       "failed",
+			outcome:    &reconciler.MigrationOutcome{Phase: reconciler.MigrationFailed, Message: "boom"},
+			wantStatus: corev1.ConditionFalse,
+			wantReason: "TriggerMigrationFailed",
+		},
+		{
+			name:       "in progress",
+			outcome:    &reconciler.MigrationOutcome{Phase: reconciler.MigrationInProgress, Message: "going"},
+			wantStatus: corev1.ConditionFalse,
+			wantReason: "TriggerMigrationInProgress",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			lw := &v1alpha1.LakeFlow{}
+			handler.updateTriggerMigrationCondition(lw, tc.outcome)
+			cond := findLakeFlowCondition(lw.Status.Conditions, condType)
+			require.NotNil(t, cond)
+			assert.Equal(t, tc.wantStatus, cond.Status)
+			assert.Equal(t, tc.wantReason, cond.Reason)
+		})
+	}
+}
+
+// TestUpdateReconciliationStatusMigrationFailureIsTerminal asserts a Failed
+// migration is reported and advances observedGeneration so the controller stops
+// spinning, without claiming the resources were reconciled successfully.
+func TestUpdateReconciliationStatusMigrationFailureIsTerminal(t *testing.T) {
+	handler := &reconcileStateHandler{}
+	lw := &v1alpha1.LakeFlow{}
+	lw.Generation = 7
+	lw.Status.ObservedGeneration = 3
+
+	result := &reconciler.ReconcileResult{
+		Action:  reconciler.ReconcileActionNoChange,
+		Message: "trigger migration failed",
+		Migration: &reconciler.MigrationOutcome{
+			Phase:    reconciler.MigrationFailed,
+			Target:   "dependency",
+			Attempts: 3,
+			Message:  "could not delete CronWorkflow",
+		},
+	}
+
+	err := handler.UpdateReconciliationStatus(context.Background(), lw, result)
+	require.NoError(t, err)
+
+	cond := findLakeFlowCondition(lw.Status.Conditions, string(v1alpha1.ConditionTypeTriggerMigration))
+	require.NotNil(t, cond)
+	assert.Equal(t, corev1.ConditionFalse, cond.Status)
+	assert.Equal(t, "TriggerMigrationFailed", cond.Reason)
+
+	assert.Equal(t, int64(7), lw.Status.ObservedGeneration,
+		"a terminal migration failure must advance observedGeneration to stop reprocessing")
+}
+
+// TestSyncNormalWorkflowStatusDoesNotResurrectCronRefAfterMigration verifies
+// that after switching away from schedule, ObserveExecution no longer writes a
+// stale CronWorkflow reference back into status (which would oscillate the
+// migration and mask that it completed).
+func TestSyncNormalWorkflowStatusDoesNotResurrectCronRefAfterMigration(t *testing.T) {
+	handler := &reconcileStateHandler{resourceManager: newMockArgoResourceClient()}
+
+	lw := &v1alpha1.LakeFlow{}
+	lw.Name = "migrated"
+	lw.Namespace = "default"
+	// Desired trigger is dependency (no schedule).
+	lw.Spec.WorkflowTrigger.Depend.Workflows = []v1alpha1.Upstream{{Name: "up", Namespace: "default"}}
+	lw.Status.CronWorkflow = "" // migration already cleared it
+
+	// A leftover child Workflow from the previous schedule run.
+	wf := &argowfv1.Workflow{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "migrated-old-run",
+			Labels: map[string]string{
+				v1alpha1.WorkflowNameLabel:     "migrated",
+				v1alpha1.ArgoCronWorkflowLabel: "migrated",
+			},
+		},
+	}
+
+	err := handler.syncNormalWorkflowStatus(context.Background(), lw, wf, "scheduled")
+	require.NoError(t, err)
+	assert.Empty(t, lw.Status.CronWorkflow,
+		"a leftover scheduled child must not repopulate cronWorkflow after migration away from schedule")
+}
+
+// TestSyncNormalWorkflowStatusUpdatesCronRefWhileScheduled ensures the reference
+// is still maintained normally while schedule remains the desired trigger.
+func TestSyncNormalWorkflowStatusUpdatesCronRefWhileScheduled(t *testing.T) {
+	mock := newMockArgoResourceClient()
+	mock.cronWorkflows["scheduled"] = &argowfv1.CronWorkflow{
+		ObjectMeta: metav1.ObjectMeta{Name: "scheduled", Namespace: "default"},
+	}
+	handler := &reconcileStateHandler{resourceManager: mock}
+
+	lw := &v1alpha1.LakeFlow{}
+	lw.Name = "scheduled"
+	lw.Namespace = "default"
+	lw.Spec.WorkflowTrigger.Schedule.Cron = "0 * * * *"
+
+	wf := &argowfv1.Workflow{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "scheduled-run-1",
+			Labels: map[string]string{
+				v1alpha1.WorkflowNameLabel:     "scheduled",
+				v1alpha1.ArgoCronWorkflowLabel: "scheduled",
+			},
+		},
+	}
+
+	err := handler.syncNormalWorkflowStatus(context.Background(), lw, wf, "scheduled")
+	require.NoError(t, err)
+	assert.Equal(t, "scheduled", lw.Status.CronWorkflow)
 }

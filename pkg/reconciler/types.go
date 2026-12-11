@@ -43,12 +43,38 @@ const (
 // ArgoResourceProcess is a function type for processing Argo resources
 type ArgoResourceProcess func(ctx context.Context, lw *v1alpha1.LakeFlow, resource client.Object) (*ReconcileResult, error)
 
+// MigrationPhase describes the state of an in-flight trigger-type migration.
+type MigrationPhase string
+
+const (
+	// MigrationInProgress means the migration is being reconciled and may retry.
+	MigrationInProgress MigrationPhase = "InProgress"
+	// MigrationSucceeded means the target trigger's resources are in place and
+	// the previous trigger's resources are gone.
+	MigrationSucceeded MigrationPhase = "Succeeded"
+	// MigrationFailed means the bounded retry budget was exhausted. It is a
+	// terminal state for the current spec generation: the operator reports the
+	// failure instead of silently claiming success, and does not keep retrying
+	// until the spec (generation) or the migration annotation changes.
+	MigrationFailed MigrationPhase = "Failed"
+)
+
+// MigrationOutcome is the trigger-migration state carried out of the reconciler
+// so the status manager can surface it as a condition.
+type MigrationOutcome struct {
+	Phase    MigrationPhase
+	Target   string
+	Attempts int
+	Message  string
+}
+
 // ReconcileResult contains the result of a reconciliation operation
 type ReconcileResult struct {
 	Action        ReconcileAction
 	Message       string
 	ResourceNames map[string]string // resource type -> resource name
 	Error         error
+	Migration     *MigrationOutcome
 }
 
 // errorResult builds a ReconcileResult for a failed reconciliation. The message

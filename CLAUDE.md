@@ -93,6 +93,35 @@ The trigger class in `LakeFlowSpec.WorkflowTrigger` determines which Argo resour
   Workflow creation are performed by an *external* `lake-watcher` service — the operator does not
   evaluate dependencies itself.
 
+### Trigger-type migration (`pkg/reconciler/trigger_migration.go`)
+
+Switching `spec.trigger` between schedule and dependency/immediate is a migration, not an edit.
+`Process` runs `reconcileTriggerMigration` *before* creating any new-mode resource, so the two
+trigger modes can never be live at once:
+
+- **Leaving schedule** deletes every CronWorkflow owned by the LakeFlow — found via
+  `status.cronWorkflow`, a label-based `List`, and a well-known-name probe — so a lost status
+  reference can't orphan a still-firing CronWorkflow.
+- **Entering schedule** adopts an already-existing CronWorkflow into status and clears a stale
+  suspend left by the previous epoch (unless the user asked for Suspend/Stopped/Terminated).
+  `hasTriggerResourceDrift` also recreates a CronWorkflow that vanished out of band, which is
+  what makes "switch back to schedule" actually resume scheduling.
+- Retries are **bounded** (`maxTriggerMigrationAttempts`), recorded durably on the
+  `lakeflow.io/trigger-migration` annotation so the budget survives restarts. Exhausting it sets
+  the `TriggerMigration` condition to `False/TriggerMigrationFailed` and advances
+  `observedGeneration` — a declared failure, never a silent success. A spec change (generation
+  bump) clears the annotation and resumes migration.
+
+### WorkflowTemplate retention (`resource_processor.go`)
+
+Topology changes mint a new versioned template. GC keeps the newest `maxWorkflowTemplateCount`
+(non-rerun) versions and evicts the oldest, but **never**:
+- a rerun/resubmit template (labelled), or
+- a version still referenced by a *running* Workflow or a live CronWorkflow.
+
+Ordering is a strict total order (timestamp → creation time → name) so the retained set is stable
+under concurrent reconciles. If the reference set can't be resolved, GC deletes nothing that cycle.
+
 ### Package map
 
 - `api/v1alpha1` — CRD types. `lakeflow_consts.go` is the source of truth for phases, control

@@ -163,7 +163,18 @@ func (r *LakeFlowController) Reconcile(ctx context.Context, req ctrl.Request) (c
 	result, recErr := r.reconciler.Process(ctx, &lakeWorkflow)
 	if recErr != nil {
 		logger.Error(recErr, "Resource reconciliation failed")
-		result = reconciler.NewErrorResult(recErr)
+		if result == nil {
+			result = reconciler.NewErrorResult(recErr)
+		} else {
+			// Preserve the migration outcome the reconciler attached so the status
+			// manager can still report a trigger-migration condition alongside the
+			// error.
+			result.Action = reconciler.ReconcileActionError
+			result.Error = recErr
+			if result.Message == "" {
+				result.Message = recErr.Error()
+			}
+		}
 	}
 
 	// Apply the reconciliation outcome to the status.
@@ -173,6 +184,15 @@ func (r *LakeFlowController) Reconcile(ctx context.Context, req ctrl.Request) (c
 	}
 	if recErr != nil {
 		return finish(ctrl.Result{}, recErr)
+	}
+
+	// A terminal trigger-migration failure is a declared stop state: do not drive
+	// rerun/control-state against the stale trigger mode. The failure is reported
+	// via its condition and stays surfaced until the spec changes.
+	if result.Migration != nil && result.Migration.Phase == reconciler.MigrationFailed {
+		logger.Info("Skipping rerun/control-state: trigger migration is in a terminal failed state",
+			"lakeflow", lakeWorkflow.Name, "target", result.Migration.Target)
+		return finish(ctrl.Result{}, nil)
 	}
 
 	if rerunResult, handled, err := r.handleRerun(ctx, &lakeWorkflow, statusManager, logger); handled {
