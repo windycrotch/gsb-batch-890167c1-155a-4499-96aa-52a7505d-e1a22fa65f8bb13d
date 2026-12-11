@@ -1,0 +1,27 @@
+name: Lint
+
+on:
+  push:
+    branches:
+      - "**"
+    tags-ignore:
+      - "v*"
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  go-lint:
+    name: Go Lint
+    uses: harryzcy/github-actions/.github/workflows/golangci-lint.yml@aa7f60a1647db8f977996695e58c0140fef66e53 # main
+
+  super-linter:
+    name: Super Linter
+    uses: harryzcy/github-actions/.github/workflows/linter.yml@aa7f60a1647db8f977996695e58c0140fef66e53 # main
+
+  spelling:
+    name: Spelling
+    uses: harryzcy/github-actions/.github/workflows/spelling.yml@aa7f60a1647db8f977996695e58c0140fef66e53 # main

@@ -1,0 +1,188 @@
+<svg xmlns="http://www.w3.org/2000/svg" id="mailbox-arch" width="1235" height="600" viewBox="0 0 1235 600" role="img" aria-labelledby="ttl dsc" font-family="-apple-system, BlinkMacSystemFont, &quot;Segoe UI&quot;, Helvetica, Arial, sans-serif">
+  <title id="ttl">Mailbox architecture on AWS</title>
+  <desc id="dsc">Receiving path: incoming SMTP mail reaches Amazon SES, whose receipt rule delivers the raw MIME message to S3 and invokes the email_receive Lambda. That Lambda fetches and parses the raw message from S3, stores metadata and thread links in DynamoDB, and optionally notifies an SQS queue or posts a webhook to integrations you run. Client API path: mailbox-browser or mailbox-cli call API Gateway, which invokes one of 21 Lambda route handlers; those read and write DynamoDB and S3, and send outbound mail through SES.</desc>
+
+  <!--
+    Colours are set as presentation attributes (light theme) so the diagram is
+    correct in renderers without CSS; the rules below repaint it for dark mode.
+  -->
+  <style>
+    @media (prefers-color-scheme: dark) {
+      #mailbox-arch .bg    { fill: #0d1117; }
+      #mailbox-arch .zone  { fill: #10161f; stroke: #3d444d; }
+      #mailbox-arch .card  { fill: #151b23; stroke: #3d444d; }
+      #mailbox-arch .slate { fill: #6e7681; }
+      #mailbox-arch .t     { fill: #f0f6fc; }
+      #mailbox-arch .s,
+      #mailbox-arch .lbl,
+      #mailbox-arch .cap   { fill: #9198a1; }
+      #mailbox-arch .e     { stroke: #6e7681; }
+      #mailbox-arch .mk    { fill: #6e7681; }
+    }
+  </style>
+
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="9.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path class="mk" d="M0,0.5 L10,5 L0,9.5 Z" fill="#818b98"/>
+    </marker>
+
+    <!-- glyphs, drawn centred on the origin inside a 20x20 box -->
+    <g id="g-globe" fill="none" stroke="#fff" stroke-width="1.8" stroke-linecap="round">
+      <circle r="8.6"/>
+      <ellipse rx="3.9" ry="8.6" stroke-width="1.4"/>
+      <path d="M-8.6,0 H8.6" stroke-width="1.4"/>
+    </g>
+    <g id="g-mail" fill="none" stroke="#fff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+      <rect x="-9" y="-6.5" width="18" height="13" rx="2"/>
+      <path d="M-8,-5.3 L0,1.2 L8,-5.3"/>
+    </g>
+    <g id="g-send">
+      <path d="M-9,-8 L9,0 L-9,8 L-5.5,0 Z" fill="#fff"/>
+    </g>
+    <g id="g-lambda" fill="none" stroke="#fff" stroke-width="2.2" stroke-linecap="round">
+      <path d="M-6.5,8 L1,-8"/>
+      <path d="M-2.4,-0.8 L6.5,8"/>
+    </g>
+    <g id="g-bucket" fill="none" stroke="#fff" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round">
+      <path d="M-8.5,-7 H8.5 L6.6,6.2 A2.2,2.2 0 0 1 4.4,8.1 H-4.4 A2.2,2.2 0 0 1 -6.6,6.2 Z"/>
+      <path d="M-7.7,-1.6 H7.7" stroke-width="1.4"/>
+    </g>
+    <g id="g-db" fill="none" stroke="#fff" stroke-width="1.8" stroke-linecap="round">
+      <ellipse cy="-6" rx="8" ry="3.3"/>
+      <path d="M-8,-6 V6 A8,3.3 0 0 0 8,6 V-6"/>
+      <path d="M-8,0 A8,3.3 0 0 0 8,0" stroke-width="1.4"/>
+    </g>
+    <g id="g-queue" fill="#fff">
+      <rect x="-9" y="-8" width="18" height="5" rx="1.6"/>
+      <rect x="-9" y="-1.5" width="18" height="5" rx="1.6"/>
+      <rect x="-9" y="5" width="18" height="5" rx="1.6"/>
+    </g>
+    <g id="g-gateway" fill="none" stroke="#fff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M-8,-4.5 H5.6 M1.6,-8.2 L6.6,-4.5 L1.6,-0.8"/>
+      <path d="M8,4.5 H-5.6 M-1.6,0.8 L-6.6,4.5 L-1.6,8.2"/>
+    </g>
+    <g id="g-screen" fill="none" stroke="#fff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+      <rect x="-9" y="-8" width="18" height="12.5" rx="2"/>
+      <path d="M-4,9 H4 M0,4.5 V9"/>
+    </g>
+    <g id="g-graph">
+      <path d="M-6,-5 H6 M-6,-5 L0,6 M6,-5 L0,6" fill="none" stroke="#fff" stroke-width="1.5"/>
+      <circle cx="-6" cy="-5" r="2.7" fill="#fff"/>
+      <circle cx="6" cy="-5" r="2.7" fill="#fff"/>
+      <circle cx="0" cy="6" r="2.7" fill="#fff"/>
+    </g>
+  </defs>
+
+  <rect class="bg" width="1235" height="600" fill="#ffffff"/>
+
+  <!-- AWS account boundary -->
+  <rect class="zone" x="215" y="20" width="770" height="546" rx="14"
+        fill="#f6f8fa" stroke="#b9c0c8" stroke-width="1.5" stroke-dasharray="6 5"/>
+  <text class="cap" x="231" y="41" fill="#59636e" font-size="11" font-weight="700" letter-spacing="1.3">AWS</text>
+
+  <!-- lane captions -->
+  <text class="cap" x="20" y="62" fill="#59636e" font-size="11" font-weight="700" letter-spacing="1.3">RECEIVING</text>
+  <text class="cap" x="20" y="442" fill="#59636e" font-size="11" font-weight="700" letter-spacing="1.3">CLIENT API</text>
+
+  <!-- ===================== edges ===================== -->
+  <g class="e" fill="none" stroke="#818b98" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+    <!-- receiving -->
+    <path marker-end="url(#a)" d="M210,120 H243"/>
+    <path marker-end="url(#a)" d="M420,120 H508"/>
+    <path marker-end="url(#a)" d="M332,158 V310 H393"/>
+    <path marker-end="url(#a)" d="M482,272 V212 H575 V160"/>
+    <path marker-end="url(#a)" d="M660,158 V270"/>
+    <path marker-end="url(#a)" stroke-dasharray="5 4" d="M690,104 H750 V76 H783"/>
+    <path marker-end="url(#a)" stroke-dasharray="5 4" d="M955,76 H1000 V140 H1033"/>
+    <path marker-end="url(#a)" stroke-dasharray="5 4" d="M690,136 H720 V232 H1117 V182"/>
+    <!-- client api -->
+    <path marker-end="url(#a)" d="M210,500 H243"/>
+    <path marker-end="url(#a)" d="M420,500 H508"/>
+    <path marker-start="url(#a)" marker-end="url(#a)" d="M660,462 V350"/>
+    <path marker-start="url(#a)" marker-end="url(#a)" d="M560,462 V420 H482 V350"/>
+    <path marker-end="url(#a)" d="M690,500 H783"/>
+  </g>
+
+  <g class="lbl" fill="#59636e" font-size="11.5">
+    <text x="464" y="110" text-anchor="middle">invoke</text>
+    <text x="340" y="240">deliver raw</text>
+    <text x="528" y="204" text-anchor="middle">fetch + parse</text>
+    <text x="668" y="252">store metadata</text>
+    <text x="720" y="96" text-anchor="middle">notify</text>
+    <text x="1006" y="113">poll</text>
+    <text x="905" y="224" text-anchor="middle">webhook POST</text>
+    <text x="464" y="490" text-anchor="middle">invoke</text>
+    <text x="670" y="410">read / write</text>
+    <text x="521" y="412" text-anchor="middle">read / delete</text>
+    <text x="736" y="490" text-anchor="middle">send</text>
+  </g>
+
+  <!-- ===================== nodes ===================== -->
+  <g class="card" fill="#ffffff" stroke="#d1d9e0" stroke-width="1.5">
+    <rect x="20" y="82" width="190" height="76" rx="10"/>
+    <rect x="245" y="82" width="175" height="76" rx="10"/>
+    <rect x="510" y="82" width="180" height="76" rx="10"/>
+    <rect x="785" y="44" width="170" height="64" rx="10"/>
+    <rect x="1035" y="102" width="165" height="76" rx="10"/>
+    <rect x="395" y="272" width="175" height="76" rx="10"/>
+    <rect x="625" y="272" width="190" height="76" rx="10"/>
+    <rect x="20" y="462" width="190" height="76" rx="10"/>
+    <rect x="245" y="462" width="175" height="76" rx="10"/>
+    <rect x="510" y="462" width="180" height="76" rx="10"/>
+    <rect x="785" y="462" width="170" height="76" rx="10"/>
+  </g>
+
+  <g>
+    <rect class="slate" x="36" y="103" width="34" height="34" rx="8" fill="#59636e"/>
+    <use href="#g-globe" x="53" y="120"/>
+    <rect x="261" y="103" width="34" height="34" rx="8" fill="#dd344c"/>
+    <use href="#g-mail" x="278" y="120"/>
+    <rect x="526" y="103" width="34" height="34" rx="8" fill="#ed7100"/>
+    <use href="#g-lambda" x="543" y="120"/>
+    <rect x="801" y="59" width="34" height="34" rx="8" fill="#e7157b"/>
+    <use href="#g-queue" x="818" y="76"/>
+    <rect class="slate" x="1051" y="123" width="34" height="34" rx="8" fill="#59636e"/>
+    <use href="#g-graph" x="1068" y="140"/>
+    <rect x="411" y="293" width="34" height="34" rx="8" fill="#7aa116"/>
+    <use href="#g-bucket" x="428" y="310"/>
+    <rect x="641" y="293" width="34" height="34" rx="8" fill="#c925d1"/>
+    <use href="#g-db" x="658" y="310"/>
+    <rect class="slate" x="36" y="483" width="34" height="34" rx="8" fill="#59636e"/>
+    <use href="#g-screen" x="53" y="500"/>
+    <rect x="261" y="483" width="34" height="34" rx="8" fill="#8c4fff"/>
+    <use href="#g-gateway" x="278" y="500"/>
+    <rect x="526" y="483" width="34" height="34" rx="8" fill="#ed7100"/>
+    <use href="#g-lambda" x="543" y="500"/>
+    <rect x="801" y="483" width="34" height="34" rx="8" fill="#dd344c"/>
+    <use href="#g-send" x="818" y="500"/>
+  </g>
+
+  <g class="t" fill="#1f2328" font-size="15" font-weight="600">
+    <text x="82" y="116">Incoming mail</text>
+    <text x="307" y="116">Amazon SES</text>
+    <text x="572" y="116">AWS Lambda</text>
+    <text x="847" y="72">Amazon SQS</text>
+    <text x="1097" y="136">Integrations</text>
+    <text x="457" y="306">Amazon S3</text>
+    <text x="687" y="306">DynamoDB</text>
+    <text x="82" y="496">mailbox-browser</text>
+    <text x="307" y="496">API Gateway</text>
+    <text x="572" y="496">AWS Lambda</text>
+    <text x="847" y="496">Amazon SES</text>
+  </g>
+
+  <g class="s" fill="#59636e" font-size="11.5">
+    <text x="82" y="134">SMTP</text>
+    <text x="307" y="134">receipt rule</text>
+    <text x="572" y="134">email_receive</text>
+    <text x="847" y="90">notifications</text>
+    <text x="1097" y="154">yours to run</text>
+    <text x="457" y="324">raw MIME messages</text>
+    <text x="687" y="324">emails &#183; threads</text>
+    <text x="82" y="514">or mailbox-cli</text>
+    <text x="307" y="514">HTTP API</text>
+    <text x="572" y="514">21 route handlers</text>
+    <text x="847" y="514">outbound mail</text>
+    <text x="20" y="588">Dashed paths are optional &#8212; enabled by the SQS_QUEUE and WEBHOOK_URL environment variables.</text>
+  </g>
+</svg>

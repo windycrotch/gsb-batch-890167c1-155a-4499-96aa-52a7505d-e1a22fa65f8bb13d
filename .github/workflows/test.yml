@@ -1,0 +1,66 @@
+name: Tests
+
+on:
+  push:
+    branches:
+      - "**"
+    tags-ignore:
+      - "v*"
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  go-test:
+    name: Go Unit Tests
+    permissions:
+      id-token: write
+      contents: read
+    uses: harryzcy/github-actions/.github/workflows/go.yml@aa7f60a1647db8f977996695e58c0140fef66e53 # main
+    with:
+      latest: 1
+
+  integration-test:
+    name: Integration Tests
+    needs: go-test
+    strategy:
+      matrix:
+        go-version: ["1.27"]
+        arch: ["amd64", "arm64"]
+    runs-on: ${{ matrix.arch == 'amd64' && 'ubuntu-26.04' || 'ubuntu-26.04-arm' }}
+    permissions:
+      id-token: write
+    services:
+      dynamodb:
+        image: amazon/dynamodb-local@sha256:6ada631ec7aa5fc83446855eb17233e3dad184fec47477e8140c6c569cfe0c86 # v2.2.0
+        ports:
+          - 8000:8000
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: ${{ matrix.go-version }}
+          check-latest: true
+
+      - name: Run integration tests
+        run: go test -race -coverprofile=coverage.txt -covermode=atomic ./integration/...
+        env:
+          DYNAMODB_TABLE: test
+          DYNAMODB_ORIGINAL_INDEX: OriginalMessageIDIndex
+
+      - name: Upload coverage to Codecov
+        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
+        with:
+          files: ./coverage.txt
+          use_oidc: true

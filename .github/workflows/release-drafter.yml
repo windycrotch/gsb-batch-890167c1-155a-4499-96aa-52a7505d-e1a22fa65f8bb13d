@@ -1,0 +1,22 @@
+name: Release Drafter
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    types:
+      - opened
+      - reopened
+      - synchronize
+
+permissions:
+  contents: read
+
+jobs:
+  update:
+    name: Generate Notes
+    permissions:
+      contents: write
+      pull-requests: read
+    uses: harryzcy/github-actions/.github/workflows/release-drafter.yml@aa7f60a1647db8f977996695e58c0140fef66e53 # main
