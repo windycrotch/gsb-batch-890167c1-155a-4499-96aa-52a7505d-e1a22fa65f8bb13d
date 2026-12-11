@@ -11,12 +11,18 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/types"
 )
 
-var reservedSIDs = map[string]struct{}{
+// ReservedSIDs lists SAP system IDs that are reserved by SAP/RFC tooling and
+// must never be accepted as the SID portion of a sapmsSID service name
+// (e.g. sapmsSAP, sapmsSYS). The set is case-sensitive: SIDs are uppercase.
+var ReservedSIDs = map[string]struct{}{
 	"ADD": {}, "ALL": {}, "AND": {}, "ANY": {}, "ASC": {}, "AUX": {}, "COM": {}, "CON": {}, "DBA": {}, "END": {},
 	"EPS": {}, "FOR": {}, "GID": {}, "IBM": {}, "INT": {}, "KEY": {}, "LOG": {}, "LPT": {}, "MON": {}, "NIX": {},
 	"NOT": {}, "NUL": {}, "OFF": {}, "OMS": {}, "PRN": {}, "RAW": {}, "ROW": {}, "SAP": {}, "SET": {}, "SGA": {},
 	"SHG": {}, "SID": {}, "SQL": {}, "SYS": {}, "TMP": {}, "TOP": {}, "UID": {}, "USE": {}, "USR": {}, "VAR": {},
 }
+
+// reservedSIDs is the unexported alias kept for the package's original helpers.
+var reservedSIDs = ReservedSIDs
 
 // --- Wrapper ---
 type PortValidator struct{}
@@ -44,40 +50,35 @@ func (v PortValidator) ValidateString(ctx context.Context, req validator.StringR
 	portValue := req.ConfigValue.ValueString()
 	protocolValue := protocol.ValueString()
 
+	check := CheckPortValue(protocolValue, portValue)
+	if check.Valid {
+		return
+	}
+
+	// Keep the historical diagnostic titles per protocol while putting the
+	// precise reason, value and allowed syntax into the detail. req.Path carries
+	// the concrete attribute (virtual_port / internal_port), and Terraform
+	// prefixes it with the resource address, so a batch of mappings reports
+	// exactly which mapping and field failed.
 	switch protocolValue {
-	case "HTTP", "HTTPS", "TCP", "TCPS", "LDAP", "LDAPS", "RFCWS":
-		// Only numeric 1–65535
-		if !isNumericInRange(portValue, 1, 65535) {
-			resp.Diagnostics.AddAttributeError(
-				req.Path,
-				"Invalid Port",
-				fmt.Sprintf("Value %q is not valid for protocol %q. Must be numeric between 1 and 65535.", portValue, protocolValue),
-			)
-		}
-
 	case "RFC":
-		// With LB: port 1–65535 OR sapmsSID
-		// Without LB: sapgwXX OR port 100–65535
-		if !ValidateRFCValue(portValue) {
-			resp.Diagnostics.AddAttributeError(
-				req.Path,
-				"Invalid RFC Value",
-				fmt.Sprintf("Value %q is not valid for RFC. Allowed: numeric 1–65535, sapmsSID (valid 3-char SID), or sapgwXX (00–99) (or numeric 100–65535 without LB)."+
-					"Ensure the SID is not one of the reserved SIDs (e.g., SAP, SYS, ALL, COM, etc.).", portValue),
-			)
-		}
-
+		resp.Diagnostics.AddAttributeError(
+			req.Path,
+			"Invalid RFC Value",
+			check.Message,
+		)
 	case "RFCS":
-		// With LB: port 1–65535 OR sapmsSID
-		// Without LB: sapgwXXs OR port 100–65535
-		if !ValidateRFCSValue(portValue) {
-			resp.Diagnostics.AddAttributeError(
-				req.Path,
-				"Invalid RFCS Value",
-				fmt.Sprintf("Value %q is not valid for RFCS. Allowed: numeric 1–65535, sapmsSID (valid 3-char SID), or sapgwXXs (00–99) (or numeric 100–65535 without LB)."+
-					"Ensure the SID is not one of the reserved SIDs (e.g., SAP, SYS, ALL, COM, etc.).", portValue),
-			)
-		}
+		resp.Diagnostics.AddAttributeError(
+			req.Path,
+			"Invalid RFCS Value",
+			check.Message,
+		)
+	default:
+		resp.Diagnostics.AddAttributeError(
+			req.Path,
+			"Invalid Port",
+			fmt.Sprintf("Protocol %q: %s", protocolValue, check.Message),
+		)
 	}
 }
 

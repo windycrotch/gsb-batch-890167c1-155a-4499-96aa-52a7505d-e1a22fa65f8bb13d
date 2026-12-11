@@ -230,25 +230,35 @@ func withTLSClient(client *http.Client, tlsConfig *tls.Config) *http.Client {
 	return client
 }
 
+// buildEndpointURL joins the configured base URL with an endpoint path.
+// Path joining preserves any base path on instance_url so that proxy
+// deployments with a URL prefix (e.g. "https://host/xp264-scc") work
+// correctly. Slashes are trimmed on both sides before joining to prevent
+// double-slashes (e.g. base="/xp264-scc/" + endpoint="/api/resource"
+// → "/xp264-scc/api/resource"). The endpoint's query string wins.
+func buildEndpointURL(base *url.URL, endpoint string) (string, error) {
+	endpointURL, err := url.Parse(endpoint)
+	if err != nil {
+		return "", err
+	}
+
+	resolved := *base
+	resolved.Path = strings.TrimRight(base.Path, "/") + "/" + strings.TrimLeft(endpointURL.Path, "/")
+	resolved.RawQuery = endpointURL.RawQuery
+	return resolved.String(), nil
+}
+
 func (c *RestApiClient) DoRequest(method string, endpoint string, body []byte, acceptType string, contentType string) (*http.Response, diag.Diagnostics) {
 	var diags diag.Diagnostics
-	endpointURL, err := url.Parse(endpoint)
+	endpointURL, err := buildEndpointURL(c.BaseURL, endpoint)
 	if err != nil {
 		diags.AddError("Invalid Endpoint URL", fmt.Sprintf("Error parsing endpoint URL %s: %v", endpoint, err))
 		return nil, diags
 	}
 
-	// Path joining preserves any base path on instance_url so that proxy deployments
-	// with a URL prefix (e.g. "https://host/xp264-scc") work correctly.
-	// Slashes are trimmed on both sides before joining to prevent double-slashes
-	// (e.g. base="/xp264-scc/" + endpoint="/api/resource" → "/xp264-scc/api/resource").
-	baseURL := *c.BaseURL
-	baseURL.Path = strings.TrimRight(baseURL.Path, "/") + "/" + strings.TrimLeft(endpointURL.Path, "/")
-	baseURL.RawQuery = endpointURL.RawQuery
-
-	req, err := http.NewRequest(method, baseURL.String(), bytes.NewBuffer(body))
+	req, err := http.NewRequest(method, endpointURL, bytes.NewBuffer(body))
 	if err != nil {
-		diags.AddError("Failed to Create Request", fmt.Sprintf("Error creating request for %s %s: %v", method, baseURL.String(), err))
+		diags.AddError("Failed to Create Request", fmt.Sprintf("Error creating request for %s %s: %v", method, endpointURL, err))
 		return nil, diags
 	}
 
@@ -272,7 +282,7 @@ func (c *RestApiClient) DoRequest(method string, endpoint string, body []byte, a
 
 	resp, err := c.Client.Do(req)
 	if err != nil {
-		diags.AddError("Request Failed", fmt.Sprintf("Error sending %s request to %s: %v", method, baseURL.String(), err))
+		diags.AddError("Request Failed", fmt.Sprintf("Error sending %s request to %s: %v", method, endpointURL, err))
 		return nil, diags
 	}
 	validateDiags := validateResponse(resp)

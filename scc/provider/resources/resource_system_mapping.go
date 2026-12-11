@@ -11,6 +11,7 @@ import (
 	"github.com/SAP/terraform-provider-scc/internal/api/endpoints"
 	"github.com/SAP/terraform-provider-scc/scc/provider/helpers"
 	"github.com/SAP/terraform-provider-scc/scc/provider/model"
+	"github.com/SAP/terraform-provider-scc/scc/provider/sysmap"
 	"github.com/SAP/terraform-provider-scc/validation/systemMapping"
 	"github.com/SAP/terraform-provider-scc/validation/uuidvalidator"
 	"github.com/hashicorp/terraform-plugin-framework-validators/listvalidator"
@@ -30,14 +31,13 @@ const (
 	actionUpdate = "Update"
 )
 
-// importVirtualHostRegexp and importVirtualPortRegexp validate identity fields
-// in ImportState without a "protocol" attribute in scope.
-// systemMapping.ValidatePort() reads protocol from config, which does not
-// exist at import time, so a standalone regex is used instead.
-var (
-	importVirtualHostRegexp = regexp.MustCompile(`^[a-z0-9.-]+$`)
-	importVirtualPortRegexp = regexp.MustCompile(`^\d{1,5}$|^sapms[A-Z0-9]{3}$|^sapgw\d{2}s?$`)
-)
+// importVirtualHostRegexp validates the virtual_host identity field in
+// ImportState. The virtual_port token is validated with the shared,
+// protocol-aware systemMapping.ImportPortCheck so that import accepts the same
+// syntax as the schema validator (numeric range, sapgwXX/sapgwXXs and
+// sapmsSID with reserved SIDs rejected) even though no protocol is part of
+// the import identifier.
+var importVirtualHostRegexp = regexp.MustCompile(`^[a-z0-9.-]+$`)
 
 var _ resource.Resource = &SystemMappingResource{}
 
@@ -70,10 +70,16 @@ __Tips:__
 	* Subaccount Administrator
 
 __Operational notes:__
-* The SCC API serializes mutations on system mappings within the same subaccount using an internal lock.
-  Creating multiple system mappings in parallel will fail with a ` + "`ConcurrentModificationException`" + ` (HTTP 400)
-  because concurrent requests contend on that lock. Use ` + "`-parallelism=1`" + ` or add explicit ` + "`depends_on`" + `
-  between system mapping resources to serialize creation.
+* The provider retries transient Cloud Connector errors (HTTP 429/5xx and
+  connection resets) with a bounded attempt count and a 30-second per-call
+  budget, and retries the SCC mutation lock (ConcurrentModificationException).
+* Create is convergent: when a mapping already exists on the server (for
+  example after a failed batch left records behind, or when two imports run
+  concurrently), the existing record is read back and adopted instead of
+  failing with a conflict. Delete treats HTTP 404 as already deleted.
+* This makes bulk imports safe to re-run with the default Terraform
+  parallelism; explicit -parallelism=1 or depends_on serialization is no
+  longer required for correctness, though it still reduces lock contention.
 
 __Further documentation:__
 <https://help.sap.com/docs/connectivity/sap-btp-connectivity-cf/system-mappings>`,
@@ -367,7 +373,6 @@ func (r *SystemMappingResource) Configure(ctx context.Context, req resource.Conf
 
 func (r *SystemMappingResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
 	var plan model.SystemMappingConfig
-	var respObj apiobjects.SystemMapping
 	diags := req.Plan.Get(ctx, &plan)
 	resp.Diagnostics.Append(diags...)
 	if resp.Diagnostics.HasError() {
@@ -378,25 +383,29 @@ func (r *SystemMappingResource) Create(ctx context.Context, req resource.CreateR
 	subaccount := plan.Subaccount.ValueString()
 	virtualHost := plan.VirtualHost.ValueString()
 	virtualPort := plan.VirtualPort.ValueString()
-	endpoint := endpoints.GetSystemMappingBaseEndpoint(regionHost, subaccount)
 
 	planBody := buildSystemMappingBody(ctx, actionCreate, plan)
 
-	diags = helpers.RequestAndUnmarshal(r.Client, &respObj, "POST", endpoint, planBody, false)
-	resp.Diagnostics.Append(diags...)
-	if resp.Diagnostics.HasError() {
+	// Create is convergent and retry-aware: transient 5xx/connection resets
+	// and SCC lock contention are retried with a bounded budget; a mapping that
+	// already exists (partial-success re-run or a concurrent import) is read
+	// back and adopted instead of failing with a conflict.
+	syncer := sysmap.NewSyncer(r.Client)
+	result, apiErr := syncer.CreateOrAdopt(ctx, sysmap.Mapping{
+		Key: sysmap.Key{
+			RegionHost:  regionHost,
+			Subaccount:  subaccount,
+			VirtualHost: virtualHost,
+			VirtualPort: virtualPort,
+		},
+		Body: planBody,
+	})
+	if apiErr != nil {
+		resp.Diagnostics.AddError("Error creating cloud connector system mapping", apiErr.Error())
 		return
 	}
 
-	endpoint = endpoints.GetSystemMappingEndpoint(regionHost, subaccount, virtualHost, virtualPort)
-
-	diags = helpers.RequestAndUnmarshal(r.Client, &respObj, "GET", endpoint, nil, true)
-	resp.Diagnostics.Append(diags...)
-	if resp.Diagnostics.HasError() {
-		return
-	}
-
-	responseModel, diags := model.SystemMappingValueFrom(ctx, plan, respObj)
+	responseModel, diags := model.SystemMappingValueFrom(ctx, plan, result.Mapping)
 	resp.Diagnostics.Append(diags...)
 	if resp.Diagnostics.HasError() {
 		return
@@ -465,7 +474,6 @@ func (r *SystemMappingResource) Read(ctx context.Context, req resource.ReadReque
 
 func (r *SystemMappingResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
 	var plan, state model.SystemMappingConfig
-	var respObj apiobjects.SystemMapping
 	diags := req.Plan.Get(ctx, &plan)
 	resp.Diagnostics.Append(diags...)
 	if resp.Diagnostics.HasError() {
@@ -490,23 +498,27 @@ func (r *SystemMappingResource) Update(ctx context.Context, req resource.UpdateR
 		resp.Diagnostics.AddError("Error updating the cloud connector system mapping", "Failed to update the cloud connector system mapping due to mismatched configuration values.")
 		return
 	}
-	endpoint := endpoints.GetSystemMappingEndpoint(regionHost, subaccount, virtualHost, virtualPort)
 
 	planBody := buildSystemMappingBody(ctx, actionUpdate, plan)
 
-	diags = helpers.RequestAndUnmarshal(r.Client, &respObj, "PUT", endpoint, planBody, false)
-	resp.Diagnostics.Append(diags...)
-	if resp.Diagnostics.HasError() {
+	// Update retries transient server errors and SCC lock contention with the
+	// same bounded policy as Create.
+	syncer := sysmap.NewSyncer(r.Client)
+	result, apiErr := syncer.Update(ctx, sysmap.Mapping{
+		Key: sysmap.Key{
+			RegionHost:  regionHost,
+			Subaccount:  subaccount,
+			VirtualHost: virtualHost,
+			VirtualPort: virtualPort,
+		},
+		Body: planBody,
+	})
+	if apiErr != nil {
+		resp.Diagnostics.AddError("Error updating cloud connector system mapping", apiErr.Error())
 		return
 	}
 
-	diags = helpers.RequestAndUnmarshal(r.Client, &respObj, "GET", endpoint, nil, true)
-	resp.Diagnostics.Append(diags...)
-	if resp.Diagnostics.HasError() {
-		return
-	}
-
-	responseModel, diags := model.SystemMappingValueFrom(ctx, plan, respObj)
+	responseModel, diags := model.SystemMappingValueFrom(ctx, plan, result.Mapping)
 	resp.Diagnostics.Append(diags...)
 	if resp.Diagnostics.HasError() {
 		return
@@ -531,35 +543,35 @@ func (r *SystemMappingResource) Update(ctx context.Context, req resource.UpdateR
 
 func (r *SystemMappingResource) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
 	var state model.SystemMappingConfig
-	var respObj apiobjects.SystemMapping
 	diags := req.State.Get(ctx, &state)
 	resp.Diagnostics.Append(diags...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
 
-	regionHost := state.RegionHost.ValueString()
-	subaccount := state.Subaccount.ValueString()
-	virtualHost := state.VirtualHost.ValueString()
-	virtualPort := state.VirtualPort.ValueString()
-	endpoint := fmt.Sprintf("/api/v1/configuration/subaccounts/%s/%s/systemMappings/%s:%s", regionHost, subaccount, virtualHost, virtualPort)
+	key := sysmap.Key{
+		RegionHost:  state.RegionHost.ValueString(),
+		Subaccount:  state.Subaccount.ValueString(),
+		VirtualHost: state.VirtualHost.ValueString(),
+		VirtualPort: state.VirtualPort.ValueString(),
+	}
 
-	diags = helpers.RequestAndUnmarshal(r.Client, &respObj, "DELETE", endpoint, nil, false)
-	resp.Diagnostics.Append(diags...)
-	if resp.Diagnostics.HasError() {
+	// Delete is idempotent: a 404 means the mapping is already gone and is
+	// treated as success so a re-run of a partially destroyed batch does not
+	// fail. Retryable server errors are retried with a bounded budget.
+	syncer := sysmap.NewSyncer(r.Client)
+	outcome, _, apiErr := syncer.Delete(ctx, key)
+	if apiErr != nil {
+		resp.Diagnostics.AddError("Error deleting cloud connector system mapping", apiErr.Error())
 		return
 	}
 
-	responseModel, diags := model.SystemMappingValueFrom(ctx, state, respObj)
-	resp.Diagnostics.Append(diags...)
-	if resp.Diagnostics.HasError() {
-		return
-	}
-
-	diags = resp.State.Set(ctx, responseModel)
-	resp.Diagnostics.Append(diags...)
-	if resp.Diagnostics.HasError() {
-		return
+	if outcome == sysmap.OutcomeAlreadyDeleted {
+		resp.Diagnostics.AddWarning(
+			"System Mapping Already Absent",
+			fmt.Sprintf("Cloud Connector returned 404 for system mapping %s:%s in subaccount %s; it is already deleted, so the delete is considered successful.",
+				key.VirtualHost, key.VirtualPort, key.Subaccount),
+		)
 	}
 }
 
@@ -643,10 +655,10 @@ func (rs *SystemMappingResource) ImportState(ctx context.Context, req resource.I
 			return
 		}
 
-		if !importVirtualPortRegexp.MatchString(idParts[3]) {
+		if portCheck := systemMapping.ImportPortCheck(idParts[3]); !portCheck.Valid {
 			resp.Diagnostics.AddAttributeError(path.Root("virtual_port"),
 				"Invalid Import Identifier",
-				fmt.Sprintf("virtual_port must be a numeric port (1-65535), sapmsSID, sapgwXX, or sapgwXXs. Got: %q", idParts[3]))
+				fmt.Sprintf("virtual_port must be a numeric port (1-65535), sapmsSID (non-reserved SID), sapgwXX, or sapgwXXs. Got: %q. %s", idParts[3], portCheck.Message))
 			return
 		}
 
@@ -679,10 +691,10 @@ func (rs *SystemMappingResource) ImportState(ctx context.Context, req resource.I
 		return
 	}
 
-	if !importVirtualPortRegexp.MatchString(identity.VirtualPort.ValueString()) {
+	if portCheck := systemMapping.ImportPortCheck(identity.VirtualPort.ValueString()); !portCheck.Valid {
 		resp.Diagnostics.AddAttributeError(path.Root("virtual_port"),
 			"Invalid Import Identifier",
-			fmt.Sprintf("virtual_port must be a numeric port (1-65535), sapmsSID, sapgwXX, or sapgwXXs. Got: %q", identity.VirtualPort.ValueString()))
+			fmt.Sprintf("virtual_port must be a numeric port (1-65535), sapmsSID (non-reserved SID), sapgwXX, or sapgwXXs. Got: %q. %s", identity.VirtualPort.ValueString(), portCheck.Message))
 		return
 	}
 

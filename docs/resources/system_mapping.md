@@ -7,10 +7,14 @@ description: |-
   You must be assigned to the following roles:
   AdministratorSubaccount Administrator
   Operational notes:
-  The SCC API serializes mutations on system mappings within the same subaccount using an internal lock.
-  Creating multiple system mappings in parallel will fail with a ConcurrentModificationException (HTTP 400)
-  because concurrent requests contend on that lock. Use -parallelism=1 or add explicit depends_on
-  between system mapping resources to serialize creation.
+  The provider retries transient Cloud Connector errors (HTTP 429/5xx and
+  connection resets) with a bounded attempt count and a 30-second per-call
+  budget, and retries the SCC mutation lock (ConcurrentModificationException).Create is convergent: when a mapping already exists on the server (for
+  example after a failed batch left records behind, or when two imports run
+  concurrently), the existing record is read back and adopted instead of
+  failing with a conflict. Delete treats HTTP 404 as already deleted.This makes bulk imports safe to re-run with the default Terraform
+  parallelism; explicit -parallelism=1 or depends_on serialization is no
+  longer required for correctness, though it still reduces lock contention.
   Further documentation:
   https://help.sap.com/docs/connectivity/sap-btp-connectivity-cf/system-mappings
 ---
@@ -25,10 +29,16 @@ __Tips:__
 	* Subaccount Administrator
 
 __Operational notes:__
-* The SCC API serializes mutations on system mappings within the same subaccount using an internal lock.
-  Creating multiple system mappings in parallel will fail with a `ConcurrentModificationException` (HTTP 400)
-  because concurrent requests contend on that lock. Use `-parallelism=1` or add explicit `depends_on`
-  between system mapping resources to serialize creation.
+* The provider retries transient Cloud Connector errors (HTTP 429/5xx and
+  connection resets) with a bounded attempt count and a 30-second per-call
+  budget, and retries the SCC mutation lock (ConcurrentModificationException).
+* Create is convergent: when a mapping already exists on the server (for
+  example after a failed batch left records behind, or when two imports run
+  concurrently), the existing record is read back and adopted instead of
+  failing with a conflict. Delete treats HTTP 404 as already deleted.
+* This makes bulk imports safe to re-run with the default Terraform
+  parallelism; explicit -parallelism=1 or depends_on serialization is no
+  longer required for correctness, though it still reduces lock contention.
 
 __Further documentation:__
 <https://help.sap.com/docs/connectivity/sap-btp-connectivity-cf/system-mappings>
