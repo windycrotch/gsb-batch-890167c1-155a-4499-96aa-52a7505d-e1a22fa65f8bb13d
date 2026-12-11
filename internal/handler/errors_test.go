@@ -31,6 +31,8 @@ func TestClassifyError(t *testing.T) {
 		{ErrTokenValidationFailed, "token_invalid", http.StatusUnauthorized},
 		{ErrIssuerKeysUnavailable, "issuer_keys_unavailable", http.StatusServiceUnavailable},
 		{extractFailure(fmt.Errorf("x: %w", validator.ErrJWKSUnavailable)), "issuer_keys_unavailable", http.StatusServiceUnavailable},
+		{ErrJWKSRefetchRateLimited, "jwks_refetch_rate_limited", http.StatusTooManyRequests},
+		{extractFailure(fmt.Errorf("x: %w", validator.ErrJWKSRefetchRateLimited)), "jwks_refetch_rate_limited", http.StatusTooManyRequests},
 		{extractFailure(validator.ErrKeyNotFound), "token_invalid", http.StatusUnauthorized},
 		{ErrRoleNotPermitted, "permission_denied", http.StatusForbidden},
 		{ErrAccountNotAllowed, "permission_denied", http.StatusForbidden},

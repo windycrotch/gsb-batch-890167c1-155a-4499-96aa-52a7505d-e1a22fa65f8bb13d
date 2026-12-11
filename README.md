@@ -230,6 +230,8 @@ The failure modes that actually bite, in rough order of likelihood:
 | --------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `400 invalid_request`             | Empty or oversized token or role, a role that is not an IAM role ARN, or a body that is not JSON                                                         |
 | `401 token_invalid`               | Workflow missing `id-token: write`; issuer or audience mismatch; clock skew beyond `jwt_leeway`                                                          |
+| `429 jwks_refetch_rate_limited`   | Too many `kid` misses for one issuer inside the one-second forced-refetch budget (often a forged-kid flood). Distinct from a bad signature; retry shortly |
+| `503 issuer_keys_unavailable`     | The issuer's discovery/JWKS endpoint was unreachable or answered 429/5xx. Transient; retry with backoff                                                    |
 | `403 permission_denied`           | Subject doesn't match any mapping, a condition failed, or `cross_account` excludes the role's account. The audit record's `stage` and `reason` say which |
 | `403 assume_role_denied`          | STS refused: the target role's trust policy, or the execution role missing `sts:AssumeRole`/`sts:TagSession`. The log line carries `stsErrorCode`        |
 | `500 assume_role_failed`          | Not a permission problem — throttling, expired broker credentials, or a malformed session policy                                                         |

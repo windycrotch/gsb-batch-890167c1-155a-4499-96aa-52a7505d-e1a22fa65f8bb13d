@@ -25,6 +25,10 @@ func classifyError(err error, statusCode *int) (errCode, errMsg string) {
 		errCode = "invalid_request"
 		errMsg = "Invalid request parameters"
 		*statusCode = http.StatusBadRequest
+	case errors.Is(err, ErrJWKSRefetchRateLimited):
+		errCode = "jwks_refetch_rate_limited"
+		errMsg = "Signing-key refresh is rate limited for this issuer; retry shortly"
+		*statusCode = http.StatusTooManyRequests
 	case errors.Is(err, ErrIssuerKeysUnavailable):
 		errCode = "issuer_keys_unavailable"
 		errMsg = "Issuer signing keys could not be fetched; try again later"

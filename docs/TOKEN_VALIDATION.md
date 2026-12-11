@@ -129,7 +129,7 @@ A per-call `jwt.Parser` is built, pinned to the matched issuer:
 
 ### Step 4 — Signature verification
 
-The issuer's JWKS is fetched (cache-first — see [§5](#5-jwks-retrieval)), and the signing key is selected and the signature verified (see [§4](#4-key-selection--crypto-hardening)). If the key ID is not present in the cached JWKS (`ErrKeyNotFound`), the service performs **one** cache-bypassing refetch to recover from key rotation, subject to a per-`(issuer, kid)` rate limiter, then retries once.
+The issuer's JWKS is fetched (cache-first — see [§5](#5-jwks-retrieval)), and the signing key is selected and the signature verified (see [§4](#4-key-selection--crypto-hardening)). If the key ID is not present in the cached JWKS (`ErrKeyNotFound`), the service performs **one** controlled refetch to recover from key rotation: the per-`(issuer,kid)` cooldown plus a per-issuer one-second backstop bound upstream calls, concurrent misses coalesce onto the winner's fetch and every waiter re-parses once against the refreshed set. A request that is throttled and still has no matching kid receives the distinct `jwks_refetch_rate_limited` result (429), never a `token_invalid` signature failure.
 
 ### Step 4b — Issuer re-assertion
 
@@ -172,7 +172,8 @@ issuer ──► cache hit? ──► yes ─► use cached JWKS
 - **Discovery:** unless the issuer sets an explicit `jwks_uri`, the service fetches `<issuer>/.well-known/openid-configuration` and uses its `jwks_uri`. The discovery document's own `issuer` field **must equal** the configured issuer (RFC 8414) — a compromised/misconfigured discovery endpoint cannot redirect trust to a different issuer. Discovered URIs are memoized.
 - **Caching:** JWKS are cached per issuer with `cache.ttl`, across the memory, DynamoDB, or S3 backend ([cache docs](https://github.com/boogy/aws-oidc-warden/blob/main/internal/cache/CLAUDE.md)).
 - **Singleflight:** concurrent cold fetches for one issuer collapse into a single upstream call, so cold-start or rotation storms make exactly one request per issuer.
-- **Rotation recovery:** a `kid` miss forces one cache-bypassing refetch (rate-limited per `(issuer, kid)` via `jwks_refetch_cooldown`, default 60s); a discovery-driven `jwks_uri` that 404s is re-discovered once.
+- **Rotation recovery:** a `kid` miss enters one controlled refetch. Two gates bound it: a per-`(issuer,kid)` cooldown (`jwks_refetch_cooldown`, default 60s) and a per-issuer global backstop of one granted forced refetch per second, so a flood of distinct forged kids cannot storm the JWKS endpoint. Concurrent misses for one issuer coalesce onto the granted flight (all waiters receive its JWKS); a caller gated out of the grant re-reads the latest published set and re-parses once — a legitimate rotated kid therefore passes inside the single refetch even under a 200-request wave. If the freshest set still lacks the kid and the request was throttled/coalesced, it fails with `ErrJWKSRefetchRateLimited` → 429 `jwks_refetch_rate_limited`; the gate winner that actually fetched and still finds no kid gets the ordinary 401 `token_invalid`. A discovery-driven `jwks_uri` that 404s is re-discovered once.
+- **Failure convergence:** a failed fetch records a per-cache-key failure memo (5s) that suppresses retries without spending the kid slot; a successful fetch clears it. After an upstream outage recovers, the memo window (at most 5s) and the one-second issuer backstop expire on their own — no permanent denial state is retained.
 - **Bounds:** discovery and JWKS responses are read with `io.LimitReader` (1 MB), and a JWKS is rejected if it has **zero** keys or **more than 20**. Rejected JWKS are never cached.
 
 ---
@@ -235,6 +236,7 @@ All optional, top-level, hot-reloadable (except `allow_insecure_issuers`, which 
 | `max_token_age`          | `1h`    | Reject if `now - iat` exceeds it; `0`/unset applies the default |
 | `max_token_bytes`        | `8192`  | Pre-parse token length cap; at most `16384`                     |
 | `jwks_refetch_cooldown`  | `60s`   | Min interval between forced JWKS refetches per `(issuer,kid)`   |
+| _(fixed)_ per-issuer backstop | `1s` | At most one granted forced refetch per issuer per second; concurrent kid misses coalesce |
 | `allow_insecure_issuers` | `false` | Dev-only: permit `http://` loopback issuer/`jwks_uri`           |
 
 ---
@@ -248,6 +250,7 @@ Validation failures propagate as sentinel errors mapped to HTTP status by the fr
 | Empty token, token or `x-amzn-oidc-data` over 16384 bytes, bad role, malformed JSON                                      | `ErrTokenTooLarge`, …         | 400  | `invalid_request`             |
 | Token over `max_token_bytes`, unknown issuer, bad signature, expired, missing claim, audience mismatch                   | `ErrTokenValidationFailed`    | 401  | `token_invalid`               |
 | Issuer discovery, JWKS or ALB key endpoint unreachable or answering 429/5xx (retryable)                                  | `ErrIssuerKeysUnavailable`    | 503  | `issuer_keys_unavailable`     |
+| A `kid` miss gated by the per-issuer forced-refetch budget or coalesced onto another request's refresh, with no matching key | `ErrJWKSRefetchRateLimited`   | 429  | `jwks_refetch_rate_limited`   |
 | Role not permitted / account not allowed                                                                                 | `ErrRoleNotPermitted`         | 403  | `permission_denied`           |
 | Session policy read error                                                                                                | `ErrSessionPolicyAccess`      | 500  | `policy_error`                |
 | AssumeRole refused by AWS (`AccessDenied`)                                                                               | `ErrAssumeRoleDenied`         | 403  | `assume_role_denied`          |
@@ -301,6 +304,8 @@ The end-to-end pipeline is the diagram under the table of contents. Key lookup a
 | JWKS fetch, discovery, caching, rotation         | `internal/validator/jwks_fetch.go`                                     |
 | SSRF-hardened HTTP client                        | `internal/validator/ssrf.go`                                           |
 | Forced-refetch rate limiter                      | `internal/validator/refetch_limiter.go`                                |
+| Concurrent kid-miss coalescing / throttle result | `internal/validator/refetch_coordinator.go`                            |
+| Failure memo and write recency state             | `internal/validator/jwks_state.go`                                     |
 | Issuer-scoped key memoization                    | `internal/validator/keymemo.go`                                        |
 | Extractor interface + self/apigw/alb             | `internal/validator/extractor.go`, `internal/validator/*_extractor.go` |
 | Canonical claim struct                           | `internal/types/github.go`                                             |

@@ -44,6 +44,10 @@ var (
 	ErrConfigStale           = errors.New("configuration is stale")
 	ErrRoleTagsUnavailable   = errors.New("role tags could not be read for tag-auth")
 	ErrIssuerKeysUnavailable = errors.New("issuer signing keys could not be fetched")
+	// ErrJWKSRefetchRateLimited is the handler-facing form of the validator's
+	// per-issuer JWKS refresh budget; classifyError maps it to 429 with its
+	// own error code so a throttled kid miss is never a signature failure.
+	ErrJWKSRefetchRateLimited = errors.New("JWKS signing-key refetch rate limited")
 
 	ErrIdPNotPermitted          = errors.New("IdP token not permitted for this role")
 	ErrIdPUnavailable           = errors.New("IdP token signing temporarily unavailable")

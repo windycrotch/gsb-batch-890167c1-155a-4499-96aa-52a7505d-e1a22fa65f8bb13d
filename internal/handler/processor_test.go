@@ -699,6 +699,16 @@ const (
 	hotReloadRoleB = "arn:aws:iam::123456789012:role/RoleB"
 )
 
+// steppingClock advances one millisecond on every read, so the test's
+// time.Nanosecond reload interval is always due across rapid calls even on
+// hosts whose clock resolution is coarse (some Windows VMs return identical
+// time.Now readings for microsecond-spaced calls).
+type steppingClock struct{ reads atomic.Int64 }
+
+func (c *steppingClock) now() time.Time {
+	return time.Unix(1700000000, c.reads.Add(1)*int64(time.Millisecond))
+}
+
 // TestHotReload_AuthorizationDecisionFollowsRemoteConfig proves the operator
 // promise that role_mappings can be changed by rewriting the remote (S3)
 // config object alone — no Lambda redeploy, no cold start — and that both
@@ -726,11 +736,13 @@ func TestHotReload_AuthorizationDecisionFollowsRemoteConfig(t *testing.T) {
 	payload.Store(&v1)
 
 	base := auditTestCfg(t, false, false)
-	// A 1ns interval makes every request due for a refresh, so the test does not
-	// depend on wall-clock timing to observe the reload.
+	// A 1ns interval makes every request due for a refresh, so the test does
+	// not depend on wall-clock timing; the stepping clock keeps that true on
+	// hosts with coarse clock resolution.
+	clock := &steppingClock{}
 	provider := config.NewProvider(base, time.Nanosecond, "json", func(context.Context) ([]byte, error) {
 		return []byte(*payload.Load()), nil
-	})
+	}, config.WithClock(clock.now))
 	require.NoError(t, provider.Refresh(context.Background()))
 
 	proc := handler.NewRequestProcessor(provider, mockConsumer(t),

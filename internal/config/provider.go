@@ -63,12 +63,12 @@ func WithClock(now func() time.Time) ProviderOption {
 // Provider serves the active configuration and lazily refreshes it, swapping atomically from a pristine base.
 type Provider struct {
 	current       atomic.Pointer[Config]
-	base          *Config      // pristine env/file/defaults config, cloned on each refresh
-	interval      atomic.Int64 // nanoseconds; <= 0 means disabled
-	format        string       // viper config type ("json"/"yaml"/"toml")
-	lastRefresh   atomic.Int64 // unix nanos of last successful refresh; 0 = never
-	lastAttempt   atomic.Int64 // unix nanos of last refresh attempt, success or failure; 0 = never
-	failures      atomic.Int32 // consecutive failed attempts
+	base          *Config                   // pristine env/file/defaults config, cloned on each refresh
+	interval      atomic.Int64              // nanoseconds; <= 0 means disabled
+	format        string                    // viper config type ("json"/"yaml"/"toml")
+	lastRefresh   atomic.Int64              // unix nanos of last successful refresh; 0 = never
+	lastAttempt   atomic.Pointer[time.Time] // clock reading of last refresh attempt, success or failure
+	failures      atomic.Int32              // consecutive failed attempts
 	now           func() time.Time
 	sem           chan struct{}     // 1-slot lock serializing refreshes; a channel so stale callers can wait with ctx
 	fetch         FetchFunc         // nil if there's no primary remote/S3 config overlay
@@ -167,14 +167,17 @@ func (p *Provider) maybeRefresh(ctx context.Context, waitIfStale bool) {
 // due reports whether the interval, stretched 2x/4x/8x by consecutive failures, has elapsed since the last attempt; while stale it is at most staleRetryInterval.
 func (p *Provider) due(interval time.Duration, stale bool) bool {
 	last := p.lastAttempt.Load()
-	if last == 0 {
+	if last == nil {
 		return true
 	}
 	wait := interval << min(p.failures.Load(), 3)
 	if stale {
 		wait = min(interval, staleRetryInterval)
 	}
-	return p.now().UnixNano()-last >= int64(wait)
+	// Compare the clock readings directly (monotonic when p.now is time.Now):
+	// UnixNano wall resolution is coarse on some Windows hosts, which would
+	// make a sub-millisecond test interval look permanently due-or-not.
+	return p.now().Sub(*last) >= wait
 }
 
 func (p *Provider) lock()   { p.sem <- struct{}{} }
@@ -215,7 +218,8 @@ func detach(ctx context.Context) (context.Context, context.CancelFunc, bool) {
 
 // attemptLocked runs one refresh and records it for backoff; a caller-imposed ctx end is not a failure. Must be called with p.sem held.
 func (p *Provider) attemptLocked(ctx context.Context, callerBound bool) error {
-	p.lastAttempt.Store(p.now().UnixNano())
+	attemptedAt := p.now()
+	p.lastAttempt.Store(&attemptedAt)
 	err := p.refreshLocked(ctx)
 	switch {
 	case err == nil:

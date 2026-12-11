@@ -40,6 +40,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
+- Key rotation under a concurrent wave no longer produces a burst of 401s while the per-issuer refetch cooldown is spent: `kid` misses coalesce onto one controlled refetch (at most one forced JWKS fetch per issuer per second) and every waiter re-verifies against the refreshed set, so a new-`kid` legal token passes inside the single refetch at 200 concurrency.
+- A `kid` miss rejected by the per-issuer JWKS refetch budget now returns 429 `jwks_refetch_rate_limited` (sentinel `ErrJWKSRefetchRateLimited`) instead of 401 `token_invalid`, so a forged-`kid` flood yields a distinguishable retryable result and never masquerades as a signature error.
+- The hot-reload due check compares injected clock readings directly (monotonic where available) instead of coarse `UnixNano` wall values, so sub-second reload intervals and Windows hosts with millisecond wall-clock resolution still reload when due; a failed reload keeps serving the previous generation.
 - `apigw` mode rejects non-finite `exp`/`iat`/`nbf` values such as `Inf` or `NaN` instead of relying on platform-specific conversion.
 - A token whose `kid` appears more than once in a JWKS verifies against every usable key with that `kid`, not only the first.
 - Session-tag transitivity on `AssumeRole` follows the config the request was authorized under, not one hot-reloaded mid-request.

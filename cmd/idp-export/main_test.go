@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -101,15 +102,19 @@ func TestRunWritesDocuments(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if di.Mode().Perm() != 0o755 {
-				t.Errorf("dir mode = %o, want 755", di.Mode().Perm())
-			}
 			fi, err := os.Stat(filepath.Join(dir, "jwks.json"))
 			if err != nil {
 				t.Fatal(err)
 			}
-			if fi.Mode().Perm() != 0o644 {
-				t.Errorf("file mode = %o, want 644", fi.Mode().Perm())
+			// Windows synthesizes perm bits (dirs 0777, files 0666) from ACLs and
+			// does not model the Unix mode bits these assertions pin.
+			if runtime.GOOS != "windows" {
+				if di.Mode().Perm() != 0o755 {
+					t.Errorf("dir mode = %o, want 755", di.Mode().Perm())
+				}
+				if fi.Mode().Perm() != 0o644 {
+					t.Errorf("file mode = %o, want 644", fi.Mode().Perm())
+				}
 			}
 		})
 	}

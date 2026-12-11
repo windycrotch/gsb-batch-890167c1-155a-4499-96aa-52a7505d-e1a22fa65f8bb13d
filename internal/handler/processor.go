@@ -460,8 +460,12 @@ func (r *RequestProcessor) readSessionPolicyObject(ctx context.Context, log *slo
 
 // extractFailure wraps an extractor error in the handler sentinel that sets its HTTP status.
 func extractFailure(err error) error {
-	if errors.Is(err, validator.ErrJWKSUnavailable) {
+	switch {
+	case errors.Is(err, validator.ErrJWKSRefetchRateLimited):
+		return fmt.Errorf("%w: %w", ErrJWKSRefetchRateLimited, err)
+	case errors.Is(err, validator.ErrJWKSUnavailable):
 		return fmt.Errorf("%w: %w", ErrIssuerKeysUnavailable, err)
+	default:
+		return fmt.Errorf("%w: %w", ErrTokenValidationFailed, err)
 	}
-	return fmt.Errorf("%w: %w", ErrTokenValidationFailed, err)
 }

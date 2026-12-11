@@ -246,9 +246,9 @@ func TestFragmentChecksumPinsDottedPath(t *testing.T) {
 	cfg := baseConfig(t)
 	src := `
 config_fragments:
-  - "` + frag + `"
+  - '` + frag + `'
 config_fragment_checksums:
-  - uri: "` + frag + `"
+  - uri: '` + frag + `'
     checksum: "sha256:a1b2c3"
 `
 	require.NoError(t, cfg.MergeBytes([]byte(src), "yaml"))
@@ -540,6 +540,9 @@ func TestSplitConfigExamplesLoad(t *testing.T) {
 	require.NoError(t, err)
 	mappings, err := filepath.Abs(dir + "mappings.yaml")
 	require.NoError(t, err)
+	// YAML double-quoted scalars treat backslashes as escapes (e.g. D:\user…
+	// starts with the \u escape); forward slashes are valid in YAML and on Windows.
+	mappings = filepath.ToSlash(mappings)
 
 	t.Run("service.yaml loads as written", func(t *testing.T) {
 		require.NoError(t, (&config.Config{}).MergeBytes(service, "yaml"))
@@ -754,6 +757,9 @@ func TestFragmentsExampleLoads(t *testing.T) {
 	load := func(t *testing.T, fragDir string) (*config.Provider, error) {
 		t.Helper()
 		require.Contains(t, string(service), prefix)
+		// Backslashes in a Windows absolute path would form YAML escapes inside
+		// the example's double-quoted fragment URIs; slash form is portable.
+		fragDir = filepath.ToSlash(fragDir)
 		local := strings.ReplaceAll(string(service), prefix, fragDir+"/")
 		local = strings.Replace(local, "config_reload_interval: 60s", "config_reload_interval: 0s", 1)
 		cfg := &config.Config{}

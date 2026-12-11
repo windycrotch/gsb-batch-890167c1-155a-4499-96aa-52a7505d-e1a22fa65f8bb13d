@@ -12,8 +12,10 @@ const (
 	defaultRefetchKeyCooldown = 60 * time.Second
 	// defaultRefetchIssuerCooldown is the per-issuer global backstop: even
 	// when every kid in a flood is new, forced refetches for one issuer are
-	// throttled to roughly this rate.
-	defaultRefetchIssuerCooldown = 2 * time.Second
+	// spaced at least one second apart, matching the <=1 forced refetch/s
+	// upstream budget. Concurrent misses coalesce onto the granted fetch in
+	// refetchCoordinator, so the spacing never denies a rotation wave.
+	defaultRefetchIssuerCooldown = time.Second
 	// maxTrackedRefetchKeys bounds refetchLimiter.perKey's growth. Hitting the
 	// cap clears it — security-neutral, still subject to the per-issuer backstop.
 	maxTrackedRefetchKeys = 4096
@@ -70,4 +72,16 @@ func (l *refetchLimiter) allow(issuer, kid string) bool {
 	l.perKey[key] = now
 	l.perIssuer[issuer] = now
 	return true
+}
+
+// releaseKey drops the per-(issuer,kid) slot a granted refetch consumed when
+// that fetch FAILED. The long per-key cooldown exists to avoid re-fetching for
+// a kid the refreshed document still lacks (a successful fetch); a failed
+// fetch never updated the key set, so keeping the slot would pin the legitimate
+// rotated kid behind the 60s cooldown after an upstream outage. The per-issuer
+// backstop and the jwksState failure memo still bound retry rate.
+func (l *refetchLimiter) releaseKey(issuer, kid string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	delete(l.perKey, issuer+"|"+kid)
 }

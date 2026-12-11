@@ -52,6 +52,11 @@ var (
 	ErrTokenTooOld = errors.New("token age exceeds maximum allowed")
 	// ErrJWKSUnavailable marks an issuer discovery or JWKS endpoint that is unreachable or answering 429/5xx.
 	ErrJWKSUnavailable = errors.New("issuer signing keys unavailable")
+	// ErrJWKSRefetchRateLimited marks a kid miss that was gated behind the
+	// per-issuer controlled-refetch budget (or coalesced onto another
+	// request's refresh) and still has no matching key. It is a distinct,
+	// retryable throttle result, never a signature or key error.
+	ErrJWKSRefetchRateLimited = errors.New("JWKS key refetch rate limited")
 )
 
 // TokenValidatorInterface validates an OIDC token end to end and normalizes it to a canonical subject + raw claims.
@@ -119,8 +124,10 @@ type TokenValidator struct {
 	timeNow func() time.Time
 
 	// refetch limits forced refetches per (issuer, kid); keyMemo caches parsed keys; jwksURICache memoizes
-	// discovery per issuer; sfGroup dedups cold fetches; jwksState tracks recent failures and writes.
+	// discovery per issuer; sfGroup dedups cold fetches; jwksState tracks recent failures and writes;
+	// refetchCoord coalesces concurrent kid misses onto one controlled refresh per cache key.
 	refetch      *refetchLimiter
+	refetchCoord *refetchCoordinator
 	keyMemo      *keyMemo
 	jwksURICache sync.Map // issuer -> discoveredURI
 	jwksState    jwksState
@@ -155,6 +162,7 @@ func NewTokenValidator(provider *config.Provider, jwksCache cache.Cache, opts ..
 	}
 
 	t.refetch = newRefetchLimiter(t.timeNow, cfg.JWKSRefetchCooldown)
+	t.refetchCoord = newRefetchCoordinator()
 	t.keyMemo = newKeyMemo()
 	t.rebuildSnapshot(cfg)
 	return t
@@ -256,24 +264,24 @@ func (t *TokenValidator) validateWith(ctx context.Context, cfg *config.Config, t
 	raw := jwt.MapClaims{}
 	token, err := parser.ParseWithClaims(tokenString, raw, t.genKeyFuncForIssuer(spec.Issuer, jwks))
 
-	// A kid miss may be a key rotation: one rate-limited cache-bypassing refetch.
+	// A kid miss may be a key rotation: one controlled, coalesced refetch for
+	// this issuer's rate budget, followed by exactly one re-parse.
 	if err != nil && errors.Is(err, ErrKeyNotFound) {
 		kid, _ := token.Header["kid"].(string)
-		// Must precede refetch.allow: a suppressed fetch would spend the kid's slot.
-		if serr := t.fetchSuppressed(ctx, spec); serr != nil {
-			return nil, serr
+		fresh, initiated, rerr := t.resolveKidMiss(ctx, spec, kid)
+		if rerr != nil {
+			return nil, rerr
 		}
-		if t.refetch.allow(spec.Issuer, kid) {
-			logevent.Info(ctx, nil, logevent.JWKSRefetchForced, "signing key not found in cached JWKS; refetching",
+		raw = jwt.MapClaims{}
+		token, err = parser.ParseWithClaims(tokenString, raw, t.genKeyFuncForIssuer(spec.Issuer, fresh))
+		if err != nil && errors.Is(err, ErrKeyNotFound) && !initiated {
+			// The controlled refresh for this issuer already happened (its
+			// budget window was spent by another request or a concurrent
+			// peer) and the freshest set still lacks this kid. Report the
+			// distinguishable throttle result rather than a signature error.
+			logevent.Warn(ctx, nil, logevent.JWKSRefetchRateLimited, "JWKS refetch budget exhausted or coalesced; rejecting kid with a rate-limited result",
 				issuerAttrs(spec.Issuer, slog.String("kid", kid))...)
-			if jwks, err = t.fetchJWKS(ctx, spec, true); err != nil {
-				return nil, err
-			}
-			raw = jwt.MapClaims{}
-			token, err = parser.ParseWithClaims(tokenString, raw, t.genKeyFuncForIssuer(spec.Issuer, jwks))
-		} else {
-			logevent.Warn(ctx, nil, logevent.JWKSRefetchRateLimited, "forced JWKS refetch rate-limited; denying token",
-				issuerAttrs(spec.Issuer, slog.String("kid", kid))...)
+			return nil, fmt.Errorf("%w: issuer %q kid %q", ErrJWKSRefetchRateLimited, spec.Issuer, kid)
 		}
 	}
 

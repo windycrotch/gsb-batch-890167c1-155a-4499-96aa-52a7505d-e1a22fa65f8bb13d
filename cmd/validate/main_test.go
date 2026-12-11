@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -19,6 +20,10 @@ import (
 	"github.com/boogy/aws-oidc-warden/internal/aws"
 	"github.com/boogy/aws-oidc-warden/internal/config"
 )
+
+// drivePrefixRE matches a Windows drive prefix ("D:/") that appears when a
+// Unix-style leading-slash path is resolved against the current drive.
+var drivePrefixRE = regexp.MustCompile(`[A-Za-z]:/`)
 
 const baseYAML = `issuers:
   - issuer: "https://token.actions.githubusercontent.com"
@@ -39,7 +44,10 @@ func writeFile(t *testing.T, dir, name, body string) string {
 	t.Helper()
 	p := filepath.Join(dir, name)
 	require.NoError(t, os.WriteFile(p, []byte(body), 0o600))
-	return p
+	// Slash form is both a valid Windows path and safe to embed in the
+	// double-quoted YAML overlays these tests build (backslashes form escapes
+	// such as the "\u" in a Windows user directory).
+	return filepath.ToSlash(p)
 }
 
 func loadBase(t *testing.T, body string) *config.Config {
@@ -560,7 +568,11 @@ func TestRunMappingsFlag(t *testing.T) {
 				writeFile(t, dir, "moved.yaml", goodFragment)
 				wd, err := os.Getwd()
 				require.NoError(t, err)
-				ov["s3://cfg/overlay.yaml"] = writeFile(t, dir, "overlay.yaml", strings.NewReplacer("{dir}", dir, "{wd}", wd).Replace(tt.overlay))
+				overlayBody := strings.NewReplacer(
+					"{dir}", filepath.ToSlash(dir),
+					"{wd}", filepath.ToSlash(wd),
+				).Replace(tt.overlay)
+				ov["s3://cfg/overlay.yaml"] = writeFile(t, dir, "overlay.yaml", overlayBody)
 			}
 			key, err := useMappings(c, ov, path)
 			if err == nil {
@@ -571,7 +583,15 @@ func TestRunMappingsFlag(t *testing.T) {
 				}
 			}
 			if tt.wantErr != "" {
-				require.ErrorContains(t, err, tt.wantErr)
+				// Compare separator- and drive-normalized strings: a leading
+				// Unix-style absolute path resolves to D:\… on Windows (the
+				// drive prefix appears mid-message), so slash-convert and
+				// drop any "X:/" drive prefix before comparing.
+				norm := func(s string) string {
+					s = filepath.ToSlash(s)
+					return drivePrefixRE.ReplaceAllString(s, "/")
+				}
+				require.Contains(t, norm(err.Error()), norm(tt.wantErr))
 				return
 			}
 			require.NoError(t, err)
