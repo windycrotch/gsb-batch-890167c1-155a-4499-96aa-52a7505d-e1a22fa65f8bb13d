@@ -163,6 +163,44 @@ refused. It is not authentication — anything that can reach the port can set i
 — but a cross-origin form post from a web page you happen to be visiting cannot,
 and that is the accident it exists to prevent.
 
+### Concurrency, cancellation and recovery
+
+The card can execute only one signature at a time, so `sign` mode serialises
+all card work through a single FIFO queue:
+
+- Requests are served in arrival order, one card operation at a time. With a
+  simulated card taking about 20 ms per signature, 16 concurrent requests
+  finish with a P95 well under the 600 ms budget.
+- A request whose client disconnects while it is still queued is abandoned
+  before any call reaches the card. It neither signs nor delays the requests
+  behind it, and those requests still return signatures that verify against the
+  certificate.
+- If a card operation fails — the card is pulled mid-signature or the session
+  becomes invalid — the process rebuilds the PKCS#11 session on the loaded
+  module (find the token again, open a session, log in, re-resolve the key) and
+  retries the failed signature once. If the card is still absent, the request
+  gets an explicit `503 Service Unavailable`; requests arriving during the outage
+  either succeed after the rebuild or fail with `503`, never hang. When the card
+  is back, service resumes without restarting the process.
+- On `SIGINT`/`SIGTERM` the listener stops accepting new requests (late
+  submissions get `503`), in-flight signatures are allowed to finish up to the
+  shutdown drain timeout, and only then is the card session closed and the
+  process exits.
+
+### Health check
+
+`GET /api/v1/signing/health` (also exposed at `GET /health`) reports the card
+state as JSON:
+
+```
+curl -i http://127.0.0.1:8081/api/v1/signing/health
+```
+
+It returns `200` with `{"status":"ok"}` when the token can be reached (a failing
+probe triggers the same session rebuild as a failed signature), and `503` with
+`{"status":"unavailable",...}` while the card cannot be used. Use it from a
+process supervisor or load balancer.
+
 Signing with a qualified signature key presents the PIN to the card on every
 single signature, which is why the process holds the PIN for as long as it runs.
 

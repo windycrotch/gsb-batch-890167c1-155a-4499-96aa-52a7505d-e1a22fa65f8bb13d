@@ -5,6 +5,7 @@ import (
 	"crypto/rsa"
 	"crypto/tls"
 	"crypto/x509"
+	"errors"
 	"fmt"
 	"io"
 	"strings"
@@ -12,6 +13,10 @@ import (
 
 	"github.com/miekg/pkcs11"
 )
+
+// errCardClosed is returned by card operations after Close tore the module
+// down.
+var errCardClosed = errors.New("PKCS#11 card is closed")
 
 // DigestInfo prefixes (RFC 8017). Signing happens with CKM_RSA_PKCS over the
 // DigestInfo, which is exactly what an RSA crypto.Signer does: the caller hands
@@ -243,12 +248,21 @@ func findSigningKey(module tokenModule, session pkcs11.SessionHandle, identifier
 var _ tokenModule = (*pkcs11.Ctx)(nil)
 
 // card owns the PKCS#11 module, the session, and the PIN for the life of the
-// process. It opens once at startup: if the card goes away, operations fail
-// with the error the module gives, and nothing tries to recover.
+// process. The module is loaded once; the session is rebuildable: when a card
+// is pulled or the session handle goes stale, reopenSession opens a fresh
+// session on the same module and logs in again instead of requiring a process
+// restart.
+//
+// The mutex serialises every sequence of module calls that shares the
+// session's security state (SignInit / context-specific Login / Sign, and the
+// object searches around key resolution). The signing queue additionally
+// ensures only one request reaches the card at a time.
 type card struct {
 	module  tokenModule
 	session pkcs11.SessionHandle
 	pin     string
+	serial  string
+	slot    uint
 	mutex   sync.Mutex
 }
 
@@ -281,7 +295,74 @@ func openCard(modulePath, tokenSerial, pin string) (*card, error) {
 		module.Destroy()
 		return nil, fmt.Errorf("log in to token %q: %w", tokenSerial, err)
 	}
-	return &card{module: module, session: session, pin: pin}, nil
+	return &card{
+		module:  module,
+		session: session,
+		pin:     pin,
+		serial:  tokenSerial,
+		slot:    slot,
+	}, nil
+}
+
+// Ping reports whether the configured token is still present and readable.
+// It takes the card mutex, so a health probe cannot interleave with a
+// SignInit/Login/Sign sequence. A probe that only listed slots would report a
+// pulled card as an empty list with no error, which is why the token's serial
+// is matched explicitly.
+func (c *card) Ping() error {
+	c.mutex.Lock()
+	defer c.mutex.Unlock()
+	if c.module == nil {
+		return errCardClosed
+	}
+	slot, err := findSlotBySerial(c.module, c.serial)
+	if err != nil {
+		return err
+	}
+	c.slot = slot
+	return nil
+}
+
+// reopenSession tears down the current session best-effort and opens a fresh
+// one, logging in with the user PIN. The PKCS#11 module itself stays loaded:
+// a removed card or CKR_SESSION_HANDLE_INVALID invalidates the session, not
+// the library, and re-running openCard would load/initialise the module a
+// second time (and can hit CKR_CRYPTOKI_ALREADY_INITIALIZED).
+//
+// It is called from the single queue worker after a failed operation, so no
+// signature is in flight; the mutex still makes the session swap safe against
+// Ping and Close.
+func (c *card) reopenSession() error {
+	c.mutex.Lock()
+	defer c.mutex.Unlock()
+	if c.module == nil {
+		return errCardClosed
+	}
+	if c.session != 0 {
+		_ = c.module.Logout(c.session)
+		_ = c.module.CloseSession(c.session)
+	}
+
+	slot := c.slot
+	if c.serial != "" {
+		found, err := findSlotBySerial(c.module, c.serial)
+		if err != nil {
+			return fmt.Errorf("locate token %q while rebuilding the session: %w", c.serial, err)
+		}
+		slot = found
+		c.slot = slot
+	}
+
+	session, err := c.module.OpenSession(slot, pkcs11.CKF_SERIAL_SESSION)
+	if err != nil {
+		return fmt.Errorf("open a replacement PKCS#11 session: %w", err)
+	}
+	if err := c.module.Login(session, pkcs11.CKU_USER, c.pin); err != nil {
+		_ = c.module.CloseSession(session)
+		return fmt.Errorf("log in to the replacement session: %w", err)
+	}
+	c.session = session
+	return nil
 }
 
 func (c *card) Close() {

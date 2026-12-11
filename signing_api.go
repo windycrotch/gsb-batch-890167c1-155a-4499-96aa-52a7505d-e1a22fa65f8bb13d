@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto"
 	"crypto/rand"
 	"crypto/rsa"
@@ -9,6 +10,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -19,6 +21,10 @@ const (
 	signingAPINamespace      = "/api/v1/signing"
 	signingAPIIdentityPath   = signingAPINamespace + "/identity"
 	signingAPISignDigestPath = signingAPINamespace + "/sign-digest"
+	signingAPIHealthPath     = signingAPINamespace + "/health"
+
+	// signingHealthPath is the unprefixed health route the mux also exposes.
+	signingHealthPath = "/health"
 
 	// signRequestHeader is not authentication: anything that can reach the port
 	// can set it. It exists because a cross-origin form post from a web page the
@@ -31,6 +37,14 @@ const (
 type signingAPIHTTPHandler struct {
 	certificate *x509.Certificate
 	signer      crypto.Signer
+
+	// signFunc performs one digest signature with request cancellation. When
+	// nil the handler falls back to signer.Sign (the unit-test wiring and the
+	// original direct-card construction).
+	signFunc func(ctx context.Context, digest []byte) ([]byte, error)
+	// healthFunc reports card availability. Nil means the handler was built
+	// around a software signer with no card state and health is always ok.
+	healthFunc func(ctx context.Context) error
 }
 
 func newSigningAPIHTTPHandler(certificate *x509.Certificate, signer crypto.Signer) (*signingAPIHTTPHandler, error) {
@@ -43,7 +57,32 @@ func newSigningAPIHTTPHandler(certificate *x509.Certificate, signer crypto.Signe
 	if signer == nil {
 		return nil, fmt.Errorf("the signing key is missing")
 	}
-	return &signingAPIHTTPHandler{certificate: certificate, signer: signer}, nil
+	return &signingAPIHTTPHandler{
+		certificate: certificate,
+		signer:      signer,
+		signFunc: func(_ context.Context, digest []byte) ([]byte, error) {
+			return signer.Sign(rand.Reader, digest, crypto.SHA256)
+		},
+	}, nil
+}
+
+// newQueuedSigningAPIHTTPHandler wires the HTTP API to the FIFO signing
+// service, which owns queueing, cancellation, recovery and health.
+func newQueuedSigningAPIHTTPHandler(certificate *x509.Certificate, service *SigningService) (*signingAPIHTTPHandler, error) {
+	if certificate == nil {
+		return nil, fmt.Errorf("the signing certificate is missing")
+	}
+	if _, isRSA := certificate.PublicKey.(*rsa.PublicKey); !isRSA {
+		return nil, fmt.Errorf("signing requires an RSA certificate")
+	}
+	if service == nil {
+		return nil, fmt.Errorf("the signing queue is missing")
+	}
+	return &signingAPIHTTPHandler{
+		certificate: certificate,
+		signFunc:    service.SignDigest,
+		healthFunc:  service.Health,
+	}, nil
 }
 
 func (handler *signingAPIHTTPHandler) ServeHTTP(response http.ResponseWriter, request *http.Request) {
@@ -55,6 +94,8 @@ func (handler *signingAPIHTTPHandler) ServeHTTP(response http.ResponseWriter, re
 		handler.identity(response, request)
 	case signingAPISignDigestPath:
 		handler.signDigest(response, request)
+	case signingAPIHealthPath, signingHealthPath:
+		handler.health(response, request)
 	default:
 		http.NotFound(response, request)
 	}
@@ -112,10 +153,22 @@ func (handler *signingAPIHTTPHandler) signDigest(response http.ResponseWriter, r
 		return
 	}
 
-	signature, err := handler.signer.Sign(rand.Reader, digest, crypto.SHA256)
+	signature, err := handler.signFunc(request.Context(), digest)
 	if err != nil {
 		log.Printf("sign a SHA-256 digest: %v", err)
-		http.Error(response, "signing failed", http.StatusInternalServerError)
+		switch {
+		case errors.Is(err, ErrShuttingDown):
+			http.Error(response, "signing service is shutting down", http.StatusServiceUnavailable)
+		case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+			// The client disconnected or its deadline expired. The queued job
+			// is abandoned before touching the card when possible; there is no
+			// response left to write.
+			return
+		case errors.Is(err, ErrCardUnavailable):
+			http.Error(response, "smart card is unavailable; the session is being rebuilt", http.StatusServiceUnavailable)
+		default:
+			http.Error(response, "signing failed", http.StatusInternalServerError)
+		}
 		return
 	}
 	response.Header().Set("Content-Type", "application/octet-stream")
@@ -123,4 +176,44 @@ func (handler *signingAPIHTTPHandler) signDigest(response http.ResponseWriter, r
 	response.Header().Set("X-Signature-Algorithm", "RSASSA-PKCS1-v1_5")
 	response.WriteHeader(http.StatusOK)
 	_, _ = response.Write(signature)
+}
+
+// health reports whether the card can currently serve signatures. A failing
+// probe goes through the same recovery path as a failed signature, so a card
+// that has been reinserted is reflected as 200 once the session is rebuilt.
+func (handler *signingAPIHTTPHandler) health(response http.ResponseWriter, request *http.Request) {
+	response.Header().Set("Cache-Control", "no-store")
+	response.Header().Set("X-Content-Type-Options", "nosniff")
+
+	if request.Method != http.MethodGet {
+		response.Header().Set("Allow", http.MethodGet)
+		http.Error(response, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+
+	if handler.healthFunc == nil {
+		writeHealthStatus(response, http.StatusOK, "ok", "")
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(request.Context(), healthProbeTimeout)
+	defer cancel()
+	if err := handler.healthFunc(ctx); err != nil {
+		log.Printf("health check reports the card unavailable: %v", err)
+		writeHealthStatus(response, http.StatusServiceUnavailable, "unavailable", err.Error())
+		return
+	}
+	writeHealthStatus(response, http.StatusOK, "ok", "")
+}
+
+func writeHealthStatus(response http.ResponseWriter, status int, statusValue, detail string) {
+	response.Header().Set("Content-Type", "application/json")
+	response.WriteHeader(status)
+	body := struct {
+		Status string `json:"status"`
+		Error  string `json:"error,omitempty"`
+	}{Status: statusValue, Error: detail}
+	if err := json.NewEncoder(response).Encode(body); err != nil {
+		log.Printf("encode health response: %v", err)
+	}
 }
