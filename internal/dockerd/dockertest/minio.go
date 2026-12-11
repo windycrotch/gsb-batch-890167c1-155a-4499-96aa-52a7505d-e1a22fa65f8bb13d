@@ -3,7 +3,6 @@ package dockertest
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -11,7 +10,6 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"testing"
 	"time"
 
@@ -275,11 +273,11 @@ func pidAlive(pid int) bool {
 	if pid <= 0 {
 		return false
 	}
-	err := syscall.Kill(pid, 0)
+	err := pidProbe(pid)
 	switch {
 	case err == nil:
 		return true
-	case errors.Is(err, syscall.ESRCH):
+	case pidIsESRCH(err):
 		return false
 	default:
 		return true

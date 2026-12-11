@@ -7,7 +7,6 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
-	"syscall"
 	"time"
 )
 
@@ -291,9 +290,10 @@ func entryPath(dir string, pid int) string {
 	return filepath.Join(dir, fmt.Sprintf("%d.json", pid))
 }
 
-// pidAlive reports whether pid names a running process, via
+// pidAlive reports whether pid names a running process. On Unix the probe is
 // syscall.Kill(pid, 0), which delivers no signal and only performs the
-// kernel's existence check.
+// kernel's existence check; pidProbe provides the platform equivalent on
+// Windows.
 //
 // pid <= 0 addresses a process group under kill(2), never a single engine,
 // and is treated as dead: such an Entry is malformed.
@@ -305,15 +305,15 @@ func pidAlive(pid int) bool {
 	if pid <= 0 {
 		return false
 	}
-	err := syscall.Kill(pid, 0)
+	err := pidProbe(pid)
 	switch {
 	case err == nil:
 		return true
-	case errors.Is(err, syscall.ESRCH):
+	case pidIsESRCH(err):
 		return false
 	default:
-		// syscall.EPERM (exists, owned by someone else, still alive) and
-		// every other, unclassified errno fall here.
+		// EPERM (exists, owned by someone else, still alive) and
+		// every other, unclassified error fall here.
 		return true
 	}
 }
