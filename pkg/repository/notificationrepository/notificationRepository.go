@@ -14,6 +14,7 @@ import (
 	"github.com/greenbone/opensight-notification-service/pkg/models"
 	"github.com/greenbone/opensight-notification-service/pkg/repository"
 	"github.com/jmoiron/sqlx"
+	"github.com/lib/pq"
 )
 
 type NotificationRepository interface {
@@ -109,4 +110,77 @@ func (r *notificationRepository) CreateNotification(
 	}
 
 	return notification, nil
+}
+
+// CreateDeliveryFailureNotification creates the user-facing failure prompt
+// for a terminally failed delivery. It is idempotent per delivery id thanks to
+// the unique partial index on notifications.source_delivery_id: a reconciler
+// retry or a overlapping restart must not create a second prompt for the same
+// delivery. On conflict the existing notice is returned.
+func (r *notificationRepository) CreateDeliveryFailureNotification(
+	ctx context.Context,
+	notificationIn models.Notification,
+	deliveryID string,
+) (notification models.Notification, err error) {
+	insertRow, err := toNotificationRow(notificationIn)
+	if err != nil {
+		return notification, fmt.Errorf("invalid argument for inserting failure notification: %w", err)
+	}
+	sourceDeliveryID := deliveryID
+	insertRow.SourceDeliveryID = &sourceDeliveryID
+
+	statement, err := r.client.PrepareNamedContext(ctx, createDeliveryFailureNoticeQuery)
+	if err != nil {
+		return notification, fmt.Errorf("could not prepare failure notice statement: %w", err)
+	}
+	defer func() { _ = statement.Close() }()
+
+	var row notificationRow
+	queryErr := statement.QueryRowxContext(ctx, insertRow).StructScan(&row)
+	if queryErr == nil {
+		return row.ToNotificationModel()
+	}
+
+	var pqErr *pq.Error
+	if errors.As(queryErr, &pqErr) && pqErr.Code == "23505" { // unique_violation
+		var existing notificationRow
+		if getErr := r.client.GetContext(ctx, &existing, getNotificationBySourceDeliveryQuery, deliveryID); getErr != nil {
+			return notification, fmt.Errorf("failure notice insert conflict but lookup failed: %w (original: %v)", getErr, queryErr)
+		}
+		return existing.ToNotificationModel()
+	}
+
+	return notification, fmt.Errorf("could not insert delivery failure notification: %w", queryErr)
+}
+
+// ListPendingPlanNotifications returns notifications whose rule evaluation
+// and intent persistence have not completed. Used at startup to reconcile
+// the small window between notification insert and asynchronous planning.
+func (r *notificationRepository) ListPendingPlanNotifications(ctx context.Context, limit int) ([]models.Notification, error) {
+	if limit <= 0 {
+		limit = 500
+	}
+	var rows []notificationRow
+	if err := r.client.SelectContext(ctx, &rows,
+		`SELECT * FROM `+notificationsTable+` WHERE plan_status = 'pending' LIMIT $1`, limit); err != nil {
+		return nil, fmt.Errorf("list pending plan notifications: %w", err)
+	}
+	notifications := make([]models.Notification, 0, len(rows))
+	for _, row := range rows {
+		notification, err := row.ToNotificationModel()
+		if err != nil {
+			return nil, fmt.Errorf("failed to transform notification db entry: %w", err)
+		}
+		notifications = append(notifications, notification)
+	}
+	return notifications, nil
+}
+
+// MarkNotificationPlanStatus records the planning outcome for a notification.
+func (r *notificationRepository) MarkNotificationPlanStatus(ctx context.Context, id, status string) error {
+	if _, err := r.client.ExecContext(ctx,
+		`UPDATE `+notificationsTable+` SET plan_status = $2 WHERE id = $1`, id, status); err != nil {
+		return fmt.Errorf("mark notification plan status %q: %w", status, err)
+	}
+	return nil
 }

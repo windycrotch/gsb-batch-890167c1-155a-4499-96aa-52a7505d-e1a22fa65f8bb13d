@@ -14,9 +14,11 @@ import (
 )
 
 const (
-	notificationsTable               = "notification_service.notifications"
-	createNotificationQuery          = `INSERT INTO ` + notificationsTable + ` (origin, origin_class, origin_resource_id, timestamp, title, detail, level, custom_fields) VALUES (:origin, :origin_class, :origin_resource_id, :timestamp, :title, :detail, :level, :custom_fields) RETURNING *`
-	unfilteredListNotificationsQuery = `SELECT * FROM ` + notificationsTable
+	notificationsTable                   = "notification_service.notifications"
+	createNotificationQuery              = `INSERT INTO ` + notificationsTable + ` (origin, origin_class, origin_resource_id, timestamp, title, detail, level, custom_fields) VALUES (:origin, :origin_class, :origin_resource_id, :timestamp, :title, :detail, :level, :custom_fields) RETURNING *`
+	createDeliveryFailureNoticeQuery     = `INSERT INTO ` + notificationsTable + ` (origin, origin_class, origin_resource_id, timestamp, title, detail, level, custom_fields, internal, source_delivery_id) VALUES (:origin, :origin_class, :origin_resource_id, :timestamp, :title, :detail, :level, :custom_fields, true, :source_delivery_id) RETURNING *`
+	getNotificationBySourceDeliveryQuery = `SELECT * FROM ` + notificationsTable + ` WHERE source_delivery_id = $1`
+	unfilteredListNotificationsQuery     = `SELECT * FROM ` + notificationsTable
 )
 
 type notificationRow struct {
@@ -29,6 +31,9 @@ type notificationRow struct {
 	Detail           string              `db:"detail"`
 	Level            notifications.Level `db:"level"`
 	CustomFields     []byte              `db:"custom_fields"`
+	Internal         bool                `db:"internal"`
+	SourceDeliveryID *string             `db:"source_delivery_id"`
+	PlanStatus       string              `db:"plan_status"`
 }
 
 func notificationFieldMapping() map[string]string {
@@ -76,6 +81,8 @@ func (n *notificationRow) ToNotificationModel() (models.Notification, error) {
 		Title:            n.Title,
 		Detail:           n.Detail,
 		Level:            n.Level,
+		Internal:         n.Internal,
+		PlanStatus:       n.PlanStatus,
 		// CustomFields is set below
 	}
 

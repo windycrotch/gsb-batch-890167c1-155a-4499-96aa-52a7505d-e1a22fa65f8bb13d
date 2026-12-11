@@ -25,3 +25,6 @@ cov-pg-tests.txt
 
 # bin folder
 bin/*
+
+# local delivery verification artifacts (scripts/verify-delivery.sh)
+.verify-work/

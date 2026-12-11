@@ -20,6 +20,13 @@ const (
 	OriginAllName      = "--- ALL ---" // should stand out and be alphabetically first
 	// special origin which matches all origins in a notification
 	OriginAllClass = "/global/all"
+	// OriginInternalDeliveryNoticeClass is the reserved origin class of
+	// system-generated delivery-failure notices. Such notices are shown to the
+	// user but must never trigger rule forwarding (the delivery pipeline skips
+	// Internal notifications before evaluating rules).
+	OriginInternalDeliveryNoticeClass = "/internal/delivery-failure"
+	// OriginInternalServiceName is the Origin value used for system notices.
+	OriginInternalServiceName = "Communication service"
 )
 
 // A rule determines which events cause which action.

@@ -5,7 +5,6 @@
 package notificationchannelservice
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -25,6 +24,18 @@ func NewMattermostService(transport *http.Client) *MattermostService {
 // The message has to be in Markdown format. For details see:
 // https://docs.mattermost.com/end-user-guide/collaborate/format-messages.html#use-markdown
 func (m *MattermostService) SendMessage(webhookUrl string, message string) error {
+	return m.SendMessageWithIdempotency(context.Background(), webhookUrl, message, "")
+}
+
+// SendMessageWithIdempotency sends a message and attaches the stable
+// idempotency key of the logical delivery. The key is identical across
+// retries and restarts of the same notification/channel/recipient delivery.
+func (m *MattermostService) SendMessageWithIdempotency(
+	ctx context.Context,
+	webhookUrl string,
+	message string,
+	idempotencyKey string,
+) error {
 	body, err := json.Marshal(map[string]string{
 		"text": message,
 	})
@@ -32,21 +43,11 @@ func (m *MattermostService) SendMessage(webhookUrl string, message string) error
 		return fmt.Errorf("can not marshal mattermost message: %w", err)
 	}
 
-	resp, err := m.transport.Post(webhookUrl, "application/json", bytes.NewBuffer(body))
-	if err != nil {
+	if err := postWebhookJSON(ctx, m.transport, webhookUrl, body, idempotencyKey); err != nil {
 		if errors.Is(err, context.DeadlineExceeded) {
 			return fmt.Errorf("%w: timeout", ErrMattermostMassageDelivery)
 		}
 		return fmt.Errorf("%w: %w", ErrMattermostMassageDelivery, err)
 	}
-
-	defer func() {
-		_ = resp.Body.Close()
-	}()
-
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("%w: http status: %s", ErrMattermostMassageDelivery, resp.Status)
-	}
-
 	return nil
 }

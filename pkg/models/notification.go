@@ -22,6 +22,16 @@ type Notification struct {
 	Detail           string              `json:"detail" validate:"required"`
 	Level            notifications.Level `json:"level" validate:"required" enums:"info,warning,error,urgent"`
 	CustomFields     map[string]any      `json:"customFields,omitempty"` // can contain arbitrary structured information about the event
+	// Internal marks system-generated notices (for example the user-facing
+	// "delivery failed" prompt). Such notices are persisted and visible in the
+	// notification list but must never be evaluated against alert rules and
+	// forwarded again, which would create forwarding loops. It is intentionally
+	// not JSON-serialized so external API clients cannot set it.
+	Internal bool `json:"-"`
+	// PlanStatus is the durable planning state ('pending' | 'planned' |
+	// 'failed') used for startup reconciliation of rule evaluation. Not part
+	// of the API contract.
+	PlanStatus string `json:"-"`
 }
 
 func (n *Notification) Validate() ValidationErrors {

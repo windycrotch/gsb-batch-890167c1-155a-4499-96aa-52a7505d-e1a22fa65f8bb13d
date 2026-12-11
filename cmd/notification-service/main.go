@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"syscall"
 	"time"
 
 	"github.com/go-co-op/gocron/v2"
@@ -34,6 +35,7 @@ import (
 	"github.com/greenbone/opensight-notification-service/pkg/config"
 	"github.com/greenbone/opensight-notification-service/pkg/config/secretfiles"
 	"github.com/greenbone/opensight-notification-service/pkg/repository"
+	"github.com/greenbone/opensight-notification-service/pkg/repository/deliveryrepository"
 	"github.com/greenbone/opensight-notification-service/pkg/repository/notificationrepository"
 	"github.com/greenbone/opensight-notification-service/pkg/repository/originrepository"
 	"github.com/greenbone/opensight-notification-service/pkg/repository/rulerepository"
@@ -73,7 +75,9 @@ func main() {
 func run(config config.Config) error {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	ctx, stop := signal.NotifyContext(ctx, os.Interrupt)
+	// os.Interrupt covers Ctrl+C; SIGTERM is what container orchestrators send
+	// on graceful stop (docker stop / k8s termination).
+	ctx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
 	pgClient, err := repository.NewClient(config.Database)
@@ -133,6 +137,14 @@ func run(config config.Config) error {
 		return fmt.Errorf("error creating Notification Channel Repository: %w", err)
 	}
 
+	// Durable delivery ledger: every outbound delivery (notification x channel
+	// x recipient) has a persisted state-machine row, so retries and restarts
+	// converge instead of being lost or duplicated.
+	deliveryLedger, err := deliveryrepository.NewLedger(pgClient)
+	if err != nil {
+		return fmt.Errorf("error creating delivery ledger: %w", err)
+	}
+
 	notificationTransport := http.Client{Timeout: 30 * time.Second}
 	mailService := notificationchannelservice.NewMailService()
 	mattermostService := notificationchannelservice.NewMattermostService(&notificationTransport)
@@ -157,6 +169,7 @@ func run(config config.Config) error {
 		mailService,
 		mattermostService,
 		teamsService,
+		notificationservice.WithDeliveryLedger(deliveryLedger),
 	)
 	healthService := healthservice.NewHealthService(pgClient)
 
@@ -212,12 +225,48 @@ func run(config config.Config) error {
 	}()
 
 	<-ctx.Done()
-	log.Info().Msg("Received signal. Shutting down")
-	err = srv.Shutdown(ctx)
-	if err != nil {
-		return fmt.Errorf("failed to shut down error: %w", err)
+	log.Info().Msg("Received interrupt signal. Starting graceful shutdown (10s budget)")
+
+	// Overall shutdown budget mandated by the delivery convergence contract.
+	shutdownDeadline := time.Now().Add(10 * time.Second)
+
+	// 1) Stop the cron scheduler best-effort and without blocking the budget:
+	// gocron's Shutdown can wait for a running connectivity check (its own stop
+	// timeout is 10s). A job that is still running only inserts durable
+	// notifications, which startup plan reconciliation picks up.
+	go func() {
+		if err := scheduler.Shutdown(); err != nil {
+			log.Error().Err(err).Msg("Error shutting down scheduler")
+		}
+	}()
+
+	// 2) Stop accepting new HTTP requests. srv.Shutdown closes the listeners
+	// immediately and then waits for in-flight handlers; the notification
+	// create handler only performs one insert plus a non-blocking enqueue, so
+	// a short bounded wait is enough.
+	httpShutdownCtx, httpShutdownCancel := context.WithTimeout(context.Background(), 3*time.Second)
+	if err := srv.Shutdown(httpShutdownCtx); err != nil {
+		log.Error().Err(err).Msg("HTTP server shutdown did not complete cleanly")
+	}
+	httpShutdownCancel()
+	log.Info().Msg("HTTP server stopped accepting new requests")
+
+	// 3) Drain in-flight outbound sends and persist/release claimed deliveries.
+	// The engine cancels in-flight send contexts on Shutdown and records the
+	// resulting retry/terminal transitions in the durable ledger; any work
+	// still unfinished when the budget expires is recovered via lease
+	// recovery on the next process start.
+	engineShutdownCtx, engineShutdownCancel := context.WithTimeout(context.Background(), time.Until(shutdownDeadline))
+	defer engineShutdownCancel()
+	if shutdowner, ok := notificationService.(notificationservice.Shutdowner); ok {
+		if err := shutdowner.Shutdown(engineShutdownCtx); err != nil {
+			log.Error().Err(err).Msg("Delivery engine drain exceeded shutdown budget; durable ledger will resume after restart")
+		} else {
+			log.Info().Msg("Delivery engine drained successfully")
+		}
 	}
 
+	log.Info().Msg("Graceful shutdown complete")
 	return nil
 }
 

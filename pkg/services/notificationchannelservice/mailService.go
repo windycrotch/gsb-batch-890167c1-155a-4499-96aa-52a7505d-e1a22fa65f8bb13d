@@ -47,6 +47,33 @@ func (m *mailService) SendMail(
 	subject string,
 	body string,
 ) error {
+	return m.sendMail(ctx, mailServer, receiver, subject, body, "")
+}
+
+// SendMailWithIdempotency sends an HTML email with a stable Message-ID and
+// X-Notification-Idempotency-Key header derived from the logical delivery
+// identity. The same key is used across retries and restarts, so a mail
+// gateway or client that deduplicates Message-IDs can suppress a duplicate
+// when an acknowledgement was lost.
+func (m *mailService) SendMailWithIdempotency(
+	ctx context.Context,
+	mailServer models.NotificationChannel,
+	receiver string,
+	subject string,
+	body string,
+	idempotencyKey string,
+) error {
+	return m.sendMail(ctx, mailServer, receiver, subject, body, idempotencyKey)
+}
+
+func (m *mailService) sendMail(
+	ctx context.Context,
+	mailServer models.NotificationChannel,
+	receiver string,
+	subject string,
+	body string,
+	idempotencyKey string,
+) error {
 	client, err := m.createClient(mailServer)
 	if err != nil {
 		return errors.Join(err, ErrCreateMailClient)
@@ -66,6 +93,12 @@ func (m *mailService) SendMail(
 	body = strings.ReplaceAll(body, "\n", "<br>") // Convert newlines to HTML line breaks
 	message.Subject(subject)
 	message.SetBodyString(mail.TypeTextHTML, body)
+
+	if idempotencyKey != "" {
+		// Stable across attempts/restarts for the same delivery identity.
+		message.SetMessageIDWithValue(idempotencyKey + "@notification-service.opensight")
+		message.SetHeader("X-Notification-Idempotency-Key", idempotencyKey)
+	}
 
 	err = client.DialAndSendWithContext(ctx, message)
 	if err != nil {

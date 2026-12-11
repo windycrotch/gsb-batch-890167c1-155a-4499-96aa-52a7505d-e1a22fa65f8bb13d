@@ -100,6 +100,31 @@ To build run `make build`. The rest API docs can be generated with `make api-doc
 make test
 ```
 
+### Delivery convergence verification (no Docker/PostgreSQL required)
+
+The outbound delivery pipeline uses a durable delivery ledger with an
+idempotent identity (`notification id + channel id + recipient`) and a
+compare-and-set state machine, so retries, duplicate rule actions, channel
+recovery and process restarts converge to exactly one successful delivery per
+identity (or exactly one user-facing failure notice). The create endpoint
+only inserts the notification and enqueues planning, keeping P95/P99 latency
+independent of the retry backlog.
+
+A repeatable offline sample covers the three operational scenarios — channel
+fail-then-recover, concurrent submission under backlog with the P95 ≤ 300ms /
+P99 ≤ 800ms contract, and two-process shutdown/restart continuation:
+
+```shell
+make verify-delivery        # or: bash scripts/verify-delivery.sh
+make test-delivery         # unit/scenario tests only
+```
+
+The script runs the Go scenario tests, builds `cmd/delivery-verify`, runs its
+in-process demo (which prints measured latency percentiles), and orchestrates
+a real two-process restart using a file-backed ledger. See
+[docs/delivery-convergence.md](./docs/delivery-convergence.md) for the design,
+state machine, shutdown guarantees and how to run each scenario manually.
+
 ## Maintainer
 
 This project is maintained by [Greenbone AG][Greenbone]

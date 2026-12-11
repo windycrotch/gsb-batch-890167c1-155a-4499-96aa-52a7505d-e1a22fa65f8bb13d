@@ -60,3 +60,11 @@ start-postgres-test-service: ## start test postgresql
 .PHONY: stop-postgres-test-service
 stop-postgres-test-service: ## stop test postgresql
 	docker compose -f ./pkg/pgtesting/compose.yml -p postgres-test down
+
+.PHONY: verify-delivery
+verify-delivery: ## run offline delivery convergence samples (fail/recover, backlog latency, restart)
+	bash scripts/verify-delivery.sh
+
+.PHONY: test-delivery
+test-delivery: ## run only the durable delivery package and notification service tests
+	go test ./pkg/delivery/... ./pkg/services/notificationservice/... ./test/deliveryverify/... -count=1
