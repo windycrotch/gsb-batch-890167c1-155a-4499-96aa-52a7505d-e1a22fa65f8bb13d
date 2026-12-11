@@ -65,6 +65,16 @@ type RTMPSession struct {
 	isIdling     bool // True if the client is waiting to play a stream
 	isPause      bool // True if the client is paused
 
+	// isClosed is set once the connection is closed (either by the peer, by
+	// Kill or when the session handler returns). It is used to avoid
+	// committing a publish authorization that finished after the client went
+	// away.
+	isClosed bool
+
+	// stopEventSent guards the stop event so it is sent at most once per
+	// publishing session.
+	stopEventSent bool
+
 	metaData          []byte // Metadata for the stream being published
 	audioCodec        uint32 // Audio codec
 	videoCodec        uint32 // Video codec
@@ -126,6 +136,9 @@ func CreateRTMPSession(server *RTMPServer, id uint64, ip string, c net.Conn) RTM
 		isIdling:     false,
 		isPause:      false,
 
+		isClosed:      false,
+		stopEventSent: false,
+
 		metaData:          make([]byte, 0),
 		audioCodec:        0,
 		videoCodec:        0,
@@ -160,7 +173,32 @@ func (s *RTMPSession) Kill() {
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
 
+	// Mark the session as closed before closing the socket, so a publish
+	// authorization waiting on the callback does not commit this session as
+	// the publisher of a channel after it has been kicked.
+	s.isClosed = true
 	s.conn.Close()
+}
+
+// Marks the session as closed and returns true only the first time it is called
+func (s *RTMPSession) markClosed() bool {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+
+	if s.isClosed {
+		return false
+	}
+
+	s.isClosed = true
+	return true
+}
+
+// Returns true if the session connection has been closed
+func (s *RTMPSession) IsClosed() bool {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+
+	return s.isClosed
 }
 
 // Returns the stream path: /{CHANNEL}/{KEY}
@@ -610,40 +648,111 @@ func (s *RTMPSession) HandlePublish(cmd *RTMPCommand, packet *RTMPPacket) bool {
 		return true
 	}
 
-	if s.server.isPublishing(s.channel) {
-		s.SendStatusMessage(s.publishStreamId, "error", "NetStream.Publish.BadName", "Stream already publishing")
+	// Atomically reserve the channel before contacting the authorization
+	// service. This is what guarantees that, when two sessions race for the
+	// same channel, only one of them can proceed to authorization and the other
+	// receives an explicit rejection instead of silently waiting.
+	reserved, reason := s.server.ReservePublish(s.channel, s)
+
+	if !reserved {
+		LogRequest(s.id, s.ip, "PUBLISH REJECTED '"+s.channel+"' ("+reason+")")
+
+		if reason == "authorizing" {
+			s.SendStatusMessage(s.publishStreamId, "error", "NetStream.Publish.BadName", "Stream is already being authorized by another connection")
+		} else {
+			s.SendStatusMessage(s.publishStreamId, "error", "NetStream.Publish.BadName", "Stream already publishing")
+		}
+
 		return false
 	}
 
 	LogRequest(s.id, s.ip, "PUBLISH ("+strconv.Itoa(int(s.publishStreamId))+") '"+s.channel+"'")
 
-	if s.server.websocketControlConnection != nil {
-		// Coordinator
-		pubAccepted, streamId := s.server.websocketControlConnection.RequestPublish(s.channel, s.key, s.ip)
-		if !pubAccepted {
-			LogRequest(s.id, s.ip, "Error: Invalid streaming key provided")
-			s.SendStatusMessage(s.publishStreamId, "error", "NetStream.Publish.BadName", "Invalid stream key provided")
+	accepted, streamId, closed := s.authorizePublish()
+
+	// Always release the reservation before committing or failing. If the
+	// authorization failed (denial, network error or timeout) this returns the
+	// channel to a state where it can be published again.
+	if !accepted || closed {
+		s.server.ReleasePublishReservation(s.channel, s)
+
+		LogRequest(s.id, s.ip, "Error: Invalid streaming key provided")
+
+		if closed {
+			// The connection went away while we were waiting for the
+			// authorization. If the authorization service already accepted the
+			// start and assigned a stream ID, it now believes the stream is
+			// live, so we must tell it the stream ended to avoid leaking
+			// external state.
+			if accepted {
+				s.stream_id = streamId
+				s.sendStopEventOnce(s.channel, s.key, streamId)
+			}
+
 			return false
 		}
-		s.stream_id = streamId
-	} else {
-		// Callback
-		if !s.SendStartCallback() {
-			LogRequest(s.id, s.ip, "Error: Invalid streaming key provided")
-			s.SendStatusMessage(s.publishStreamId, "error", "NetStream.Publish.BadName", "Invalid stream key provided")
-			return false
-		}
+
+		s.SendStatusMessage(s.publishStreamId, "error", "NetStream.Publish.BadName", "Invalid stream key provided")
+		return false
 	}
 
-	// Set publisher
+	s.stream_id = streamId
+
+	// Commit the reservation. This can only fail if the channel was taken or
+	// the reservation was lost while authorizing, in which case we must reject.
+	if !s.server.CommitPublish(s.channel, s.key, s.stream_id, s) {
+		LogRequest(s.id, s.ip, "PUBLISH REJECTED '"+s.channel+"' (channel lost during authorization)")
+		s.SendStatusMessage(s.publishStreamId, "error", "NetStream.Publish.BadName", "Stream already publishing")
+
+		// The authorization service assigned a stream ID, but this session never
+		// owns the channel: close the external stream immediately.
+		s.sendStopEventOnce(s.channel, s.key, streamId)
+
+		return false
+	}
+
+	// Flip isPublishing and re-check the closed flag under the session lock.
+	// If the connection was closed between commit and this point, OnClose may
+	// have already observed isPublishing == false and skipped the cleanup, so
+	// we must release the channel ourselves.
+	s.publish_mutex.Lock()
 	s.isPublishing = true
-	s.server.SetPublisher(s.channel, s.key, s.stream_id, s)
+	s.stopEventSent = false // A new publishing segment starts: it will need its own stop event
+	s.publish_mutex.Unlock()
+
+	if s.IsClosed() {
+		// The client is gone: release the channel and do not announce a start
+		s.EndPublish(true)
+		return false
+	}
 
 	s.SendStatusMessage(s.publishStreamId, "status", "NetStream.Publish.Start", s.GetStreamPath()+" is now published.")
 
 	s.StartIdlePlayers()
 
 	return true
+}
+
+// Requests authorization to publish on the current channel.
+// The request is bounded by the callback budget, so this never hangs forever.
+// Returns:
+//   - accepted - True if the publish request was authorized
+//   - streamId - The stream ID provided by the authorization service
+//   - closed - True if the connection was closed while waiting
+func (s *RTMPSession) authorizePublish() (accepted bool, streamId string, closed bool) {
+	if s.server.websocketControlConnection != nil {
+		// Coordinator
+		accepted, streamId = s.server.websocketControlConnection.RequestPublish(s.channel, s.key, s.ip, s.callbackBudget())
+	} else {
+		// Callback
+		accepted, streamId = s.SendStartCallback()
+	}
+
+	if s.IsClosed() {
+		return false, "", true
+	}
+
+	return accepted, streamId, false
 }
 
 // Handles a play command
@@ -948,12 +1057,21 @@ func (s *RTMPSession) HandleRTMPData(packet *RTMPPacket, data *RTMPData) bool {
 
 // Call after the TCP connection is closed
 func (s *RTMPSession) OnClose() {
+	// Mark the session as gone first. Any publish authorization still in
+	// flight will observe this and will not commit a publisher slot.
+	s.markClosed()
+
 	if s.playStreamId > 0 {
 		s.DeleteStream(s.playStreamId)
 	}
 	if s.publishStreamId > 0 {
 		s.DeleteStream(s.publishStreamId)
 	}
+
+	// Defensive cleanup: if a reservation is still held (for example the
+	// handler returned while an authorization was pending), release it so the
+	// channel can be published again.
+	s.server.ReleasePublishReservation(s.channel, s)
 
 	s.isConnected = false
 }

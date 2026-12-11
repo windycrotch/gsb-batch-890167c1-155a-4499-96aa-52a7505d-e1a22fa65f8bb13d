@@ -7,6 +7,7 @@ import (
 	"crypto/tls"
 	"errors"
 	"net"
+	"net/http"
 	"os"
 	"strconv"
 	"strings"
@@ -23,6 +24,13 @@ type RTMPChannel struct {
 
 	is_publishing bool   // True if there is an stream being published
 	publisher     uint64 // The ID of the session that is publishing
+
+	// reservedBy is the ID of the session that is currently authenticating a
+	// publish request for this channel. While non-zero, no other session is
+	// allowed to start publishing on the channel. The reservation is always
+	// released (either converted into the publisher slot, or dropped) once the
+	// authorization finishes, fails or times out.
+	reservedBy uint64
 
 	stream_id string // The current stream ID
 
@@ -56,6 +64,12 @@ type RTMPServer struct {
 
 	gopCacheLimit int64 // Limit of the GOP cache (in bytes)
 
+	// Budget for authorizing a publish request against the callback service.
+	callbackTimeout time.Duration
+
+	// HTTP client used for callback requests (has a hard safety timeout)
+	callbackClient *http.Client
+
 	closed bool // True if the server is closed
 }
 
@@ -81,6 +95,8 @@ func CreateRTMPServer() *RTMPServer {
 		gopCacheLimit:              GOP_CACHE_DEFAULT_LIMIT,
 		websocketControlConnection: nil,
 		streamIdMaxLength:          STREAM_ID_DEFAULT_MAX_LENGTH,
+		callbackTimeout:            getCallbackTimeoutFromEnv(),
+		callbackClient:             createCallbackHTTPClient(CALLBACK_MAX_TIMEOUT_MS * time.Millisecond),
 	}
 
 	custom_ip_limit := os.Getenv("MAX_IP_CONCURRENT_CONNECTIONS")
@@ -310,6 +326,117 @@ func (server *RTMPServer) isPublishing(channel string) bool {
 	return server.channels[channel] != nil && server.channels[channel].is_publishing
 }
 
+// Deletes the channel entry if it has no publisher, no reservation and no players
+// Call with the server mutex held
+func (server *RTMPServer) cleanupChannelLocked(channel string) {
+	c := server.channels[channel]
+
+	if c == nil {
+		return
+	}
+
+	if !c.is_publishing && c.reservedBy == 0 && len(c.players) == 0 {
+		delete(server.channels, channel)
+	}
+}
+
+// Reserves the publisher slot of a channel for a session that is about to be
+// authorized. While the reservation is held, other sessions can not start
+// publishing on the channel, which prevents two concurrent publish requests
+// from both being accepted.
+// channel - The channel ID
+// s - The session requesting the reservation
+// Returns:
+//
+//	ok - True if the reservation was granted
+//	reason - Machine readable reason when the reservation is denied
+func (server *RTMPServer) ReservePublish(channel string, s *RTMPSession) (bool, string) {
+	server.mutex.Lock()
+	defer server.mutex.Unlock()
+
+	c := server.channels[channel]
+
+	if c != nil {
+		if c.is_publishing {
+			return false, "publishing"
+		}
+		if c.reservedBy != 0 && c.reservedBy != s.id {
+			return false, "authorizing"
+		}
+	}
+
+	if c == nil {
+		c = &RTMPChannel{
+			channel:    channel,
+			key:        s.key,
+			reservedBy: s.id,
+			players:    make(map[uint64]bool),
+		}
+		server.channels[channel] = c
+	} else {
+		c.reservedBy = s.id
+	}
+
+	return true, ""
+}
+
+// Releases a publisher reservation without committing it.
+// Safe to call multiple times, and safe to call for a session that never held
+// the reservation (it will only clear its own reservation).
+// channel - The channel ID
+// s - The session that held the reservation
+func (server *RTMPServer) ReleasePublishReservation(channel string, s *RTMPSession) {
+	server.mutex.Lock()
+	defer server.mutex.Unlock()
+
+	c := server.channels[channel]
+
+	if c == nil {
+		return
+	}
+
+	if c.reservedBy == s.id {
+		c.reservedBy = 0
+	}
+
+	server.cleanupChannelLocked(channel)
+}
+
+// Converts a held reservation into the active publisher of a channel.
+// The reservation must have been granted with ReservePublish.
+// channel - The channel ID
+// key - The channel key
+// stream_id - The stream ID
+// s - The session that is publishing
+// Returns true if success, false if the reservation was lost or the channel
+// is already being published by another session.
+func (server *RTMPServer) CommitPublish(channel string, key string, stream_id string, s *RTMPSession) bool {
+	server.mutex.Lock()
+	defer server.mutex.Unlock()
+
+	c := server.channels[channel]
+
+	if c == nil {
+		return false
+	}
+
+	if c.reservedBy != s.id {
+		return false // Reservation lost (timed out or released)
+	}
+
+	if c.is_publishing {
+		return false // Another session won the channel
+	}
+
+	c.key = key
+	c.stream_id = stream_id
+	c.is_publishing = true
+	c.publisher = s.id
+	c.reservedBy = 0
+
+	return true
+}
+
 // Obtains a reference to the session that is publishing on a given channel
 // channel - The channel ID
 // Returns the reference, or nil
@@ -329,56 +456,30 @@ func (server *RTMPServer) GetPublisher(channel string) *RTMPSession {
 	return server.sessions[id]
 }
 
-// Sets a publisher and a stream for a given channel
-// channel - The channel ID
-// key - The channel key
-// stream_id - The stream ID
-// s - The session that is publishing
-// Returns true if success, false if there was another session publishing
-func (server *RTMPServer) SetPublisher(channel string, key string, stream_id string, s *RTMPSession) bool {
-	server.mutex.Lock()
-	defer server.mutex.Unlock()
-
-	if server.channels[channel] != nil && server.channels[channel].is_publishing {
-		return false
-	}
-
-	if server.channels[channel] == nil {
-		c := RTMPChannel{
-			channel:       channel,
-			key:           key,
-			stream_id:     stream_id,
-			is_publishing: true,
-			publisher:     s.id,
-			players:       make(map[uint64]bool),
-		}
-		server.channels[channel] = &c
-	} else {
-		server.channels[channel].key = key
-		server.channels[channel].stream_id = stream_id
-		server.channels[channel].is_publishing = true
-		server.channels[channel].publisher = s.id
-	}
-
-	return true
-}
-
 // Removes the current publisher for a given channel
 // channel - The channel ID
-func (server *RTMPServer) RemovePublisher(channel string) {
+// publisher - The ID of the session expected to be the publisher. When it does
+// not match, the channel is left untouched, so a stale session can not clear
+// the state of a newer publisher.
+// Returns the stream ID that was published, or an empty string if the session
+// was not the publisher of the channel.
+func (server *RTMPServer) RemovePublisher(channel string, publisher uint64) string {
 	server.mutex.Lock()
 	defer server.mutex.Unlock()
 
-	if server.channels[channel] == nil {
-		return
+	c := server.channels[channel]
+
+	if c == nil || !c.is_publishing || c.publisher != publisher {
+		return ""
 	}
 
-	server.channels[channel].publisher = 0
-	server.channels[channel].is_publishing = false
+	streamId := c.stream_id
 
-	players := server.channels[channel].players
+	c.publisher = 0
+	c.is_publishing = false
+	c.stream_id = ""
 
-	for sid := range players {
+	for sid := range c.players {
 		player := server.sessions[sid]
 		if player != nil {
 			player.isIdling = true
@@ -386,9 +487,9 @@ func (server *RTMPServer) RemovePublisher(channel string) {
 		}
 	}
 
-	if !server.channels[channel].is_publishing && len(server.channels[channel].players) == 0 {
-		delete(server.channels, channel)
-	}
+	server.cleanupChannelLocked(channel)
+
+	return streamId
 }
 
 // Obtains the list of idle players for a given channel
@@ -484,18 +585,21 @@ func (server *RTMPServer) AddPlayer(channel string, key string, s *RTMPSession) 
 // channel - The channel ID
 // s - The session
 func (server *RTMPServer) RemovePlayer(channel string, key string, s *RTMPSession) {
-	if server.channels[channel] == nil {
+	server.mutex.Lock()
+	defer server.mutex.Unlock()
+
+	c := server.channels[channel]
+
+	if c == nil {
 		return
 	}
 
-	delete(server.channels[channel].players, s.id)
+	delete(c.players, s.id)
 
 	s.isIdling = false
 	s.isPlaying = false
 
-	if !server.channels[channel].is_publishing && len(server.channels[channel].players) == 0 {
-		delete(server.channels, channel)
-	}
+	server.cleanupChannelLocked(channel)
 }
 
 // Runs a loop to indefinitely accept incoming connections
@@ -542,14 +646,23 @@ func (server *RTMPServer) SendPings(wg *sync.WaitGroup) {
 		// Wait
 		time.Sleep(RTMP_PING_TIME * time.Millisecond)
 
+		// Snapshot the session list so a slow client write can not block the
+		// server status mutex (which is also needed to reserve a channel for a
+		// publish authorization).
+		sessions := make([]*RTMPSession, 0)
+
 		func() {
 			server.mutex.Lock()
 			defer server.mutex.Unlock()
 
 			for _, s := range server.sessions {
-				s.SendPingRequest()
+				sessions = append(sessions, s)
 			}
 		}()
+
+		for i := 0; i < len(sessions); i++ {
+			sessions[i].SendPingRequest()
+		}
 	}
 }
 

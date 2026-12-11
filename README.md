@@ -97,7 +97,30 @@ The JWT contains the following fields:
 - Stream ID (`stream_id`) is the unique ID for the stream session, It is undefined for the `start` event, since is not known yet.
 - Client IP (`client_ip`) is the client IP for logging purposes.
 
-For the `start` event, the event handler server must return with status code **200**, and with a header with name `stream-id`, containing the unique identifier for the RTMP publishing session. If the server does not return with 200, the server will consider the key is invalid and it will close the connection with the client. You can use this to validate streaming keys.
+For the `start` event, the event handler server must return with status code **200**, and with a header with name `stream-id`, containing the unique identifier for the RTMP publishing session. If the server does not return with 200, or does not provide a `stream-id`, the server will consider the key is invalid and it will close the connection with the client. You can use this to validate streaming keys.
+
+#### Authorization time budget
+
+A `start` request never hangs indefinitely. The server enforces a hard budget for the whole authorization decision:
+
+- With a responsive handler, the decision is expected within 800 ms (P95) and 2 s (P99).
+- If the handler does not answer within **5 seconds**, the publish request is rejected and the channel is released, so it can be published again.
+
+The budget is controlled by `CALLBACK_TIMEOUT_MS` (default and hard maximum: `5000`). Lower values make the rejection faster when the callback service is degraded; they do not change the behavior when the service is healthy.
+
+#### Channel ownership
+
+Only one session can own a channel at a time. The channel is reserved atomically before the `start` request is sent, so when two publish requests for the same channel arrive concurrently exactly one is authorized and the other immediately receives an explicit `NetStream.Publish.BadName` error (it does not wait). A rejected, failed or timed out authorization always releases the channel, and a failure on one channel never affects another channel.
+
+#### Stop event
+
+The `stop` event is sent once, after the stream has really ended (normal unpublish, kicked session or connection loss). It is dispatched asynchronously: a slow or failing `stop` callback never blocks the connection from closing and never leaves the channel in the "publishing" state. If the callback service becomes available again, new publish requests work without restarting the process.
+
+You can verify all of the above locally with the test suite:
+
+```
+go test -race -v ./...
+```
 
 ### Redis
 
@@ -172,4 +195,5 @@ Here is a list with more options you can configure:
 | MAX_IP_CONCURRENT_CONNECTIONS | Max number of concurrent connections to accept from a single IP. By default is 4.                                                  |
 | CONCURRENT_LIMIT_WHITELIST    | List of IP ranges not affected by the max number of concurrent connections limit. Split by commas. Example: `127.0.0.1,10.0.0.0/8` |
 | CUSTOM_JWT_SUBJECT            | Custom subject to use for tokens sent to the callback URL                                                                          |
+| CALLBACK_TIMEOUT_MS           | Time budget (ms) for a publish authorization request. Default and maximum is `5000`                                                |
 | GOP_CACHE_SIZE_MB             | Size limit in megabytes of packet cache. By default is `256`. Set it to `0` to disable cache                                       |

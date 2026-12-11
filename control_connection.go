@@ -313,20 +313,26 @@ func (c *ControlServerConnection) RunHeartBeatLoop() {
 // channel - RTMP channel ID
 // key - Publishing key
 // userIP - IP address of the user
+// timeout - Maximum time to wait for the coordinator to answer
 // Returns:
 //   - accepted - True if the key was accepted
 //   - streamId - Contains the Stream ID if accepted
 //
-// This method waits for the server to return a response
-func (c *ControlServerConnection) RequestPublish(channel string, key string, userIP string) (accepted bool, streamId string) {
+// This method waits for the server to return a response, but never longer than
+// the given timeout.
+func (c *ControlServerConnection) RequestPublish(channel string, key string, userIP string, timeout time.Duration) (accepted bool, streamId string) {
 	if !c.enabled {
 		return true, ""
+	}
+
+	if timeout <= 0 {
+		timeout = CALLBACK_MAX_TIMEOUT_MS * time.Millisecond
 	}
 
 	requestId := fmt.Sprint(c.GetNextRequestId())
 
 	request := ControlServerPendingRequest{
-		waiter: make(chan PublishResponse),
+		waiter: make(chan PublishResponse, 1),
 	}
 
 	msgParams := make(map[string]string)
@@ -355,9 +361,17 @@ func (c *ControlServerConnection) RequestPublish(channel string, key string, use
 		return false, ""
 	}
 
-	time.AfterFunc(20*time.Second, func() { request.waiter <- PublishResponse{accepted: false, streamId: ""} }) // Timeout
+	timer := time.NewTimer(timeout)
 
-	res := <-request.waiter // Wait
+	var res PublishResponse
+
+	select {
+	case res = <-request.waiter:
+	case <-timer.C:
+		res = PublishResponse{accepted: false, streamId: ""}
+	}
+
+	timer.Stop()
 
 	c.lock.Lock()
 	delete(c.requests, requestId)

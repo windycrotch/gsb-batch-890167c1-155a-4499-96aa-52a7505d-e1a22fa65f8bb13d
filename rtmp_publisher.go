@@ -5,6 +5,7 @@ package main
 import (
 	"container/list"
 	"crypto/subtle"
+	"fmt"
 )
 
 // Starts sending to idle players
@@ -111,45 +112,82 @@ func (s *RTMPSession) EndPublish(isClose bool) {
 	s.publish_mutex.Lock()
 	defer s.publish_mutex.Unlock()
 
-	if s.isPublishing {
+	if !s.isPublishing {
+		return
+	}
 
-		LogRequest(s.id, s.ip, "PUBLISH END '"+s.channel+"'")
+	channel := s.channel
+	key := s.key
+	streamId := s.stream_id
 
-		if !isClose {
-			s.SendStatusMessage(s.publishStreamId, "status", "NetStream.Unpublish.Success", s.GetStreamPath()+" is now unpublished.")
-		}
+	LogRequest(s.id, s.ip, "PUBLISH END '"+channel+"'")
 
-		players := s.server.GetPlayers(s.channel)
+	if !isClose {
+		s.SendStatusMessage(s.publishStreamId, "status", "NetStream.Unpublish.Success", s.GetStreamPath()+" is now unpublished.")
+	}
 
-		for i := 0; i < len(players); i++ {
-			players[i].isIdling = true
-			players[i].isPlaying = false
-			LogRequest(players[i].id, players[i].ip, "PLAY IDLE '"+players[i].channel+"'")
-			players[i].SendStatusMessage(players[i].playStreamId, "status", "NetStream.Play.UnpublishNotify", "stream is now unpublished.")
-			players[i].SendStreamStatus(STREAM_EOF, players[i].playStreamId)
-		}
+	// Notify the players before dropping the channel state
+	players := s.server.GetPlayers(channel)
 
-		s.server.RemovePublisher(s.channel)
+	for i := 0; i < len(players); i++ {
+		players[i].isIdling = true
+		players[i].isPlaying = false
+		LogRequest(players[i].id, players[i].ip, "PLAY IDLE '"+players[i].channel+"'")
+		players[i].SendStatusMessage(players[i].playStreamId, "status", "NetStream.Play.UnpublishNotify", "stream is now unpublished.")
+		players[i].SendStreamStatus(STREAM_EOF, players[i].playStreamId)
+	}
 
-		s.rtmpGopCache = list.New()
+	// Release the channel. RemovePublisher only mutates the channel if this
+	// session is still the current publisher, so a stale session can never
+	// clear the state of a newer publisher on the same channel.
+	s.server.RemovePublisher(channel, s.id)
 
-		s.isPublishing = false
+	s.rtmpGopCache = list.New()
+	s.gopCacheSize = 0
 
-		// Send event
+	s.isPublishing = false
+
+	// Send the stop event exactly once, after the stream has really ended.
+	// It runs in the background so a slow or unavailable callback server can
+	// never block the connection from closing.
+	s.sendStopEventOnce(channel, key, streamId)
+}
+
+// Sends the stop event at most once for this publishing session.
+// The event is dispatched asynchronously; failures are only logged and never
+// block or leak the channel state (which was already released).
+func (s *RTMPSession) sendStopEventOnce(channel string, key string, streamId string) {
+	s.mutex.Lock()
+
+	if s.stopEventSent {
+		s.mutex.Unlock()
+		return
+	}
+
+	s.stopEventSent = true
+	s.mutex.Unlock()
+
+	go func() {
+		defer func() {
+			if err := recover(); err != nil {
+				LogError(fmt.Errorf("panic sending stop event for channel '%s': %v", channel, err))
+			}
+		}()
+
 		if s.server.websocketControlConnection != nil {
-			if s.server.websocketControlConnection.PublishEnd(s.channel, s.stream_id) {
+			if s.server.websocketControlConnection.PublishEnd(channel, streamId) {
 				LogDebugSession(s.id, s.ip, "Stop event sent")
 			} else {
 				LogDebugSession(s.id, s.ip, "Could not send stop event")
 			}
 		} else {
-			if s.SendStopCallback() {
+			if s.SendStopCallback(channel, key, streamId) {
 				LogDebugSession(s.id, s.ip, "Stop event sent")
 			} else {
 				LogDebugSession(s.id, s.ip, "Could not send stop event")
 			}
 		}
-	}
+	}()
 }
 
 // Sets the clock for a publishing session
