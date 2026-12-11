@@ -1,0 +1,227 @@
+version: 2
+
+before:
+  hooks:
+    - go mod tidy
+    - go mod download
+
+builds:
+  - id: apigateway
+    dir: .
+    main: ./cmd/apigateway/main.go
+    binary: "bootstrap"
+    env:
+      - CGO_ENABLED=0
+    mod_timestamp: "{{ .CommitTimestamp }}"
+    flags:
+      - -tags=lambda.norpc
+      - -trimpath
+    ldflags:
+      - -X github.com/boogy/aws-oidc-warden/internal/version.Version={{.Version}}
+      - -X github.com/boogy/aws-oidc-warden/internal/version.Commit={{.ShortCommit}}
+      - -X github.com/boogy/aws-oidc-warden/internal/version.Date={{.Date}}
+      - -s -w
+      - -extldflags "-static"
+    goos:
+      - linux
+    goarch:
+      - amd64
+      - arm64
+
+  - id: apigatewayv2
+    dir: .
+    main: ./cmd/apigatewayv2/main.go
+    binary: "bootstrap"
+    env:
+      - CGO_ENABLED=0
+    mod_timestamp: "{{ .CommitTimestamp }}"
+    flags:
+      - -tags=lambda.norpc
+      - -trimpath
+    ldflags:
+      - -X github.com/boogy/aws-oidc-warden/internal/version.Version={{.Version}}
+      - -X github.com/boogy/aws-oidc-warden/internal/version.Commit={{.ShortCommit}}
+      - -X github.com/boogy/aws-oidc-warden/internal/version.Date={{.Date}}
+      - -s -w
+      - -extldflags "-static"
+    goos:
+      - linux
+    goarch:
+      - amd64
+      - arm64
+
+  - id: alb
+    dir: .
+    main: ./cmd/alb/main.go
+    binary: "bootstrap"
+    env:
+      - CGO_ENABLED=0
+    mod_timestamp: "{{ .CommitTimestamp }}"
+    flags:
+      - -tags=lambda.norpc
+      - -trimpath
+    ldflags:
+      - -X github.com/boogy/aws-oidc-warden/internal/version.Version={{.Version}}
+      - -X github.com/boogy/aws-oidc-warden/internal/version.Commit={{.ShortCommit}}
+      - -X github.com/boogy/aws-oidc-warden/internal/version.Date={{.Date}}
+      - -s -w
+      - -extldflags "-static"
+    goos:
+      - linux
+    goarch:
+      - amd64
+      - arm64
+
+  - id: lambdaurl
+    dir: .
+    main: ./cmd/lambdaurl/main.go
+    binary: "bootstrap"
+    env:
+      - CGO_ENABLED=0
+    mod_timestamp: "{{ .CommitTimestamp }}"
+    flags:
+      - -tags=lambda.norpc
+      - -trimpath
+    ldflags:
+      - -X github.com/boogy/aws-oidc-warden/internal/version.Version={{.Version}}
+      - -X github.com/boogy/aws-oidc-warden/internal/version.Commit={{.ShortCommit}}
+      - -X github.com/boogy/aws-oidc-warden/internal/version.Date={{.Date}}
+      - -s -w
+      - -extldflags "-static"
+    goos:
+      - linux
+    goarch:
+      - amd64
+      - arm64
+
+  - id: idp-export
+    dir: .
+    main: ./cmd/idp-export/main.go
+    binary: idp-export
+    env:
+      - CGO_ENABLED=0
+    mod_timestamp: "{{ .CommitTimestamp }}"
+    flags:
+      - -trimpath
+    ldflags:
+      - -X github.com/boogy/aws-oidc-warden/internal/version.Version={{.Version}}
+      - -X github.com/boogy/aws-oidc-warden/internal/version.Commit={{.ShortCommit}}
+      - -X github.com/boogy/aws-oidc-warden/internal/version.Date={{.Date}}
+      - -s -w
+      - -extldflags "-static"
+    goos:
+      - darwin
+      - linux
+    goarch:
+      - amd64
+      - arm64
+
+  - id: validate
+    dir: .
+    main: ./cmd/validate/main.go
+    binary: validate
+    env:
+      - CGO_ENABLED=0
+    mod_timestamp: "{{ .CommitTimestamp }}"
+    flags:
+      - -trimpath
+    ldflags:
+      - -X github.com/boogy/aws-oidc-warden/internal/version.Version={{.Version}}
+      - -X github.com/boogy/aws-oidc-warden/internal/version.Commit={{.ShortCommit}}
+      - -X github.com/boogy/aws-oidc-warden/internal/version.Date={{.Date}}
+      - -s -w
+      - -extldflags "-static"
+    goos:
+      - darwin
+      - linux
+    goarch:
+      - amd64
+      - arm64
+
+archives:
+  - id: apigateway
+    ids:
+      - apigateway
+    formats: ["zip"]
+    name_template: "{{ .ProjectName }}_apigateway_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+    files:
+      - src: dist/apigateway_{{ .Os }}_{{ .Arch }}*/bootstrap
+        dst: bootstrap
+
+  - id: apigatewayv2
+    ids:
+      - apigatewayv2
+    formats: ["zip"]
+    name_template: "{{ .ProjectName }}_apigatewayv2_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+    files:
+      - src: dist/apigatewayv2_{{ .Os }}_{{ .Arch }}*/bootstrap
+        dst: bootstrap
+
+  - id: alb
+    ids:
+      - alb
+    formats: ["zip"]
+    name_template: "{{ .ProjectName }}_alb_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+    files:
+      - src: dist/alb_{{ .Os }}_{{ .Arch }}*/bootstrap
+        dst: bootstrap
+
+  - id: lambdaurl
+    ids:
+      - lambdaurl
+    formats: ["zip"]
+    name_template: "{{ .ProjectName }}_lambdaurl_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+    files:
+      - src: dist/lambdaurl_{{ .Os }}_{{ .Arch }}*/bootstrap
+        dst: bootstrap
+
+  - id: idp-export
+    ids:
+      - idp-export
+    formats: ["zip"]
+    name_template: "{{ .ProjectName }}_idp-export_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+    files:
+      - src: dist/idp-export_{{ .Os }}_{{ .Arch }}*/idp-export
+        dst: idp-export
+
+  - id: validate
+    ids:
+      - validate
+    formats: ["zip"]
+    name_template: "{{ .ProjectName }}_validate_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+    files:
+      - src: dist/validate_{{ .Os }}_{{ .Arch }}*/validate
+        dst: validate
+
+snapshot:
+  version_template: "{{ .Tag }}-next"
+
+checksum:
+  name_template: "{{ .ProjectName }}_{{ .Version }}_SHA256SUMS"
+  algorithm: sha256
+
+release:
+  draft: false
+  prerelease: auto
+
+changelog:
+  sort: asc
+  filters:
+    exclude:
+      - "^docs:"
+      - "^test:"
+      - "^ci:"
+      - "^build:"
+
+  groups:
+    - title: Features
+      regexp: "^.*feat[(\\w)]*:+.*$"
+      order: 0
+    - title: "Bug fixes"
+      regexp: "^.*fix[(\\w)]*:+.*$"
+      order: 1
+    - title: "Security"
+      regexp: "^.*sec[(\\w)]*:+.*$"
+      order: 2
+    - title: Others
+      order: 999
