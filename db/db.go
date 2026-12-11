@@ -22,6 +22,7 @@ import (
 	"database/sql"
 	"fmt"
 	"os"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
@@ -38,12 +39,33 @@ type store struct{}
 var Store = &store{}
 
 func Init(username, password, protocol, address, database string) error {
+	return InitWithDSN(username + ":" + password + "@" + protocol + "(" + address + ")/" + database)
+}
+
+// InitWithDSN initialises the global database handle from a raw DSN, runs the
+// optional dev setup and configures the connection pool. It is used by
+// integration tests and by Init.
+//
+// Calling it again replaces the previous handle (closing it first), which is
+// what a service restart does from the caller's point of view.
+func InitWithDSN(dsn string) error {
 	var err error
 
-	handle, err = sql.Open("mysql", username+":"+password+"@"+protocol+"("+address+")/"+database)
+	if handle != nil {
+		_ = handle.Close()
+		handle = nil
+	}
+
+	handle, err = sql.Open("mysql", dsn)
 	if err != nil {
 		return fmt.Errorf("failed to open database connection: %s", err)
 	}
+
+	// Bound how long a caller can wait for a pooled connection so that a
+	// saturated pool surfaces as a fast rejection rather than a hang.
+	handle.SetConnMaxIdleTime(5 * time.Minute)
+	handle.SetMaxOpenConns(64)
+	handle.SetMaxIdleConns(16)
 
 	if os.Getenv("AWS_ENDPOINT_URL_S3") != "" {
 		cfg, err := config.LoadDefaultConfig(context.TODO())

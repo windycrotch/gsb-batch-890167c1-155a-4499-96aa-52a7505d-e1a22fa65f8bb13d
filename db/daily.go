@@ -44,7 +44,11 @@ func (s *store) GetDailyRunSeed() (string, error) {
 }
 
 func (s *store) AddOrUpdateAccountDailyRun(uuid []byte, score int, wave int) error {
-	_, err := handle.Exec("INSERT INTO accountDailyRuns (uuid, date, score, wave, timestamp) VALUES (?, UTC_DATE(), ?, ?, UTC_TIMESTAMP()) ON DUPLICATE KEY UPDATE score = GREATEST(score, ?), wave = GREATEST(wave, ?), timestamp = IF(score < ?, UTC_TIMESTAMP(), timestamp)", uuid, score, wave, score, wave, score)
+	return addOrUpdateAccountDailyRun(handle, uuid, score, wave)
+}
+
+func addOrUpdateAccountDailyRun(exec execer, uuid []byte, score int, wave int) error {
+	_, err := exec.Exec("INSERT INTO accountDailyRuns (uuid, date, score, wave, timestamp) VALUES (?, UTC_DATE(), ?, ?, UTC_TIMESTAMP()) ON DUPLICATE KEY UPDATE score = GREATEST(score, ?), wave = GREATEST(wave, ?), timestamp = IF(score < ?, UTC_TIMESTAMP(), timestamp)", uuid, score, wave, score, wave, score)
 	if err != nil {
 		return err
 	}

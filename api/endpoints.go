@@ -37,25 +37,25 @@ import (
 
 var (
 	// Issued when playtime is missing from the save data, indicating corruption or save tampering
-	ErrNoPlaytime = errors.New("no playtime found")
+	ErrNoPlaytime = savedata.ErrNoPlaytime
 
 	// Issued when the tid/sid does not match database, indicating corruption or save tampering
-	ErrIdMismatch = errors.New("session out of date: stored trainer or secret ID does not match")
+	ErrIdMismatch = savedata.ErrIdMismatch
 
 	// Issued when the playtime in the client save is lower than the server save, indicating an outdated save
-	ErrGreaterPlaytime = errors.New("session out of date: existing playtime is greater")
+	ErrGreaterPlaytime = savedata.ErrGreaterPlaytime
 
 	// Issued when the client save version is lower than the minimum game version, indicating outdated client code
-	ErrVersionTooLow = errors.New("session out of date: save version below minimum game version")
+	ErrVersionTooLow = savedata.ErrVersionTooLow
 
 	// Issued when the client save version is lower than the existing save version, indicating outdated client code
-	ErrExistingVersionGreater = errors.New("session out of date: existing version is greater")
+	ErrExistingVersionGreater = savedata.ErrExistingVersionGreater
 
 	// Issued when version comparison fails, indicating a missing or malformed version string in the save data
-	ErrVersionCompare = errors.New("failed to compare versions")
+	ErrVersionCompare = savedata.ErrVersionCompare
 
 	// Issued when migrator validation fails
-	ErrMigratorsDesynced = errors.New("session out of date: migrators desynced")
+	ErrMigratorsDesynced = savedata.ErrMigratorsDesynced
 )
 
 /*
@@ -64,81 +64,6 @@ var (
 	Handlers should not return serialized JSON, instead return the struct itself.
 */
 // account
-
-// Helper method that validates the trainer and secret IDs in the system save data against the database's
-// stored values.
-// If the stored values are not present, it will create them using the provided system save data.
-// Otherwise, an http error will be generated and the caller should return immediately.
-//
-// Returns `nil` if the IDs are valid or were successfully created, otherwise returns an error indicating the issue.
-func validateOrCreateIds(uuid []byte, systemData defs.SystemSaveData) (int, error) {
-	storedTrainerId, storedSecretId, err := db.Store.FetchTrainerIds(uuid)
-	if err != nil {
-		return http.StatusInternalServerError, err
-	}
-
-	if storedTrainerId > 0 || storedSecretId > 0 {
-		if systemData.TrainerId != storedTrainerId || systemData.SecretId != storedSecretId {
-			return http.StatusBadRequest, ErrIdMismatch
-		}
-	} else {
-		err = db.Store.UpdateTrainerIds(systemData.TrainerId, systemData.SecretId, uuid)
-		if err != nil {
-			return http.StatusInternalServerError, err
-		}
-	}
-	return http.StatusOK, nil
-}
-
-// Helper method that ensures the client is sending a save with greater (or equal)
-// playtime than the existing save.
-//
-// Returns `nil` if the playtime is valid, otherwise returns an error indicating the issue.
-func validatePlaytime(systemData defs.SystemSaveData, oldSystem defs.SystemSaveData) error {
-	playtime, ok := systemData.GameStats.(map[string]any)["playTime"].(float64)
-	if !ok {
-		return ErrNoPlaytime
-	}
-
-	oldPlaytime, ok := oldSystem.GameStats.(map[string]any)["playTime"].(float64)
-	if !ok {
-		return ErrNoPlaytime
-	}
-
-	if playtime < oldPlaytime {
-		return ErrGreaterPlaytime
-	}
-	return nil
-}
-
-// Helper method for validating the game version and applied migrators
-//
-// Guard calls with `!defs.IsBeta` so this function is stripped from beta builds.
-//
-// Returns `nil` if the version and migrators are valid, otherwise returns an error indicating the issue.
-func validateSystemVersion(systemData defs.SystemSaveData, oldSystem defs.SystemSaveData) error {
-	minVerCmp, err := savedata.CompareGameVersion("1.12.0.10", systemData.GameVersion)
-	if err != nil {
-		return fmt.Errorf("%w: %w", ErrVersionCompare, err)
-	}
-	if minVerCmp > 0 {
-		return ErrVersionTooLow
-	}
-
-	saveVerCmp, err := savedata.CompareGameVersion(oldSystem.GameVersion, systemData.GameVersion)
-	if err != nil {
-		return fmt.Errorf("%w: %w", ErrVersionCompare, err)
-	}
-	if saveVerCmp > 0 {
-		return ErrExistingVersionGreater
-	}
-
-	if !savedata.ValidMigrators(systemData.AppliedMigrators, oldSystem.AppliedMigrators) {
-		return ErrMigratorsDesynced
-	}
-
-	return nil
-}
 
 func handleAccountInfo(w http.ResponseWriter, r *http.Request) {
 	uuid, err := uuidFromRequest(r)
@@ -280,14 +205,19 @@ func handleSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	err = db.Store.UpdateActiveSession(uuid, r.URL.Query().Get("clientSessionId"))
-	if err != nil {
-		httpError(w, r, fmt.Errorf("failed to update active session: %s", err), http.StatusBadRequest)
-		return
-	}
+	clientSessionId := r.URL.Query().Get("clientSessionId")
 
 	switch r.PathValue("action") {
 	case "get":
+		// Starting (or resuming) a client session takes ownership of the
+		// account's write access. Writes themselves never take ownership, so a
+		// superseded session cannot regain it by saving.
+		err = db.Store.UpdateActiveSession(uuid, clientSessionId)
+		if err != nil {
+			httpError(w, r, fmt.Errorf("failed to update active session: %s", err), http.StatusBadRequest)
+			return
+		}
+
 		save, err := savedata.GetSession(db.Store, uuid, slot)
 		if err != nil {
 			if errors.Is(err, savedata.ErrSaveNotExist) {
@@ -308,22 +238,11 @@ func handleSession(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		existingSave, err := savedata.GetSession(db.Store, uuid, slot)
+		err = db.Store.RunSaveTransaction(uuid, clientSessionId, func(tx *db.SaveTx) error {
+			return savedata.SaveSession(tx, uuid, slot, session)
+		})
 		if err != nil {
-			if !errors.Is(err, savedata.ErrSaveNotExist) {
-				httpError(w, r, fmt.Errorf("failed to retrieve session save data: %s", err), http.StatusInternalServerError)
-				return
-			}
-		} else {
-			if existingSave.Seed == session.Seed && existingSave.WaveIndex > session.WaveIndex {
-				httpError(w, r, fmt.Errorf("session out of date: existing wave index is greater"), http.StatusBadRequest)
-				return
-			}
-		}
-
-		err = savedata.UpdateSession(db.Store, uuid, slot, session)
-		if err != nil {
-			httpError(w, r, fmt.Errorf("failed to put session data: %s", err), http.StatusInternalServerError)
+			httpError(w, r, err, updateAllErrorStatus(err))
 			return
 		}
 
@@ -342,9 +261,14 @@ func handleSession(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		resp, err := savedata.Clear(db.Store, uuid, slot, seed, session)
+		var resp savedata.ClearResponse
+		err = db.Store.RunSaveTransaction(uuid, clientSessionId, func(tx *db.SaveTx) error {
+			var clearErr error
+			resp, clearErr = savedata.Clear(tx, uuid, slot, seed, session)
+			return clearErr
+		})
 		if err != nil {
-			httpError(w, r, err, http.StatusInternalServerError)
+			httpError(w, r, err, updateAllErrorStatus(err))
 			return
 		}
 
@@ -358,9 +282,11 @@ func handleSession(w http.ResponseWriter, r *http.Request) {
 
 		writeJSON(w, r, resp)
 	case "delete":
-		err := savedata.DeleteSession(db.Store, uuid, slot)
+		err := db.Store.RunSaveTransaction(uuid, clientSessionId, func(tx *db.SaveTx) error {
+			return savedata.DeleteSession(tx, uuid, slot)
+		})
 		if err != nil {
-			httpError(w, r, err, http.StatusInternalServerError)
+			httpError(w, r, err, updateAllErrorStatus(err))
 			return
 		}
 
@@ -378,7 +304,14 @@ type CombinedSaveData struct {
 	ClientSessionId string               `json:"clientSessionId"`
 }
 
-// TODO wrap this in a transaction
+// handleUpdateAll applies the system save and the active session save as a
+// single atomic unit.
+//
+// The whole read/validate/write sequence runs inside one database transaction
+// that also holds the account's write ownership. As a result either both saves
+// take effect or neither does, a rejected request (including one from a
+// superseded client session) leaves all stored data untouched, and a retry of
+// the same payload is safe.
 func handleUpdateAll(w http.ResponseWriter, r *http.Request) {
 	uuid, err := uuidFromRequest(r)
 	if err != nil {
@@ -398,71 +331,48 @@ func handleUpdateAll(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	active, err := db.Store.IsActiveSession(uuid, data.ClientSessionId)
-	if err != nil {
-		httpError(w, r, fmt.Errorf("failed to check active session: %s", err), http.StatusBadRequest)
+	if data.SessionSlotId < 0 || data.SessionSlotId >= defs.SessionSlotCount {
+		httpError(w, r, fmt.Errorf("slot id %d out of range", data.SessionSlotId), http.StatusBadRequest)
 		return
 	}
 
-	if !active {
-		httpError(w, r, fmt.Errorf("session out of date: not active"), http.StatusBadRequest)
-		return
-	}
-
-	code, err := validateOrCreateIds(uuid, data.System)
+	err = db.Store.RunSaveTransaction(uuid, data.ClientSessionId, func(tx *db.SaveTx) error {
+		return savedata.SaveCombined(tx, savedata.CombinedSaveRequest{
+			UUID:        uuid,
+			System:      data.System,
+			Session:     data.Session,
+			SessionSlot: data.SessionSlotId,
+		})
+	})
 	if err != nil {
-		httpError(w, r, err, code)
-		return
-	}
-
-	oldSystem, err := savedata.GetSystem(db.Store, uuid)
-	if err != nil {
-		if !errors.Is(err, savedata.ErrSaveNotExist) {
-			httpError(w, r, fmt.Errorf("failed to retrieve playtime: %s", err), http.StatusInternalServerError)
-			return
-		}
-	} else {
-		err = validatePlaytime(data.System, oldSystem)
-		if err != nil {
-			httpError(w, r, err, http.StatusBadRequest)
-			return
-		}
-
-		if !defs.IsBeta {
-			err = validateSystemVersion(data.System, oldSystem)
-			if err != nil {
-				httpError(w, r, err, http.StatusBadRequest)
-				return
-			}
-		}
-	}
-
-	existingSave, err := savedata.GetSession(db.Store, uuid, data.SessionSlotId)
-	if err != nil {
-		if !errors.Is(err, savedata.ErrSaveNotExist) {
-			httpError(w, r, fmt.Errorf("failed to retrieve session save data: %s", err), http.StatusInternalServerError)
-			return
-		}
-	} else {
-		if existingSave.Seed == data.Session.Seed && existingSave.WaveIndex > data.Session.WaveIndex {
-			httpError(w, r, fmt.Errorf("session out of date: existing wave index is greater"), http.StatusBadRequest)
-			return
-		}
-	}
-
-	err = savedata.Update(db.Store, uuid, data.SessionSlotId, data.Session)
-	if err != nil {
-		httpError(w, r, err, http.StatusInternalServerError)
-		return
-	}
-
-	err = savedata.Update(db.Store, uuid, 0, data.System)
-	if err != nil {
-		httpError(w, r, err, http.StatusInternalServerError)
+		httpError(w, r, err, updateAllErrorStatus(err))
 		return
 	}
 
 	w.WriteHeader(http.StatusOK)
+}
+
+// updateAllErrorStatus maps save errors to the HTTP status the client should
+// see. In particular, a superseded session is rejected with 409 Conflict and a
+// momentarily contended save with 409 as well, rather than a server error.
+func updateAllErrorStatus(err error) int {
+	switch {
+	case errors.Is(err, db.ErrSessionSuperseded),
+		errors.Is(err, db.ErrSaveConflict),
+		errors.Is(err, savedata.ErrWaveRegression):
+		return http.StatusConflict
+	case errors.Is(err, savedata.ErrNoPlaytime),
+		errors.Is(err, savedata.ErrIdMismatch),
+		errors.Is(err, savedata.ErrGreaterPlaytime),
+		errors.Is(err, savedata.ErrVersionTooLow),
+		errors.Is(err, savedata.ErrExistingVersionGreater),
+		errors.Is(err, savedata.ErrVersionCompare),
+		errors.Is(err, savedata.ErrMigratorsDesynced),
+		errors.Is(err, savedata.ErrInvalidSystemData):
+		return http.StatusBadRequest
+	default:
+		return http.StatusInternalServerError
+	}
 }
 
 type SystemVerifyResponse struct {
@@ -482,7 +392,9 @@ func handleSystem(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	active, err := db.Store.IsActiveSession(uuid, r.URL.Query().Get("clientSessionId"))
+	clientSessionId := r.URL.Query().Get("clientSessionId")
+
+	active, err := db.Store.IsActiveSession(uuid, clientSessionId)
 	if err != nil {
 		httpError(w, r, fmt.Errorf("failed to check active session: %s", err), http.StatusBadRequest)
 		return
@@ -491,7 +403,7 @@ func handleSystem(w http.ResponseWriter, r *http.Request) {
 	switch r.PathValue("action") {
 	case "get":
 		if !active {
-			err = db.Store.UpdateActiveSession(uuid, r.URL.Query().Get("clientSessionId"))
+			err = db.Store.UpdateActiveSession(uuid, clientSessionId)
 			if err != nil {
 				httpError(w, r, fmt.Errorf("failed to update active session: %s", err), http.StatusBadRequest)
 				return
@@ -520,11 +432,6 @@ func handleSystem(w http.ResponseWriter, r *http.Request) {
 
 		writeJSON(w, r, save)
 	case "update":
-		if !active {
-			httpError(w, r, fmt.Errorf("session out of date: not active"), http.StatusBadRequest)
-			return
-		}
-
 		var system defs.SystemSaveData
 		err = json.NewDecoder(r.Body).Decode(&system)
 		if err != nil {
@@ -532,36 +439,11 @@ func handleSystem(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		code, err := validateOrCreateIds(uuid, system)
+		err = db.Store.RunSaveTransaction(uuid, clientSessionId, func(tx *db.SaveTx) error {
+			return savedata.SaveSystem(tx, uuid, system)
+		})
 		if err != nil {
-			httpError(w, r, err, code)
-			return
-		}
-
-		oldSystem, err := savedata.GetSystem(db.Store, uuid)
-		if err != nil {
-			if !errors.Is(err, savedata.ErrSaveNotExist) {
-				httpError(w, r, fmt.Errorf("failed to retrieve playtime: %s", err), http.StatusInternalServerError)
-				return
-			}
-		} else {
-			err = validatePlaytime(system, oldSystem)
-			if err != nil {
-				httpError(w, r, err, http.StatusBadRequest)
-				return
-			}
-			if !defs.IsBeta {
-				err = validateSystemVersion(system, oldSystem)
-				if err != nil {
-					httpError(w, r, err, http.StatusBadRequest)
-					return
-				}
-			}
-		}
-
-		err = savedata.UpdateSystem(db.Store, uuid, system)
-		if err != nil {
-			httpError(w, r, fmt.Errorf("failed to put system data: %s", err), http.StatusInternalServerError)
+			httpError(w, r, err, updateAllErrorStatus(err))
 			return
 		}
 
@@ -573,7 +455,7 @@ func handleSystem(w http.ResponseWriter, r *http.Request) {
 
 		// not valid, send server state
 		if !active {
-			err := db.Store.UpdateActiveSession(uuid, r.URL.Query().Get("clientSessionId"))
+			err := db.Store.UpdateActiveSession(uuid, clientSessionId)
 			if err != nil {
 				httpError(w, r, fmt.Errorf("failed to update active session: %s", err), http.StatusBadRequest)
 				return
@@ -590,9 +472,16 @@ func handleSystem(w http.ResponseWriter, r *http.Request) {
 
 		writeJSON(w, r, response)
 	case "delete":
-		err := savedata.DeleteSystem(db.Store, uuid)
+		if !active {
+			httpError(w, r, db.ErrSessionSuperseded, http.StatusConflict)
+			return
+		}
+
+		err := db.Store.RunSaveTransaction(uuid, clientSessionId, func(tx *db.SaveTx) error {
+			return savedata.DeleteSystem(tx, uuid)
+		})
 		if err != nil {
-			httpError(w, r, err, http.StatusInternalServerError)
+			httpError(w, r, err, updateAllErrorStatus(err))
 			return
 		}
 

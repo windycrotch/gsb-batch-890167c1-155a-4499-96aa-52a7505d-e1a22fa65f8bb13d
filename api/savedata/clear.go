@@ -40,6 +40,10 @@ type ClearStore interface {
 }
 
 // /savedata/clear - mark session save data as cleared and delete
+//
+// Writes are applied through the supplied store. When the store is a
+// transaction handle, an error on any write aborts the whole clear so the
+// caller never observes a partially applied result.
 func Clear[T ClearStore](store T, uuid []byte, slot int, seed string, save defs.SessionSaveData) (ClearResponse, error) {
 	var response ClearResponse
 	err := store.UpdateAccountLastActivity(uuid)
@@ -60,25 +64,27 @@ func Clear[T ClearStore](store T, uuid []byte, slot int, seed string, save defs.
 		}
 
 		if save.Score >= 20000 {
-			store.SetAccountBanned(uuid, true)
+			if err := store.SetAccountBanned(uuid, true); err != nil {
+				return response, fmt.Errorf("failed to ban account: %w", err)
+			}
 		}
 
 		err = store.AddOrUpdateAccountDailyRun(uuid, save.Score, waveCompleted)
 		if err != nil {
-			log.Printf("failed to add or update daily run record: %s", err)
+			return response, fmt.Errorf("failed to add or update daily run record: %w", err)
 		}
 	}
 
 	if sessionCompleted {
 		response.Success, err = store.TryAddSeedCompletion(uuid, save.Seed, int(save.GameMode))
 		if err != nil {
-			log.Printf("failed to mark seed as completed: %s", err)
+			return response, fmt.Errorf("failed to mark seed as completed: %w", err)
 		}
 	}
 
 	err = store.DeleteSessionSaveData(uuid, slot)
 	if err != nil {
-		log.Printf("failed to delete session save data: %s", err)
+		return response, fmt.Errorf("failed to delete session save data: %w", err)
 	}
 
 	return response, nil

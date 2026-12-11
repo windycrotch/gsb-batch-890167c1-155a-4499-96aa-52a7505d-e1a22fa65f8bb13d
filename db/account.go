@@ -237,7 +237,11 @@ func (s *store) UpdateAccountPassword(uuid, key, salt []byte) error {
 }
 
 func (s *store) UpdateAccountLastActivity(uuid []byte) error {
-	_, err := handle.Exec("UPDATE accounts SET lastActivity = UTC_TIMESTAMP() WHERE uuid = ?", uuid)
+	return updateAccountLastActivity(handle, uuid)
+}
+
+func updateAccountLastActivity(exec execer, uuid []byte) error {
+	_, err := exec.Exec("UPDATE accounts SET lastActivity = UTC_TIMESTAMP() WHERE uuid = ?", uuid)
 	if err != nil {
 		return err
 	}
@@ -246,6 +250,10 @@ func (s *store) UpdateAccountLastActivity(uuid []byte) error {
 }
 
 func (s *store) UpdateAccountStats(uuid []byte, stats defs.GameStats, voucherCounts map[string]int) error {
+	return updateAccountStats(handle, uuid, stats, voucherCounts)
+}
+
+func updateAccountStats(exec execer, uuid []byte, stats defs.GameStats, voucherCounts map[string]int) error {
 	var columns = []string{"playTime", "battles", "classicSessionsPlayed", "sessionsWon", "highestEndlessWave", "highestLevel", "pokemonSeen", "pokemonDefeated", "pokemonCaught", "pokemonHatched", "eggsPulled", "regularVouchers", "plusVouchers", "premiumVouchers", "goldenVouchers"}
 
 	var statCols []string
@@ -314,7 +322,7 @@ func (s *store) UpdateAccountStats(uuid []byte, stats defs.GameStats, voucherCou
 		query += col + " = ?"
 	}
 
-	_, err := handle.Exec(query, statArgs...)
+	_, err := exec.Exec(query, statArgs...)
 	if err != nil {
 		return err
 	}
@@ -323,7 +331,11 @@ func (s *store) UpdateAccountStats(uuid []byte, stats defs.GameStats, voucherCou
 }
 
 func (s *store) SetAccountBanned(uuid []byte, banned bool) error {
-	_, err := handle.Exec("UPDATE accounts SET banned = ? WHERE uuid = ?", banned, uuid)
+	return setAccountBanned(handle, uuid, banned)
+}
+
+func setAccountBanned(exec execer, uuid []byte, banned bool) error {
+	_, err := exec.Exec("UPDATE accounts SET banned = ? WHERE uuid = ?", banned, uuid)
 	if err != nil {
 		return err
 	}

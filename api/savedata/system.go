@@ -21,12 +21,12 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"os"
 
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/pagefaultgames/rogueserver/defs"
 )
 
+// ErrSaveNotExist is returned when the requested save data does not exist.
 var ErrSaveNotExist = errors.New("save does not exist")
 
 type GetSystemStore interface {
@@ -38,7 +38,7 @@ func GetSystem[T GetSystemStore](store T, uuid []byte) (defs.SystemSaveData, err
 	var system defs.SystemSaveData
 	var err error
 
-	if os.Getenv("S3_SYSTEM_BUCKET_NAME") != "" { // use S3
+	if s3Enabled() { // use S3
 		system, err = store.GetSystemSaveFromS3(uuid)
 		var nokey *types.NoSuchKey
 		if errors.As(err, &nokey) {
@@ -60,13 +60,14 @@ func GetSystem[T GetSystemStore](store T, uuid []byte) (defs.SystemSaveData, err
 // Interface for database operations needed for updating system data.
 type UpdateSystemStore interface {
 	UpdateAccountStats(uuid []byte, stats defs.GameStats, voucherCounts map[string]int) error
-	StoreSystemSaveDataS3(uuid []byte, data defs.SystemSaveData) error
 	StoreSystemSaveData(uuid []byte, data defs.SystemSaveData) error
 }
 
+// UpdateSystem validates and stores system save data. When S3 system storage is
+// enabled, the save is written to S3, otherwise to the database.
 func UpdateSystem[T UpdateSystemStore](store T, uuid []byte, data defs.SystemSaveData) error {
 	if data.TrainerId == 0 && data.SecretId == 0 {
-		return fmt.Errorf("invalid system data")
+		return ErrInvalidSystemData
 	}
 
 	err := store.UpdateAccountStats(uuid, data.GameStats, data.VoucherCounts)
@@ -74,8 +75,8 @@ func UpdateSystem[T UpdateSystemStore](store T, uuid []byte, data defs.SystemSav
 		return fmt.Errorf("failed to update account stats: %s", err)
 	}
 
-	if os.Getenv("S3_SYSTEM_BUCKET_NAME") != "" { // use S3
-		err = store.StoreSystemSaveDataS3(uuid, data)
+	if s3Store, ok := any(store).(StoreSystemSaveStore); ok && s3Enabled() {
+		err = s3Store.StoreSystemSaveDataS3(uuid, data)
 	} else {
 		err = store.StoreSystemSaveData(uuid, data)
 	}
@@ -84,6 +85,12 @@ func UpdateSystem[T UpdateSystemStore](store T, uuid []byte, data defs.SystemSav
 	}
 
 	return nil
+}
+
+// StoreSystemSaveStore is implemented by stores that can write the system save
+// to S3.
+type StoreSystemSaveStore interface {
+	StoreSystemSaveDataS3(uuid []byte, data defs.SystemSaveData) error
 }
 
 type DeleteSystemStore interface {
