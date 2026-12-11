@@ -1,0 +1,35 @@
+version: "2"
+run:
+  modules-download-mode: readonly
+linters:
+  enable:
+    - misspell
+  settings:
+    errcheck:
+      check-type-assertions: true
+    govet:
+      enable-all: true
+  exclusions:
+    generated: lax
+    presets:
+      - comments
+      - common-false-positives
+      - legacy
+      - std-error-handling
+    rules:
+      - linters:
+          - errcheck
+        path: _test\.go
+    paths:
+      - third_party$
+      - builtin$
+      - examples$
+formatters:
+  enable:
+    - gofmt
+  exclusions:
+    generated: lax
+    paths:
+      - third_party$
+      - builtin$
+      - examples$
