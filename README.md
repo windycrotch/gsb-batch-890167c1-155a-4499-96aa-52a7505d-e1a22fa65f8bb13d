@@ -74,6 +74,9 @@ go build -o yt-dlp-restream .
 
 # Custom yt-dlp path
 ./yt-dlp-restream -ytdlp /usr/local/bin/yt-dlp
+
+# Allow at most 8 simultaneous streams
+./yt-dlp-restream -max-streams 8
 ```
 
 ### Stream Audio
@@ -96,6 +99,31 @@ curl http://localhost:8080/health
 |------|---------------------|---------|-------------|
 | `-port` | `PORT` | `8080` | Server port |
 | `-ytdlp` | `YTDLP_PATH` | `yt-dlp` | Path to yt-dlp binary |
+| `-ffmpeg` | `FFMPEG_PATH` | `ffmpeg` | Path to ffmpeg binary |
+| `-max-streams` | `MAX_CONCURRENT_STREAMS` | `4` | Maximum number of concurrent streaming sessions; `0` means unlimited |
+
+### Concurrency limit
+
+Each `/stream` request runs a pair of `yt-dlp` and `ffmpeg` processes, so the
+number of simultaneous sessions is bounded to keep resource usage
+predictable. When the limit is reached, new requests are rejected
+**immediately** with `503 Service Unavailable` (and a `Retry-After` header)
+— they never queue or start transcoding. The freed slot accepts the next
+request as soon as an existing stream ends or its client disconnects.
+
+### Process lifecycle
+
+Streaming sessions are tracked and cleaned up deterministically:
+
+- A client disconnect, an early `yt-dlp`/`ffmpeg` exit, and a server stop
+  signal all terminate the session's child processes. Reaping (kill + wait)
+  is bounded to 2 seconds and the cleanup is safe to trigger repeatedly.
+- On `SIGTERM`/`SIGINT` the server stops accepting new sessions first,
+  terminates all active sessions, then drains HTTP connections; the whole
+  shutdown completes within 5 seconds.
+- During shutdown `/health` returns `503 Service Unavailable` so load
+  balancers know no new sessions will be accepted; otherwise it returns
+  `200 OK` with body `ok`.
 
 ## API Endpoints
 
@@ -120,7 +148,8 @@ curl "http://localhost:8080/stream?url=https://www.youtube.com/watch?v=dQw4w9WgX
 Health check endpoint.
 
 **Response:**
-- `200 OK` with body `ok`
+- `200 OK` with body `ok` while the server accepts new sessions
+- `503 Service Unavailable` with body `shutting down` while stopping
 
 ## Supported Sites
 

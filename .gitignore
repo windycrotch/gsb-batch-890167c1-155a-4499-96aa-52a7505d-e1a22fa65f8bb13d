@@ -1,0 +1,8 @@
+# Compiled binaries
+/yt-dlp-restream
+/yt-dlp-restream.exe
+/yt-dlp-restream-*
+
+# Test/coverage artifacts
+*.out
+*.log

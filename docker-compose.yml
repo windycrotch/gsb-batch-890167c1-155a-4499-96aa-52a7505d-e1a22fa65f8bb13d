@@ -9,6 +9,8 @@ services:
       - "8080:8080"
     environment:
       - PORT=8080
+      # Maximum concurrent streaming sessions (0 = unlimited)
+      - MAX_CONCURRENT_STREAMS=4
     restart: unless-stopped
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:8080/health"]
