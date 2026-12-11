@@ -110,25 +110,85 @@ func execEnd(ctx context.Context, execution *StepExecution, err BatchError, reco
 		execution.FailError = NewBatchError(ErrCodeGeneral, "panic in step execution", recoverErr)
 		execution.EndTime = time.Now()
 	}
-	if err != nil && execution.StepStatus != status.FAILED && execution.StepStatus != status.UNKNOWN {
-		logger.Error(ctx, "step executing error, jobExecutionId:%v, stepName:%v, err:%v", execution.JobExecution.JobExecutionId, execution.StepName, err)
-		execution.StepStatus = status.FAILED
-		execution.FailError = err
-		execution.EndTime = time.Now()
+	if err != nil {
+		switch execution.StepStatus {
+		case status.STOPPED:
+			// A stop request converged the step to the restartable STOPPED
+			// terminal state. Never downgrade it to FAILED here.
+			if execution.FailError == nil {
+				execution.FailError = err
+			}
+			if execution.EndTime.IsZero() {
+				execution.EndTime = time.Now()
+			}
+		case status.FAILED, status.UNKNOWN, status.COMPLETED:
+			// The step body already decided the terminal status.
+		default:
+			logger.Error(ctx, "step executing error, jobExecutionId:%v, stepName:%v, err:%v", execution.JobExecution.JobExecutionId, execution.StepName, err)
+			execution.StepStatus = status.FAILED
+			execution.FailError = err
+			execution.EndTime = time.Now()
+		}
 	}
+	var saveErr BatchError
 	for i := 0; i < 3; i++ {
-		e := saveStepExecution(ctx, execution)
-		if e != nil && (e.Code() == ErrCodeDbFail || e.Code() == ErrCodeConcurrency) { //retry
-			logger.Error(ctx, "save step execution failed and retry for recoverable err, jobExecutionId:%v, stepName:%v, err:%v", execution.JobExecution.JobExecutionId, execution.StepName, e)
+		saveErr = saveStepExecution(ctx, execution)
+		if saveErr == nil {
+			break
+		}
+		if saveErr.Code() == ErrCodeDbFail || saveErr.Code() == ErrCodeConcurrency { //retry
+			logger.Error(ctx, "save step execution failed and retry for recoverable err, jobExecutionId:%v, stepName:%v, err:%v", execution.JobExecution.JobExecutionId, execution.StepName, saveErr)
 			continue
 		}
-		if e != nil {
-			err = e
-			logger.Error(ctx, "save step execution failed, jobExecutionId:%v, stepName:%v, StepExecution:%+v, err:%v", execution.JobExecution.JobExecutionId, execution.StepName, execution, e)
-		}
+		logger.Error(ctx, "save step execution failed, jobExecutionId:%v, stepName:%v, StepExecution:%+v, err:%v", execution.JobExecution.JobExecutionId, execution.StepName, execution, saveErr)
 		break
 	}
+	if saveErr != nil {
+		err = saveErr
+	}
 	return err
+}
+
+// stepCheckpointSnapshot captures the resumable progress of a chunk step before
+// a chunk is processed. If the chunk's transaction/checkpoint fails, restoring
+// the snapshot ensures the terminal execution record never advertises progress
+// whose data was rolled back.
+type stepCheckpointSnapshot struct {
+	executionContext *BatchContext
+	readCount        int64
+	writeCount       int64
+	filterCount      int64
+	commitCount      int64
+	readSkipCount    int64
+	writeSkipCount   int64
+	processSkipCount int64
+	rollbackCount    int64
+}
+
+func snapshotStepCheckpoint(execution *StepExecution) stepCheckpointSnapshot {
+	return stepCheckpointSnapshot{
+		executionContext: execution.StepExecutionContext.DeepCopy(),
+		readCount:        execution.ReadCount,
+		writeCount:       execution.WriteCount,
+		filterCount:      execution.FilterCount,
+		commitCount:      execution.CommitCount,
+		readSkipCount:    execution.ReadSkipCount,
+		writeSkipCount:   execution.WriteSkipCount,
+		processSkipCount: execution.ProcessSkipCount,
+		rollbackCount:    execution.RollbackCount,
+	}
+}
+
+func (s stepCheckpointSnapshot) restore(execution *StepExecution) {
+	execution.StepExecutionContext = s.executionContext
+	execution.ReadCount = s.readCount
+	execution.WriteCount = s.writeCount
+	execution.FilterCount = s.filterCount
+	execution.CommitCount = s.commitCount
+	execution.ReadSkipCount = s.readSkipCount
+	execution.WriteSkipCount = s.writeSkipCount
+	execution.ProcessSkipCount = s.processSkipCount
+	execution.RollbackCount = s.rollbackCount
 }
 
 func (step *simpleStep) addListener(listener StepListener) {
@@ -209,14 +269,25 @@ func (step *chunkStep) Exec(ctx context.Context, execution *StepExecution) (err 
 		return err
 	}
 	defer func() {
-		err = step.doCloseIfNecessary(execution)
-		if err != nil {
-			logger.Error(ctx, "close resource failed, jobExecutionId:%v, stepName:%v, err:%v", execution.JobExecution.JobExecutionId, execution.StepName, err)
+		if closeErr := step.doCloseIfNecessary(execution); closeErr != nil {
+			logger.Error(ctx, "close resource failed, jobExecutionId:%v, stepName:%v, err:%v", execution.JobExecution.JobExecutionId, execution.StepName, closeErr)
 		}
 	}()
+	run := jobRuns.getByInstance(execution.JobExecution.JobInstanceId)
 	input := newChunk()
 	output := newChunk()
+	var stopErr BatchError
 	for !input.end {
+		// Honor a stop request at a chunk boundary before starting the next
+		// chunk. Every previously committed chunk already has its checkpoint
+		// durably persisted, so restart resumes exactly at the commit point.
+		if stopObserved(ctx, execution.JobExecution, run) {
+			execution.StepStatus = status.STOPPED
+			execution.EndTime = time.Now()
+			stopErr = NewBatchError(ErrCodeStop, "the job is stopped")
+			break
+		}
+		snapshot := snapshotStepCheckpoint(execution)
 		tx, txErr := txManager.BeginTx()
 		if txErr != nil {
 			logger.Error(ctx, "start transaction err, jobExecutionId:%v, stepName:%v, err:%v", execution.JobExecution.JobExecutionId, execution.StepName, txErr)
@@ -226,55 +297,86 @@ func (step *chunkStep) Exec(ctx context.Context, execution *StepExecution) (err 
 		chunkContext := &ChunkContext{
 			StepExecution: execution,
 			Tx:            tx,
+			Ctx:           ctx,
 		}
 		err = step.doChunk(ctx, chunkContext, input, output)
 		if err != nil {
 			logger.Error(ctx, "doChunk err, jobExecutionId:%v, stepName:%v, err:%v", execution.JobExecution.JobExecutionId, execution.StepName, err)
-			txErr = txManager.Rollback(tx)
-			if txErr != nil {
+			if txErr = txManager.Rollback(tx); txErr != nil {
 				logger.Error(ctx, "rollback transaction err, jobExecutionId:%v, stepName:%v, err:%v", execution.JobExecution.JobExecutionId, execution.StepName, txErr)
 			}
+			snapshot.restore(execution)
+			break
+		}
+		if len(input.items) > 0 {
+			execution.ReadCount += int64(len(input.items))
+			execution.WriteCount += int64(len(output.items))
+			execution.FilterCount += int64(len(input.skipItems))
+			execution.CommitCount++
+		}
+		// Persist the execution record (counts + reader checkpoint + status)
+		// INSIDE the chunk transaction. The checkpoint therefore commits
+		// atomically with the chunk's writes: there is no window where data is
+		// committed but the resume point is not. A save failure rolls the whole
+		// chunk back and the step is never marked completed.
+		if saveErr := saveStepExecutionInTx(ctx, execution, tx); saveErr != nil {
+			logger.Error(ctx, "save step execution in chunk tx failed, jobExecutionId:%v, stepName:%v, execution:%+v, err:%v", execution.JobExecution.JobExecutionId, execution.StepName, execution, saveErr)
+			if txErr = txManager.Rollback(tx); txErr != nil {
+				logger.Error(ctx, "rollback transaction err after save failure, jobExecutionId:%v, stepName:%v, err:%v", execution.JobExecution.JobExecutionId, execution.StepName, txErr)
+			}
+			snapshot.restore(execution)
+			err = saveErr
 			break
 		}
 		txErr = txManager.Commit(tx)
 		if txErr != nil {
 			logger.Error(ctx, "commit transaction err, jobExecutionId:%v, stepName:%v, err:%v", execution.JobExecution.JobExecutionId, execution.StepName, txErr)
-			txErr2 := txManager.Rollback(tx)
-			if txErr2 != nil {
-				logger.Error(ctx, "rollback transaction err, jobExecutionId:%v, stepName:%v, err:%v", execution.JobExecution.JobExecutionId, execution.StepName, txErr)
+			if rbErr := txManager.Rollback(tx); rbErr != nil {
+				logger.Error(ctx, "rollback transaction err, jobExecutionId:%v, stepName:%v, err:%v", execution.JobExecution.JobExecutionId, execution.StepName, rbErr)
 			}
+			snapshot.restore(execution)
 			execution.RollbackCount++
 			err = txErr
-			e := saveStepExecution(ctx, execution)
-			if e != nil {
-				err = e
-				logger.Error(ctx, "save step execution failed, jobExecutionId:%v, stepName:%v, execution:%+v, err:%v", execution.JobExecution.JobExecutionId, execution.StepName, execution, e)
+			if saveErr := saveStepExecution(ctx, execution); saveErr != nil {
+				err = saveErr
+				logger.Error(ctx, "save step execution failed after commit failure, jobExecutionId:%v, stepName:%v, err:%v", execution.JobExecution.JobExecutionId, execution.StepName, saveErr)
 			}
 			break
-		} else if len(input.items) > 0 {
-			execution.ReadCount += int64(len(input.items))
-			execution.WriteCount += int64(len(output.items))
-			execution.FilterCount += int64(len(input.skipItems))
-			execution.CommitCount++
-			e := saveStepExecution(ctx, execution)
-			if e != nil {
-				err = e
-				logger.Error(ctx, "save step execution failed, jobExecutionId:%v, stepName:%v, err:%v", execution.JobExecution.JobExecutionId, execution.StepName, e)
-				break
+		}
+		// The chunk data and its resume checkpoint are now durable together.
+		// If a stop arrived while the chunk was in flight, stop at this
+		// boundary; the committed chunk is not re-run on restart.
+		if stopObserved(ctx, execution.JobExecution, run) {
+			execution.StepStatus = status.STOPPED
+			execution.EndTime = time.Now()
+			if saveErr := saveStepExecution(ctx, execution); saveErr != nil {
+				logger.Warn(ctx, "persist STOPPED step status failed, jobExecutionId:%v, stepName:%v, err:%v", execution.JobExecution.JobExecutionId, execution.StepName, saveErr)
 			}
+			stopErr = NewBatchError(ErrCodeStop, "the job is stopped")
+			break
 		}
 	}
-	execution.finish(err)
+	if stopErr != nil {
+		err = stopErr
+		execution.StepStatus = status.STOPPED
+		if execution.EndTime.IsZero() {
+			execution.EndTime = time.Now()
+		}
+	} else if err != nil {
+		execution.finish(err)
+	} else {
+		execution.finish(nil)
+	}
 	for _, listener := range step.listeners {
 		err = listener.AfterStep(execution)
-		if err != nil && execution.StepStatus != status.FAILED {
+		if err != nil && execution.StepStatus != status.FAILED && execution.StepStatus != status.STOPPED {
 			logger.Error(ctx, "step listener executing error, jobExecutionId:%v, stepName:%v, listener:%v, err:%v", execution.JobExecution.JobExecutionId, execution.StepName, reflect.TypeOf(listener).String(), err)
 			execution.finish(err)
 			break
 		}
 	}
 	logger.Info(ctx, "step execute finish, jobExecutionId:%v, stepName:%v, stepStatus:%v", execution.JobExecution.JobExecutionId, execution.StepName, execution.StepStatus)
-	return nil
+	return err
 }
 
 func (step *chunkStep) doOpenIfNecessary(execution *StepExecution) BatchError {

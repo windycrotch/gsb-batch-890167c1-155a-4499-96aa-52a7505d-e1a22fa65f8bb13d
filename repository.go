@@ -74,7 +74,7 @@ type batchStepContext struct {
 	LastUpdated   time.Time
 }
 
-//load or save job instance by name & parameters
+// load or save job instance by name & parameters
 func findJobInstance(jobName string, params map[string]interface{}) (*batchJobInstance, BatchError) {
 	str, err := util.JsonString(params)
 	if err != nil {
@@ -139,7 +139,7 @@ func createJobInstance(jobName string, jobParams map[string]interface{}) (*batch
 	return jobInstance, nil
 }
 
-//load or save job executions by instance
+// load or save job executions by instance
 func findLastJobExecutionByInstance(jobInstance *batchJobInstance) (*JobExecution, BatchError) {
 	rows, err := db.Query("SELECT JOB_EXECUTION_ID, JOB_INSTANCE_ID, JOB_NAME, CREATE_TIME, START_TIME, END_TIME, STATUS, EXIT_CODE, EXIT_MESSAGE, LAST_UPDATED, VERSION FROM BATCH_JOB_EXECUTION WHERE JOB_INSTANCE_ID=? ORDER BY JOB_EXECUTION_ID DESC", jobInstance.JobInstanceId)
 	if err != nil {
@@ -156,7 +156,7 @@ func findLastJobExecutionByInstance(jobInstance *batchJobInstance) (*JobExecutio
 		}
 		jobExecution := &JobExecution{
 			JobExecutionId: execution.JobExecutionId,
-			JobInstanceId:  execution.JobExecutionId,
+			JobInstanceId:  execution.JobInstanceId,
 			JobName:        execution.JobName,
 			JobParams:      jobParams,
 			JobStatus:      status.BatchStatus(execution.Status),
@@ -183,10 +183,12 @@ func findJobExecution(jobExecutionId int64) (*JobExecution, BatchError) {
 		if err != nil {
 			return nil, NewBatchError(ErrCodeDbFail, "read job executions failed", err)
 		}
+		jobParams, _ := parseJobParams(findJobInstanceParams(execution.JobInstanceId))
 		jobExecution := &JobExecution{
 			JobExecutionId: execution.JobExecutionId,
-			JobInstanceId:  execution.JobExecutionId,
+			JobInstanceId:  execution.JobInstanceId,
 			JobName:        execution.JobName,
+			JobParams:      jobParams,
 			JobStatus:      status.BatchStatus(execution.Status),
 			CreateTime:     execution.CreateTime,
 			StartTime:      execution.StartTime,
@@ -196,6 +198,83 @@ func findJobExecution(jobExecutionId int64) (*JobExecution, BatchError) {
 		return jobExecution, nil
 	}
 	return nil, nil
+}
+
+// findJobInstanceParams loads the serialized params of a job instance. It is
+// best-effort: callers only need params for restart reconstruction.
+func findJobInstanceParams(jobInstanceId int64) string {
+	var params string
+	err := db.QueryRow("SELECT JOB_PARAMS FROM BATCH_JOB_INSTANCE WHERE JOB_INSTANCE_ID=?", jobInstanceId).Scan(&params)
+	if err != nil {
+		return ""
+	}
+	return params
+}
+
+// jobStopRequested reports whether the persisted job execution is in STOPPING.
+// It is the durable fallback for stop signaling across goroutines/processes.
+func jobStopRequested(jobExecutionId int64) (bool, BatchError) {
+	var jobStatus string
+	err := db.QueryRow("SELECT STATUS FROM BATCH_JOB_EXECUTION WHERE JOB_EXECUTION_ID=?", jobExecutionId).Scan(&jobStatus)
+	if err != nil {
+		if err == sql.ErrNoRows {
+			return false, nil
+		}
+		return false, NewBatchError(ErrCodeDbFail, "query job execution status failed, jobExecutionId:%v", jobExecutionId, err)
+	}
+	return status.BatchStatus(jobStatus) == status.STOPPING, nil
+}
+
+// requestJobStop atomically transitions an active (STARTING/STARTED) job
+// execution to STOPPING without relying on the in-memory optimistic version,
+// so a concurrent runner save cannot make the stop request lost.
+//
+// It returns the status observed before the request and transitioned=true when
+// this call performed the active -> STOPPING transition. When the row is
+// already STOPPING the result is (STOPPING, false); when it is terminal the
+// terminal status is returned with (terminal, false).
+func requestJobStop(jobExecutionId int64) (current status.BatchStatus, transitioned bool, be BatchError) {
+	var storedStatus string
+	var version int64
+	err := db.QueryRow("SELECT STATUS, VERSION FROM BATCH_JOB_EXECUTION WHERE JOB_EXECUTION_ID=?", jobExecutionId).Scan(&storedStatus, &version)
+	if err != nil {
+		if err == sql.ErrNoRows {
+			return "", false, nil
+		}
+		return "", false, NewBatchError(ErrCodeDbFail, "query job execution for stop failed, jobExecutionId:%v", jobExecutionId, err)
+	}
+	current = status.BatchStatus(storedStatus)
+	if current != status.STARTING && current != status.STARTED {
+		return current, false, nil
+	}
+	now := time.Now()
+	res, err := db.Exec("UPDATE BATCH_JOB_EXECUTION SET STATUS=?, EXIT_CODE=?, LAST_UPDATED=? WHERE JOB_EXECUTION_ID=? AND STATUS IN (?, ?)",
+		string(status.STOPPING), string(status.STOPPING), now, jobExecutionId, string(status.STARTING), string(status.STARTED))
+	if err != nil {
+		return current, false, NewBatchError(ErrCodeDbFail, "persist job stop request failed, jobExecutionId:%v", jobExecutionId, err)
+	}
+	rowsAffected, _ := res.RowsAffected()
+	return current, rowsAffected > 0, nil
+}
+
+// saveJobExecutionTerminal persists the final job status using the primary
+// key only. The Stop request may have advanced the row version out-of-band, so
+// an optimistic version predicate would race and leave the job stuck in
+// STOPPING; the runner is the sole writer of its own terminal status.
+func saveJobExecutionTerminal(execution *JobExecution) BatchError {
+	if execution.JobExecutionId == 0 {
+		return saveJobExecution(execution)
+	}
+	failMsg := ""
+	if execution.FailError != nil {
+		failMsg = execution.FailError.StackTrace()
+	}
+	_, err := db.Exec("UPDATE BATCH_JOB_EXECUTION SET STATUS=?, START_TIME=?, END_TIME=?, EXIT_CODE=?, EXIT_MESSAGE=?, LAST_UPDATED=? WHERE JOB_EXECUTION_ID=?",
+		execution.JobStatus, execution.StartTime, execution.EndTime, string(execution.JobStatus), failMsg, time.Now(), execution.JobExecutionId)
+	if err != nil {
+		return NewBatchError(ErrCodeDbFail, "save terminal job execution failed", err)
+	}
+	return nil
 }
 
 func saveJobExecution(execution *JobExecution) BatchError {
@@ -268,7 +347,7 @@ func findStepExecutionsByJobExecution(jobExecutionId int64) ([]*StepExecution, B
 	return results, nil
 }
 
-//find step execution by job_execution and step name
+// find step execution by job_execution and step name
 func findStepExecutionsByName(jobExecutionId int64, stepName string) (*StepExecution, BatchError) {
 	rows, err := db.Query("SELECT STEP_EXECUTION_ID, STEP_NAME, JOB_EXECUTION_ID, JOB_INSTANCE_ID, JOB_NAME, CREATE_TIME, START_TIME, END_TIME, STATUS, COMMIT_COUNT, READ_COUNT, FILTER_COUNT, WRITE_COUNT, READ_SKIP_COUNT, WRITE_SKIP_COUNT, PROCESS_SKIP_COUNT, ROLLBACK_COUNT, EXECUTION_CONTEXT, EXIT_CODE, EXIT_MESSAGE, LAST_UPDATED, VERSION FROM BATCH_STEP_EXECUTION WHERE JOB_EXECUTION_ID=? AND STEP_NAME=? ORDER BY STEP_EXECUTION_ID DESC", jobExecutionId, stepName)
 	if err != nil {
@@ -283,7 +362,7 @@ func findStepExecutionsByName(jobExecutionId int64, stepName string) (*StepExecu
 	return nil, nil
 }
 
-//find last step execution by job instance and step name
+// find last step execution by job instance and step name
 func findLastStepExecution(jobInstanceId int64, stepName string) (*StepExecution, BatchError) {
 	rows, err := db.Query("SELECT STEP_EXECUTION_ID, STEP_NAME, JOB_EXECUTION_ID, JOB_INSTANCE_ID, JOB_NAME, CREATE_TIME, START_TIME, END_TIME, STATUS, COMMIT_COUNT, READ_COUNT, FILTER_COUNT, WRITE_COUNT, READ_SKIP_COUNT, WRITE_SKIP_COUNT, PROCESS_SKIP_COUNT, ROLLBACK_COUNT, EXECUTION_CONTEXT, EXIT_CODE, EXIT_MESSAGE, LAST_UPDATED, VERSION FROM BATCH_STEP_EXECUTION WHERE JOB_INSTANCE_ID=? AND STEP_NAME=? ORDER BY CREATE_TIME DESC", jobInstanceId, stepName)
 	if err != nil {
@@ -298,7 +377,7 @@ func findLastStepExecution(jobInstanceId int64, stepName string) (*StepExecution
 	return nil, nil
 }
 
-//find last step execution by job instance and step name
+// find last step execution by job instance and step name
 func findLastCompleteStepExecution(jobInstanceId int64, stepName string) (*StepExecution, BatchError) {
 	rows, err := db.Query("SELECT STEP_EXECUTION_ID, STEP_NAME, JOB_EXECUTION_ID, JOB_INSTANCE_ID, JOB_NAME, CREATE_TIME, START_TIME, END_TIME, STATUS, COMMIT_COUNT, READ_COUNT, FILTER_COUNT, WRITE_COUNT, READ_SKIP_COUNT, WRITE_SKIP_COUNT, PROCESS_SKIP_COUNT, ROLLBACK_COUNT, EXECUTION_CONTEXT, EXIT_CODE, EXIT_MESSAGE, LAST_UPDATED, VERSION FROM BATCH_STEP_EXECUTION WHERE JOB_INSTANCE_ID=? AND STEP_NAME=? AND STATUS=? ORDER BY CREATE_TIME DESC", jobInstanceId, stepName, status.COMPLETED)
 	if err != nil {
@@ -361,7 +440,45 @@ func extractStepExecution(rows *sql.Rows) (*StepExecution, BatchError) {
 	return stepExecution, nil
 }
 
+// sqlExecer is the common subset of *sql.DB and *sql.Tx used to persist
+// execution records. Passing the chunk transaction makes the per-chunk
+// checkpoint commit atomically with the chunk's own writes.
+type sqlExecer interface {
+	Exec(query string, args ...interface{}) (sql.Result, error)
+	Query(query string, args ...interface{}) (*sql.Rows, error)
+}
+
+// stepSaveFaultHook is a test-only injection seam that simulates execution
+// record persistence failures. It is nil in production and must not change
+// normal behavior. When it returns a BatchError the save is aborted and the
+// caller must not mark the step completed.
+var stepSaveFaultHook func(execution *StepExecution, inTx bool) BatchError
+
 func saveStepExecution(ctx context.Context, execution *StepExecution) BatchError {
+	return saveStepExecutionWith(ctx, execution, db, false)
+}
+
+// saveStepExecutionInTx persists a step execution through the chunk
+// transaction. When the configured TransactionManager does not expose a
+// *sql.Tx, persistence falls back to the global database (legacy behavior).
+func saveStepExecutionInTx(ctx context.Context, execution *StepExecution, tx interface{}) BatchError {
+	sqlTx, ok := tx.(*sql.Tx)
+	if !ok || sqlTx == nil {
+		return saveStepExecution(ctx, execution)
+	}
+	return saveStepExecutionWith(ctx, execution, sqlTx, true)
+}
+
+func saveStepExecutionWith(ctx context.Context, execution *StepExecution, exec sqlExecer, inTx bool) BatchError {
+	if stepSaveFaultHook != nil {
+		if hookErr := stepSaveFaultHook(execution, inTx); hookErr != nil {
+			logger.Error(ctx, "step save fault injected, jobExecutionId:%v, stepName:%v, inTx:%v, err:%v", execution.JobExecution.JobExecutionId, execution.StepName, inTx, hookErr)
+			return hookErr
+		}
+	}
+	if execution.JobExecution == nil {
+		return NewBatchError(ErrCodeGeneral, "step execution:%v has no associated job execution", execution.StepName)
+	}
 	buff := bytes.NewBufferString("")
 	args := make([]interface{}, 0)
 	//1. save step context
@@ -373,7 +490,7 @@ func saveStepExecution(ctx context.Context, execution *StepExecution) BatchError
 			StepContext:   &stepCtxJson,
 			CreateTime:    execution.CreateTime,
 		}
-		if err := saveStepContexts(stepContext); err != nil {
+		if err := saveStepContextsWith(exec, stepContext); err != nil {
 			return err
 		}
 		execution.StepContextId = stepContext.StepContextId
@@ -392,7 +509,7 @@ func saveStepExecution(ctx context.Context, execution *StepExecution) BatchError
 		}
 		args = append(args, execution.StepName, execution.JobExecution.JobExecutionId, execution.JobExecution.JobInstanceId, execution.JobExecution.JobName, execution.CreateTime, execution.StepStatus, execution.CommitCount, execution.ReadCount, execution.FilterCount, execution.WriteCount, execution.ReadSkipCount, execution.WriteSkipCount, execution.ProcessSkipCount, execution.RollbackCount, executionCtxJson, execution.StepContextId, execution.StepStatus, failMsg, time.Now(), 1)
 
-		res, err := db.Exec(buff.String(), args...)
+		res, err := exec.Exec(buff.String(), args...)
 		if err != nil {
 			return NewBatchError(ErrCodeDbFail, "save step execution to db failed", err)
 		}
@@ -411,7 +528,7 @@ func saveStepExecution(ctx context.Context, execution *StepExecution) BatchError
 		}
 		args = append(args, execution.StepStatus, execution.CommitCount, execution.ReadCount, execution.FilterCount, execution.WriteCount, execution.ReadSkipCount, execution.WriteSkipCount, execution.ProcessSkipCount, execution.RollbackCount, executionCtxStr, execution.StepContextId, execution.StepStatus, failMsg, execution.StartTime, execution.EndTime, time.Now(), execution.Version+1, execution.StepExecutionId, execution.Version)
 
-		res, err := db.Exec(buff.String(), args...)
+		res, err := exec.Exec(buff.String(), args...)
 		if err != nil {
 			return NewBatchError(ErrCodeDbFail, "update step execution failed", err)
 		}
@@ -420,29 +537,6 @@ func saveStepExecution(ctx context.Context, execution *StepExecution) BatchError
 			return NewBatchError(ErrCodeConcurrency, "no step execution in db was updated, step_execution_id:%v version:%v", execution.StepExecutionId, execution.Version)
 		}
 		execution.Version += 1
-	}
-	//3. check job status
-	stopping, err := checkJobStopping(execution.JobExecution)
-	if err != nil {
-		return err
-	}
-	if stopping && execution.StepStatus != status.STOPPED {
-		if execution.StepStatus == status.STARTING || execution.StepStatus == status.STARTED {
-			oldStatus := execution.StepStatus
-			execution.StepStatus = status.STOPPED
-			execution.EndTime = time.Now()
-			err = updateStepStatus(execution)
-			i := 0
-			for err != nil && i < 3 {
-				err = updateStepStatus(execution)
-				logger.Warn(ctx, "update step status to STOPPED failed for %d times, step:%v, err:%v", i, execution.StepName, err)
-			}
-			if err != nil {
-				execution.StepStatus = oldStatus
-				logger.Error(ctx, "update step status to STOPPED failed, step:%v, err:%v", execution.StepName, err)
-			}
-		}
-		return NewBatchError(ErrCodeStop, "the job is stopped")
 	}
 	return nil
 }
@@ -467,7 +561,7 @@ func updateStepStatus(execution *StepExecution) BatchError {
 
 //load or save step executions by instance
 
-//load or save step context
+// load or save step context
 func findStepContext(jobInstanceId int64, stepName string) (*batchStepContext, BatchError) {
 	rows, err := db.Query("SELECT STEP_CONTEXT_ID, JOB_INSTANCE_ID, STEP_NAME, STEP_CONTEXT, CREATE_TIME FROM BATCH_STEP_CONTEXT WHERE JOB_INSTANCE_ID=? AND STEP_NAME=?", jobInstanceId, stepName)
 	if err != nil {
@@ -487,13 +581,17 @@ func findStepContext(jobInstanceId int64, stepName string) (*batchStepContext, B
 }
 
 func saveStepContexts(stepCtx *batchStepContext) BatchError {
-	buff := bytes.NewBufferString("")
-	args := make([]interface{}, 0)
+	return saveStepContextsWith(db, stepCtx)
+}
+
+func saveStepContextsWith(exec sqlExecer, stepCtx *batchStepContext) BatchError {
 	if stepCtx.StepContextId == 0 {
+		buff := bytes.NewBufferString("")
+		args := make([]interface{}, 0)
 		buff.WriteString("INSERT INTO BATCH_STEP_CONTEXT(JOB_INSTANCE_ID, STEP_NAME, STEP_CONTEXT, CREATE_TIME) VALUES")
 		buff.WriteString("(?, ?, ?, ?)")
 		args = append(args, stepCtx.JobInstanceId, stepCtx.StepName, stepCtx.StepContext, stepCtx.CreateTime)
-		res, err := db.Exec(buff.String(), args...)
+		res, err := exec.Exec(buff.String(), args...)
 		if err != nil {
 			return NewBatchError(ErrCodeDbFail, "save step context to db failed", err)
 		}
@@ -501,8 +599,6 @@ func saveStepContexts(stepCtx *batchStepContext) BatchError {
 		if er == nil {
 			stepCtx.StepContextId = id
 		}
-		buff.Reset()
-		args = args[0:0]
 	}
 	return nil
 }

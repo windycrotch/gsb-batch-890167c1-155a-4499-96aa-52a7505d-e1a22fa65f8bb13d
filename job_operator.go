@@ -8,6 +8,7 @@ import (
 	"github.com/pkg/errors"
 	"time"
 )
+
 // Global registry to store all registered jobs
 var jobRegistry = make(map[string]Job)
 
@@ -62,21 +63,35 @@ func doStart(ctx context.Context, jobName string, params string, async bool) (in
 			logger.Error(ctx, "find last JobExecution error, jobName:%v, jobInstanceId:%v, err:%v", jobName, jobInstance.JobInstanceId, err)
 			return -1, err
 		}
+		// Acquire the per-instance advancement lease BEFORE creating the new
+		// execution row. This is the deterministic gate that guarantees at most
+		// one runner advances a job instance in this process, including when
+		// Stop and Restart are invoked concurrently.
+		run, acquired := jobRuns.acquireForStart(jobInstance.JobInstanceId, ctx)
+		if !acquired {
+			logger.Error(ctx, "job instance already has an execution in progress, jobName:%v, jobInstanceId:%v, activeExecutionId:%v", jobName, jobInstance.JobInstanceId, run.jobExecutionId)
+			return -1, NewBatchError(ErrCodeJobRunning, "job instance:%v (jobName:%v) already has an execution in progress, activeJobExecutionId:%v", jobInstance.JobInstanceId, jobName, run.jobExecutionId)
+		}
 		if jobExecution != nil {
 			lastExecution := jobExecution
 			jobStatus := lastExecution.JobStatus
 			if jobStatus == status.STARTING || jobStatus == status.STARTED || jobStatus == status.STOPPING || jobStatus == status.UNKNOWN {
+				// Cross-process / crash-recovery gate. The in-process lease is
+				// the primary concurrency gate; this also catches stale rows.
+				jobRuns.release(run)
 				logger.Error(ctx, "the job is in executing or exit from last execution abnormally, can not restart, jobName:%v, status:%v", jobName, jobStatus)
-				return -1, errors.Errorf("the job is in executing or exit from last execution abnormally, can not restart, jobName:%v, status:%v", jobName, jobStatus)
+				return -1, NewBatchError(ErrCodeJobRunning, "the job is in executing or stop is not converged yet, can not restart, jobName:%v, status:%v", jobName, jobStatus)
 			}
 			//find step executions & check step execution status
 			stepExecutions, err := findStepExecutionsByJobExecution(lastExecution.JobExecutionId)
 			if err != nil {
+				jobRuns.release(run)
 				logger.Error(ctx, "find last StepExecution error, jobName:%v, jobExecutionId:%v, err:%v", jobName, lastExecution.JobExecutionId, err)
 				return -1, err
 			}
 			for _, stepExecution := range stepExecutions {
 				if stepExecution.StepStatus == status.UNKNOWN {
+					jobRuns.release(run)
 					logger.Error(ctx, "can not restart a job that has step with unknown status, job:%v step:%v", jobName, stepExecution.StepName)
 					return -1, errors.Errorf("can not restart a job that has step with unknown status, job:%v step:%v", jobName, stepExecution.StepName)
 				}
@@ -94,11 +109,14 @@ func doStart(ctx context.Context, jobName string, params string, async bool) (in
 		}
 		err = saveJobExecution(execution)
 		if err != nil {
+			jobRuns.release(run)
 			logger.Error(ctx, "save job execution failed, jobName:%v, JobExecution:%+v, err:%v", jobName, execution, err)
 			return -1, err
 		}
-		future := jobPool.Submit(ctx, func() (interface{}, error) {
-			er := job.Start(ctx, execution)
+		run.bindExecution(execution.JobExecutionId)
+		future := jobPool.Submit(run.ctx, func() (interface{}, error) {
+			defer jobRuns.release(run)
+			er := job.Start(run.ctx, execution)
 			return nil, er
 		})
 		logger.Info(ctx, "job started, jobName:%v, jobExecutionId:%v", jobName, execution.JobExecutionId)
@@ -131,38 +149,41 @@ func parseJobParams(params string) (map[string]interface{}, error) {
 }
 
 // Stop terminates a running job identified by either job name or execution ID.
-// Returns an error if the job cannot be stopped or doesn't exist.
+//
+// Stop is a request: it atomically persists STOPPING, cancels the in-process
+// runner and returns once the request is accepted. The running step converges
+// to the STOPPED terminal state at its next chunk/step boundary. Repeated stop
+// requests and stops of already terminal executions return a recognizable
+// BatchError code (ErrCodeStopInProgress / ErrCodeJobNotRunning) and never
+// change the terminal state.
 func Stop(ctx context.Context, jobId interface{}) error {
 	switch id := jobId.(type) {
 	case string:
-		if job, ok := jobRegistry[id]; ok {
-			//find executions by jobName, then stop
-			jobInstance, err := findLastJobInstanceByName(job.Name())
-			if err != nil {
-				logger.Error(ctx, "find last JobInstance error, jobName:%v, err:%v", job.Name(), err)
-				return err
-			}
-			if jobInstance != nil {
-				execution, err := findLastJobExecutionByInstance(jobInstance)
-				if err != nil {
-					logger.Error(ctx, "find last JobExecution error, jobName:%v, jobInstanceId:%v, err:%v", job.Name(), jobInstance.JobInstanceId, err)
-					return err
-				}
-				if execution != nil && execution.JobStatus == status.STARTING || execution.JobStatus == status.STARTED {
-					logger.Info(ctx, "job will be stopped, jobName:%v, jobExecutionId:%v", job.Name(), execution.JobExecutionId)
-					return job.Stop(ctx, execution)
-				} else {
-					logger.Error(ctx, "there is no running job instance with name:%v to stop", id)
-					return errors.Errorf("there is no running job instance with name:%v to stop", id)
-				}
-			} else {
-				logger.Error(ctx, "there is no running job instance with name:%v to stop", id)
-				return errors.Errorf("there is no running job instance with name:%v to stop", id)
-			}
-		} else {
+		job, ok := jobRegistry[id]
+		if !ok {
 			logger.Error(ctx, "can not find job with name:%v", id)
-			return errors.Errorf("can not find job with name:%v", id)
+			return NewBatchError(ErrCodeGeneral, "can not find job with name:%v", id)
 		}
+		jobInstance, err := findLastJobInstanceByName(job.Name())
+		if err != nil {
+			logger.Error(ctx, "find last JobInstance error, jobName:%v, err:%v", job.Name(), err)
+			return err
+		}
+		if jobInstance == nil {
+			logger.Error(ctx, "there is no job instance with name:%v to stop", id)
+			return NewBatchError(ErrCodeJobNotRunning, "there is no job instance with name:%v to stop", id)
+		}
+		execution, err := findLastJobExecutionByInstance(jobInstance)
+		if err != nil {
+			logger.Error(ctx, "find last JobExecution error, jobName:%v, jobInstanceId:%v, err:%v", job.Name(), jobInstance.JobInstanceId, err)
+			return err
+		}
+		if execution == nil {
+			logger.Error(ctx, "there is no job execution for instance:%v with name:%v to stop", jobInstance.JobInstanceId, id)
+			return NewBatchError(ErrCodeJobNotRunning, "there is no job execution with name:%v to stop", id)
+		}
+		logger.Info(ctx, "job stop requested, jobName:%v, jobExecutionId:%v, status:%v", job.Name(), execution.JobExecutionId, execution.JobStatus)
+		return job.Stop(ctx, execution)
 	case int64:
 		//find executions by execution id, if found then stop
 		execution, err := findJobExecution(id)
@@ -172,17 +193,17 @@ func Stop(ctx context.Context, jobId interface{}) error {
 		}
 		if execution == nil {
 			logger.Error(ctx, "can not find job execution with execution id:%v", id)
-			return errors.Errorf("can not find job execution with execution id:%v", id)
+			return NewBatchError(ErrCodeJobNotRunning, "can not find job execution with execution id:%v", id)
 		}
 		if job, ok := jobRegistry[execution.JobName]; ok {
 			return job.Stop(ctx, execution)
-		} else {
-			logger.Error(ctx, "can not find job with name:%v", execution.JobName)
-			return errors.Errorf("can not find job with name:%v", execution.JobName)
 		}
+		logger.Error(ctx, "can not find job with name:%v", execution.JobName)
+		return NewBatchError(ErrCodeGeneral, "can not find job with name:%v", execution.JobName)
+	default:
 	}
 	logger.Error(ctx, "job identifier:%v is either job name or job execution id", jobId)
-	return errors.Errorf("job identifier:%v is either job name or job execution id", jobId)
+	return NewBatchError(ErrCodeGeneral, "job identifier:%v is either job name or job execution id", jobId)
 }
 
 // Restart reinitializes a previously executed job identified by job name or execution ID.

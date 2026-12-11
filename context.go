@@ -1,6 +1,7 @@
 package gobatch
 
 import (
+	"context"
 	"encoding/json"
 	"github.com/pkg/errors"
 )
@@ -9,12 +10,12 @@ type batchContext struct {
 	kvs map[string]interface{}
 }
 
-//BatchContext contains properties during a job or step execution
+// BatchContext contains properties during a job or step execution
 type BatchContext struct {
 	ctx batchContext
 }
 
-//NewBatchContext new instance
+// NewBatchContext new instance
 func NewBatchContext() *BatchContext {
 	c := &BatchContext{
 		ctx: batchContext{
@@ -168,5 +169,9 @@ func (ctx *BatchContext) UnmarshalJSON(b []byte) error {
 type ChunkContext struct {
 	StepExecution *StepExecution
 	Tx            interface{}
-	End           bool
+	// Ctx is the execution context of the running job. It is cancelled when a
+	// stop request is accepted, allowing cooperative readers/writers/chunk
+	// listeners to bound their work.
+	Ctx context.Context
+	End bool
 }

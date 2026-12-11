@@ -1,6 +1,6 @@
 package status
 
-//BatchStatus status of job or step execution
+// BatchStatus status of job or step execution
 type BatchStatus string
 
 const (
@@ -43,5 +43,27 @@ func (s BatchStatus) And(other BatchStatus) BatchStatus {
 		return other
 	} else {
 		return s
+	}
+}
+
+// IsTerminal reports whether the status is a final, restartable-or-finished
+// state for a job or step execution.
+func IsTerminal(s BatchStatus) bool {
+	switch s {
+	case STOPPED, COMPLETED, FAILED:
+		return true
+	default:
+		return false
+	}
+}
+
+// IsActive reports whether the status represents an execution that may still
+// be advancing (including the stopping convergence window).
+func IsActive(s BatchStatus) bool {
+	switch s {
+	case STARTING, STARTED, STOPPING:
+		return true
+	default:
+		return false
 	}
 }
