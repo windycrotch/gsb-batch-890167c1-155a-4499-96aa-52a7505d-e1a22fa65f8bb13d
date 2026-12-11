@@ -28,7 +28,6 @@ import (
 	"github.com/netboxlabs/diode/diode-server/graph"
 	"github.com/netboxlabs/diode/diode-server/netboxdiodeplugin"
 	"github.com/netboxlabs/diode/diode-server/reconciler/ops"
-	"github.com/netboxlabs/diode/diode-server/sentry"
 	"github.com/netboxlabs/diode/diode-server/telemetry"
 )
 
@@ -44,6 +43,10 @@ const (
 
 	// RedisConsumerGroupExistsErrMsg is the error message returned by the redis client when the consumer group already exists
 	RedisConsumerGroupExistsErrMsg = "BUSYGROUP Consumer Group name already exists"
+
+	// ingestStreamReadCount is the maximum number of new entries pulled per
+	// XREADGROUP call (one batch).
+	ingestStreamReadCount int64 = 100
 )
 
 // RedisClient is an interface that represents the methods used from redis.Client
@@ -54,10 +57,18 @@ type RedisClient interface {
 	XReadGroup(ctx context.Context, a *redis.XReadGroupArgs) *redis.XStreamSliceCmd
 	XAck(ctx context.Context, stream, group string, ids ...string) *redis.IntCmd
 	XDel(ctx context.Context, stream string, ids ...string) *redis.IntCmd
+	XAutoClaim(ctx context.Context, a *redis.XAutoClaimArgs) *redis.XAutoClaimCmd
+	XClaim(ctx context.Context, a *redis.XClaimArgs) *redis.XMessageSliceCmd
+	HSet(ctx context.Context, key string, values ...interface{}) *redis.IntCmd
+	HGet(ctx context.Context, key, field string) *redis.StringCmd
+	HKeys(ctx context.Context, key string) *redis.StringSliceCmd
+	HDel(ctx context.Context, key string, fields ...string) *redis.IntCmd
+	XAdd(ctx context.Context, a *redis.XAddArgs) *redis.StringCmd
 	Do(ctx context.Context, args ...interface{}) *redis.Cmd
 	Scan(ctx context.Context, cursor uint64, match string, count int64) *redis.ScanCmd
 	Del(ctx context.Context, keys ...string) *redis.IntCmd
 	Pipeline() redis.Pipeliner
+	TxPipeline() redis.Pipeliner
 }
 
 // IngestionProcessor processes ingested data
@@ -71,10 +82,19 @@ type IngestionProcessor struct {
 	redisConsumerGroup string
 	ops                IngestionProcessorOps
 	metrics            Metrics
-	cancel             context.CancelFunc
-	mx                 sync.Mutex
 	graphService       *graph.Service // nil when ENABLE_GRAPH_DB is false
 	graphPruneInterval time.Duration  // 0 means graphHistoryPruneInterval
+
+	// Lifecycle. The work ctx is detached from the Start ctx so an in-flight
+	// batch survives cancellation until it reaches a terminal state; the poll
+	// ctx is the graceful shutdown signal that stops new reads and the reaper.
+	mx           sync.Mutex
+	workCancel   context.CancelFunc
+	pollCancel   context.CancelFunc
+	done         chan struct{}
+	inFlight     sync.WaitGroup
+	retryMgr     *streamRetryManager
+	retryMgrOnce sync.Once
 }
 
 // IngestionProcessorOps represents the basic operations that the ingestion processor performs
@@ -124,7 +144,45 @@ func NewIngestionProcessor(_ context.Context, logger *slog.Logger, cfg Config, r
 		opt(component)
 	}
 
+	component.applyReliabilityConfig(cfg)
+	component.retryMgrOnce.Do(func() {
+		component.retryMgr = newStreamRetryManager(
+			redisStreamClient, redisStreamID, redisConsumerGroup,
+			component.consumerName(), logger, metrics,
+		)
+	})
+
 	return component, nil
+}
+
+// applyReliabilityConfig maps the env-driven Config onto the package-level
+// timing vars. Non-positive values keep the built-in defaults so a
+// misconfiguration cannot disable backoff or the drain bound.
+func (p *IngestionProcessor) applyReliabilityConfig(cfg Config) {
+	if cfg.IngestStreamMaxRetries > 0 {
+		ingestStreamMaxRetries = cfg.IngestStreamMaxRetries
+	}
+	if cfg.IngestStreamRetryBaseDelay > 0 {
+		ingestStreamRetryBaseDelay = cfg.IngestStreamRetryBaseDelay
+	}
+	if cfg.IngestStreamRetryMaxDelay > 0 {
+		ingestStreamRetryMaxDelay = cfg.IngestStreamRetryMaxDelay
+	}
+	if cfg.IngestStreamReapInterval > 0 {
+		ingestStreamReapInterval = cfg.IngestStreamReapInterval
+	}
+	if cfg.IngestStreamOrphanMinIdle > 0 {
+		ingestStreamOrphanMinIdle = cfg.IngestStreamOrphanMinIdle
+	}
+	if cfg.IngestStreamReadBlock > 0 {
+		ingestStreamReadBlock = cfg.IngestStreamReadBlock
+	}
+	if cfg.IngestStreamDLQMaxLen > 0 {
+		ingestStreamDLQMaxLen = cfg.IngestStreamDLQMaxLen
+	}
+	if cfg.IngestStreamGracefulShutdownTime > 0 {
+		ingestStreamGracefulDrainTime = cfg.IngestStreamGracefulShutdownTime
+	}
 }
 
 // Name returns the name of the component
@@ -132,17 +190,49 @@ func (p *IngestionProcessor) Name() string {
 	return "reconciler-ingestion-processor"
 }
 
-// Start starts the component
+func (p *IngestionProcessor) consumerName() string {
+	return fmt.Sprintf("%s-%s", p.redisConsumerGroup, p.hostname)
+}
+
+// ensureRetryManager lazily builds the retry manager for processors assembled
+// as struct literals in tests. Production wiring always sets it in the
+// constructor, so this is a no-op there. sync.Once makes the lazy build safe
+// if a test ever drives messages concurrently.
+func (p *IngestionProcessor) ensureRetryManager() {
+	p.retryMgrOnce.Do(func() {
+		if p.retryMgr == nil {
+			p.retryMgr = newStreamRetryManager(
+				p.redisStreamClient, p.redisStreamID, p.redisConsumerGroup,
+				p.consumerName(), p.logger, p.metrics,
+			)
+		}
+	})
+}
+
+// Start starts the component.
+//
+// The work ctx is deliberately detached from the caller's ctx: when a stop
+// signal arrives we cancel only the poll ctx (new reads + reaper), while work
+// already in progress keeps running against workCtx until it finishes and
+// reaches a terminal state (ack/delete, scheduled retry, or dead-letter).
+// Stop() bounds that drain and force-cancels workCtx if it overruns.
 func (p *IngestionProcessor) Start(ctx context.Context) error {
 	p.logger.Info("starting component", "name", p.Name())
+
+	workCtx, workCancel := context.WithCancel(context.WithoutCancel(ctx))
+	pollCtx, pollCancel := context.WithCancel(workCtx)
+	done := make(chan struct{})
+
 	p.mx.Lock()
-	ctx, cancel := context.WithCancel(ctx)
-	p.cancel = cancel
+	p.workCancel = workCancel
+	p.pollCancel = pollCancel
+	p.done = done
 	p.mx.Unlock()
+
 	if p.graphService != nil && p.Config.GraphSnapshotHistoryRetentionDays > 0 {
 		// Stop the pruning before Start returns: callers may release the
 		// database pool as soon as it does.
-		pruneCtx, stopPrune := context.WithCancel(ctx)
+		pruneCtx, stopPrune := context.WithCancel(workCtx)
 		pruneDone := make(chan struct{})
 		go func() {
 			defer close(pruneDone)
@@ -153,26 +243,80 @@ func (p *IngestionProcessor) Start(ctx context.Context) error {
 			<-pruneDone
 		}()
 	}
-	return p.consumeIngestionStream(ctx, p.redisStreamID, p.redisConsumerGroup, fmt.Sprintf("%s-%s", p.redisConsumerGroup, p.hostname))
+
+	// Parent-ctx cancellation (orchestrator-driven restart) triggers the same
+	// graceful drain as an explicit Stop() call.
+	go func() {
+		select {
+		case <-ctx.Done():
+			p.shutdown()
+		case <-workCtx.Done():
+		}
+	}()
+
+	var loopWG sync.WaitGroup
+	loopWG.Add(2)
+	go func() {
+		defer loopWG.Done()
+		p.runReaper(pollCtx)
+	}()
+	go func() {
+		defer loopWG.Done()
+		_ = p.consumeIngestionStream(pollCtx, workCtx)
+	}()
+
+	loopWG.Wait()
+
+	// Wait for entries that were already being handled when the poll ctx was
+	// canceled. Each of them converges to a terminal state, so no entry is
+	// left neither acknowledged nor rolled back to the PEL.
+	p.inFlight.Wait()
+	close(done)
+	return nil
 }
 
-// Stop stops the component
+// Stop stops the component. It initiates graceful drain and waits up to
+// ingestStreamGracefulDrainTime for in-flight entries to reach a terminal
+// state, then force-cancels. Entries interrupted by the force cancel remain in
+// the consumer group PEL and are reclaimed by the orphan sweep on the next
+// pod (or by this one if it restarts), so they are never silently lost.
 func (p *IngestionProcessor) Stop() error {
 	p.logger.Info("stopping component", "name", p.Name())
-	p.mx.Lock()
-	if p.cancel != nil {
-		p.cancel()
-		p.cancel = nil
-	}
-	p.mx.Unlock()
+	p.shutdown()
 	redisClientErr := p.redisClient.Close()
 	redisStreamErr := p.redisStreamClient.Close()
 
 	return errors.Join(redisStreamErr, redisClientErr)
 }
 
-func (p *IngestionProcessor) consumeIngestionStream(ctx context.Context, redisStreamID string, redisConsumerGroup, redisConsumer string) error {
-	err := p.redisStreamClient.XGroupCreateMkStream(ctx, redisStreamID, redisConsumerGroup, "$").Err()
+// shutdown cancels polling, waits for the bounded drain, then force-cancels.
+// Safe to call multiple times and before Start.
+func (p *IngestionProcessor) shutdown() {
+	p.mx.Lock()
+	pollCancel := p.pollCancel
+	workCancel := p.workCancel
+	done := p.done
+	p.mx.Unlock()
+
+	if pollCancel == nil || done == nil {
+		return
+	}
+	pollCancel()
+
+	select {
+	case <-done:
+	case <-time.After(ingestStreamGracefulDrainTime):
+		p.logger.Warn("ingestion processor did not drain within timeout; forcing cancel of in-flight work",
+			"name", p.Name(), "timeout", ingestStreamGracefulDrainTime)
+		if workCancel != nil {
+			workCancel()
+		}
+		<-done
+	}
+}
+
+func (p *IngestionProcessor) consumeIngestionStream(pollCtx, workCtx context.Context) error {
+	err := p.redisStreamClient.XGroupCreateMkStream(workCtx, p.redisStreamID, p.redisConsumerGroup, "$").Err()
 	if err != nil && err.Error() != RedisConsumerGroupExistsErrMsg {
 		return err
 	}
@@ -180,53 +324,93 @@ func (p *IngestionProcessor) consumeIngestionStream(ctx context.Context, redisSt
 	b := backoff.New(10*time.Second, time.Second)
 	for {
 		select {
-		case <-ctx.Done():
+		case <-pollCtx.Done():
 			p.logger.Debug("ingestion processor exiting consumer loop on request")
 			return nil
 		default:
 		}
-		streams, err := p.redisStreamClient.XReadGroup(ctx, &redis.XReadGroupArgs{
-			Group:    redisConsumerGroup,
-			Consumer: redisConsumer,
-			Streams:  []string{redisStreamID, ">"},
-			Count:    100,
+
+		streams, err := p.redisStreamClient.XReadGroup(pollCtx, &redis.XReadGroupArgs{
+			Group:    p.redisConsumerGroup,
+			Consumer: p.consumerName(),
+			Streams:  []string{p.redisStreamID, ">"},
+			Count:    ingestStreamReadCount,
+			Block:    ingestStreamReadBlock,
 		}).Result()
 		if err != nil || len(streams) == 0 {
-			if strings.Contains(err.Error(), "NOGROUP") {
-				err := p.redisStreamClient.XGroupCreateMkStream(ctx, redisStreamID, redisConsumerGroup, "$").Err()
-				if err != nil && err.Error() != RedisConsumerGroupExistsErrMsg {
-					p.logger.Debug("Failed to recreate Redis consumer group.")
+			if err != nil && strings.Contains(err.Error(), "NOGROUP") {
+				if gErr := p.redisStreamClient.XGroupCreateMkStream(workCtx, p.redisStreamID, p.redisConsumerGroup, "$").Err(); gErr != nil && gErr.Error() != RedisConsumerGroupExistsErrMsg {
+					p.logger.Debug("Failed to recreate Redis consumer group.", "error", gErr)
 				}
 			}
-			select {
-			case <-ctx.Done():
-				p.logger.Debug("ingestion processor exiting consumer loop on request")
-				return nil
-			case <-time.After(b.Duration()):
+			// A block timeout (redis.Nil) or empty result is the normal idle
+			// path: do not apply the error backoff to it.
+			if err != nil && !errors.Is(err, redis.Nil) && pollCtx.Err() == nil {
+				select {
+				case <-pollCtx.Done():
+					return nil
+				case <-time.After(b.Duration()):
+				}
 				continue
 			}
+			b.Reset()
+			select {
+			case <-pollCtx.Done():
+				return nil
+			default:
+			}
+			continue
 		}
 		b.Reset()
 
 		for _, msg := range streams[0].Messages {
-			err := p.handleStreamMessage(ctx, msg)
-			if err != nil {
-				p.logger.Error("failed to handle stream message", "error", err, "message", msg)
-
-				contextMap := map[string]any{
-					"redis_stream_msg_id": msg.ID,
-					"consumer":            redisConsumer,
-					"hostname":            p.hostname,
-				}
-				sentry.CaptureError(fmt.Errorf("failed to handle stream message: %v", err), nil, "Ingestion stream", contextMap)
-
-				return err
+			select {
+			case <-pollCtx.Done():
+				// Do not start new entries; already-read but unhandled
+				// entries stay in this consumer's PEL and are recovered by
+				// the orphan sweep after the idle timeout.
+				return nil
+			default:
 			}
+			p.processOne(workCtx, msg)
 		}
 	}
 }
 
+// processOne runs the full per-entry state machine and tracks in-flight work
+// for graceful shutdown. It never returns an error to the caller: every
+// failure is either scheduled for bounded retry or moved to the dead-letter
+// stream, so one bad entry cannot tear down the consume loop anymore.
+func (p *IngestionProcessor) processOne(ctx context.Context, msg redis.XMessage) {
+	p.inFlight.Add(1)
+	defer p.inFlight.Done()
+
+	p.ensureRetryManager()
+	if err := p.handleStreamMessage(ctx, msg); err != nil {
+		// handleStreamMessage only returns errors for the retry bookkeeping
+		// itself (Redis state/DLQ unavailable). The entry stays in the PEL and
+		// a later reaper pass retries it. Log loudly: this is not a normal
+		// processing failure.
+		p.logger.Error("failed to record stream entry failure disposition; entry remains pending for recovery",
+			"error", err, "redis_stream_msg_id", msg.ID)
+	}
+}
+
+// handleStreamMessage processes one stream entry.
+//
+// Success ordering: the database write (CreateIngestionLogs) commits first,
+// then the entry is XACK-ed and only then XDEL-ed. A crash at any earlier
+// point leaves the entry in the PEL for redelivery, and because ingestion-log
+// creation is idempotent on entity hash, redelivery never produces duplicate
+// persisted records. A crash between XACK and XDEL leaves an unconsumable but
+// non-growing stream entry that the reclaim/trim path removes.
+//
+// Failure ordering: nothing is acknowledged. The retry manager either arms a
+// backoff timer (entry re-delivered by the reaper, without blocking later
+// entries) or, once the retry budget is spent, copies the payload to the
+// dead-letter stream before removing it from the main stream.
 func (p *IngestionProcessor) handleStreamMessage(ctx context.Context, msg redis.XMessage) (err error) {
+	p.ensureRetryManager()
 	ctx, span := telemetry.StartSpan(ctx, telemetry.SpanIngestionHandleStreamMessage,
 		attribute.String(telemetry.AttributeHostname, p.hostname),
 	)
@@ -237,20 +421,10 @@ func (p *IngestionProcessor) handleStreamMessage(ctx context.Context, msg redis.
 	}
 	ctx = telemetry.ContextWithMetricAttributes(ctx, attrs...)
 
-	reqBytes := []byte(msg.Values["request"].(string))
-	if enc, ok := msg.Values["encoding"].(string); ok && enc == "br" {
-		var err error
-		reqBytes, err = decompressBrotli(reqBytes)
-		if err != nil {
-			p.metrics.RecordHandleMessage(ctx, false)
-			return fmt.Errorf("decompressing request: %w", err)
-		}
-	}
-
-	ingestReq := &diodepb.IngestRequest{}
-	if err := proto.Unmarshal(reqBytes, ingestReq); err != nil {
+	ingestReq, reason, decodeErr := p.decodeStreamMessage(ctx, msg)
+	if decodeErr != nil {
 		p.metrics.RecordHandleMessage(ctx, false)
-		return err
+		return p.retryMgr.registerFailure(ctx, msg, reason, decodeErr)
 	}
 
 	attrs = append(attrs,
@@ -261,11 +435,12 @@ func (p *IngestionProcessor) handleStreamMessage(ctx context.Context, msg redis.
 	)
 	ctx = telemetry.ContextWithMetricAttributes(ctx, attrs...)
 
-	errs := make([]error, 0)
-
-	ingestionTs, err := strconv.Atoi(msg.Values["ingestion_ts"].(string))
-	if err != nil {
-		errs = append(errs, fmt.Errorf("failed to convert ingestion timestamp: %v", err))
+	ingestionTs, tsErr := strconv.Atoi(msg.Values["ingestion_ts"].(string))
+	if tsErr != nil {
+		// A bad timestamp does not make the payload unprocessable; keep the
+		// existing semantics of logging it and continuing with a zero value.
+		p.logger.Warn("failed to convert ingestion timestamp", "error", tsErr, "redis_stream_msg_id", msg.ID)
+		ingestionTs = 0
 	} else {
 		streamLag := int64(time.Since(time.Unix(0, int64(ingestionTs))).Seconds())
 		span.SetAttributes(attribute.Int64(telemetry.AttributeStreamLag, streamLag))
@@ -278,46 +453,73 @@ func (p *IngestionProcessor) handleStreamMessage(ctx context.Context, msg redis.
 
 	p.logger.Debug("handling ingest request", "request", ingestReq)
 
-	createIngestionLogsErrs := p.CreateIngestionLogs(ctx, ingestReq, ingestionTs)
-	if len(createIngestionLogsErrs) > 0 {
-		errs = append(errs, createIngestionLogsErrs...)
+	createErrs := p.CreateIngestionLogs(ctx, ingestReq, ingestionTs)
+
+	// CreateIngestionLogs returns validation errors for individual entities
+	// alongside a successful bulk write, and a hard error when the bulk write
+	// itself failed. Only the latter makes persistence unreliable and therefore
+	// warrants redelivery; per-entity validation errors were already persisted
+	// as failed ingestion logs in the existing semantics.
+	if bulkFailed := bulkIngestionFailure(createErrs); bulkFailed != nil {
+		p.metrics.RecordHandleMessage(ctx, false)
+		return p.retryMgr.registerFailure(ctx, msg, failureReasonIngestionLogDB, bulkFailed)
 	}
 
-	// Ack and delete regardless of outcome. Acknowledged entries are never
-	// re-read (the consume loop only asks for undelivered entries), so keeping
-	// a failed one serves no purpose, while it still counts toward XLEN. Enough
-	// of them would trip the stream-length backpressure gate permanently and
-	// stall the database processors with nothing left to drain.
-	//
-	// The client already retries transient command failures. Anything that
-	// still fails is logged rather than swallowed: an entry left behind here
-	// is invisible otherwise, and it keeps counting toward the gate.
-	if err := p.redisStreamClient.XAck(ctx, p.redisStreamID, p.redisConsumerGroup, msg.ID).Err(); err != nil {
-		p.logger.Warn("failed to ack stream entry", "error", err, "redis_stream_msg_id", msg.ID)
+	// Persistence committed. Now converge the stream state: ack first, then
+	// delete. If either call fails the entry stays in the PEL; redelivery is
+	// safe because the write is idempotent.
+	if ackErr := p.retryMgr.ackAndDelete(ctx, msg.ID); ackErr != nil {
+		p.logger.Error("failed to ack/delete processed stream entry; it will be redelivered idempotently",
+			"error", ackErr, "redis_stream_msg_id", msg.ID)
+		p.metrics.RecordHandleMessage(ctx, false)
+		return nil
 	}
-	if err := p.redisStreamClient.XDel(ctx, p.redisStreamID, msg.ID).Err(); err != nil {
-		p.logger.Warn("failed to delete stream entry, it stays counted toward the backpressure threshold",
-			"error", err, "redis_stream_msg_id", msg.ID)
-	}
+	p.retryMgr.clearState(ctx, msg.ID)
 
-	if len(errs) > 0 {
-		errsStr := make([]string, 0)
-		for _, err := range errs {
-			errsStr = append(errsStr, err.Error())
+	if len(createErrs) > 0 {
+		errsStr := make([]string, 0, len(createErrs))
+		for _, e := range createErrs {
+			errsStr = append(errsStr, e.Error())
 		}
-		p.logger.Warn("failed to handle ingest request", slog.String("request_id", ingestReq.Id), slog.Any("errors", errsStr))
-
-		contextMap := map[string]any{
-			"redis_stream_msg_id": msg.ID,
-			"consumer":            fmt.Sprintf("%s-%s", p.redisConsumerGroup, p.hostname),
-			"hostname":            p.hostname,
-		}
-		sentry.CaptureError(fmt.Errorf("failed to handle ingest request: %v", errs), nil, "Ingestion request", contextMap)
+		p.logger.Warn("ingest request handled with per-entity validation errors",
+			slog.String("request_id", ingestReq.Id), slog.Any("errors", errsStr))
 		p.metrics.RecordHandleMessage(ctx, false)
 	} else {
 		p.metrics.RecordHandleMessage(ctx, true)
 	}
 
+	return nil
+}
+
+// decodeStreamMessage performs brotli decompression (when marked) and protobuf
+// unmarshal, returning a classified reason on failure.
+func (p *IngestionProcessor) decodeStreamMessage(ctx context.Context, msg redis.XMessage) (*diodepb.IngestRequest, string, error) {
+	reqBytes := []byte(msg.Values["request"].(string))
+	if enc, ok := msg.Values["encoding"].(string); ok && enc == "br" {
+		decoded, err := decompressBrotli(reqBytes)
+		if err != nil {
+			return nil, failureReasonDecompress, fmt.Errorf("%w: decompressing request: %v", ErrMalformedStreamEntry, err)
+		}
+		reqBytes = decoded
+	}
+
+	ingestReq := &diodepb.IngestRequest{}
+	if err := proto.Unmarshal(reqBytes, ingestReq); err != nil {
+		return nil, failureReasonDeserialize, fmt.Errorf("%w: unmarshalling request: %v", ErrMalformedStreamEntry, err)
+	}
+	return ingestReq, "", nil
+}
+
+// bulkIngestionFailure reports the hard bulk-write error if one is present in
+// the error list. BulkCreateIngestionLogs failures are wrapped with the
+// "failed to bulk create ingestion logs" prefix in CreateIngestionLogs;
+// per-entity validation errors use other prefixes.
+func bulkIngestionFailure(errs []error) error {
+	for _, e := range errs {
+		if strings.Contains(e.Error(), "failed to bulk create ingestion logs") {
+			return e
+		}
+	}
 	return nil
 }
 

@@ -244,6 +244,8 @@ diodeIngester:
 diodeReconciler:
   # -- enabled
   enabled: true
+  # -- pod termination grace period; must stay above the ingest stream graceful shutdown drain window
+  terminationGracePeriodSeconds: 10
   image:
     # -- image repository
     repository: docker.io/netboxlabs/diode-reconciler
@@ -310,6 +312,22 @@ diodeReconciler:
     ingestionLogProcessorBatchSize: 400
     # -- ingestion log processor redis-stream-length backpressure threshold; 0 disables
     ingestionLogProcessorBackpressureThreshold: 100
+    # -- max redelivery attempts for a failing ingest stream entry before it is moved to the dead-letter stream
+    ingestStreamMaxRetries: 5
+    # -- minimum delay between two redeliveries of the same failing entry (backoff floor)
+    ingestStreamRetryBaseDelay: 200ms
+    # -- cap on the exponential retry backoff
+    ingestStreamRetryMaxDelay: 30s
+    # -- how often the recovery loop scans the consumer group pending list for retries and orphaned entries
+    ingestStreamReapInterval: 1s
+    # -- idle time after which an entry held by a silent consumer is treated as orphaned and reclaimed
+    ingestStreamOrphanMinIdle: 30s
+    # -- bounded blocking time of each stream read
+    ingestStreamReadBlock: 2s
+    # -- max entries retained in the dead-letter stream
+    ingestStreamDlqMaxLen: 10000
+    # -- graceful shutdown drain window for in-flight stream batches
+    ingestStreamGracefulShutdownTimeout: 3s
     # -- auto apply processor concurrency
     autoApplyProcessorConcurrency: 1
     # -- auto apply processor batch size

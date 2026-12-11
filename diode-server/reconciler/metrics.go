@@ -76,6 +76,20 @@ var ReconcilerMetricDefinitions = map[string]otel.MetricDefinition{
 		Attributes:  []string{"success", "node_type"},
 		Boundaries:  []float64{0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0},
 	},
+	"ingeststream.retry": {
+		Name:        "ingest_stream_retry_total",
+		Type:        otel.Counter,
+		Unit:        otel.Dimensionless,
+		Description: "Total number of ingest stream entries scheduled for redelivery after a processing failure (retryable failures)",
+		Attributes:  []string{"reason"},
+	},
+	"ingeststream.deadletter": {
+		Name:        "ingest_stream_dead_letter_total",
+		Type:        otel.Counter,
+		Unit:        otel.Dimensionless,
+		Description: "Total number of ingest stream entries moved to the dead-letter stream after exhausting retries (given up)",
+		Attributes:  []string{"reason"},
+	},
 }
 
 // Metrics defines the interface for recording reconciler-specific metrics
@@ -96,6 +110,13 @@ type Metrics interface {
 	RecordChangeSetApply(ctx context.Context, success bool, changes int64)
 	// RecordGraphUpsert records the duration of a graph entity upsert
 	RecordGraphUpsert(ctx context.Context, success bool, nodeType string, duration float64)
+	// RecordIngestStreamRetry records an entry scheduled for redelivery after
+	// a retryable processing failure. reason is a low-cardinality failure class.
+	RecordIngestStreamRetry(ctx context.Context, reason string)
+	// RecordIngestStreamDeadLetter records an entry that exhausted its retry
+	// budget and was moved to the dead-letter stream (given up). reason is a
+	// low-cardinality failure class.
+	RecordIngestStreamDeadLetter(ctx context.Context, reason string)
 }
 
 // MetricRecorder is a wrapper around the telemetry.MetricRecorder
@@ -201,4 +222,22 @@ func (r *MetricRecorder) RecordGraphUpsert(ctx context.Context, success bool, no
 	}, telemetry.GetAttributesFromContext(ctx, r.contextAttributeKeys...)...)
 
 	r.mr.RecordHistogram(ctx, "graph.upsert.duration", duration, attrs...)
+}
+
+// RecordIngestStreamRetry records a retryable stream entry failure.
+func (r *MetricRecorder) RecordIngestStreamRetry(ctx context.Context, reason string) {
+	attrs := append([]attribute.KeyValue{
+		attribute.String("reason", reason),
+	}, telemetry.GetAttributesFromContext(ctx, r.contextAttributeKeys...)...)
+
+	r.mr.RecordCounter(ctx, "ingeststream.retry", 1, attrs...)
+}
+
+// RecordIngestStreamDeadLetter records a stream entry given up after retries.
+func (r *MetricRecorder) RecordIngestStreamDeadLetter(ctx context.Context, reason string) {
+	attrs := append([]attribute.KeyValue{
+		attribute.String("reason", reason),
+	}, telemetry.GetAttributesFromContext(ctx, r.contextAttributeKeys...)...)
+
+	r.mr.RecordCounter(ctx, "ingeststream.deadletter", 1, attrs...)
 }

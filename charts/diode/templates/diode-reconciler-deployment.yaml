@@ -34,6 +34,11 @@ spec:
         app.kubernetes.io/component: {{ include "diode.reconciler.servicename" . }}
     spec:
       serviceAccountName: {{ include "diode.reconciler.serviceaccountname" . }}
+      # Bounded above the reconciler's INGEST_STREAM_GRACEFUL_SHUTDOWN_TIMEOUT
+      # (default 3s) so an in-flight batch can converge before SIGKILL. The
+      # processor force-cancels work once its own drain window elapses, leaving
+      # interrupted entries in the consumer group PEL for the orphan sweep.
+      terminationGracePeriodSeconds: {{ .Values.diodeReconciler.terminationGracePeriodSeconds | default 10 }}
       {{- if .Values.diodeReconciler.image.imagePullSecrets }}
       imagePullSecrets:
         {{- toYaml .Values.diodeReconciler.image.imagePullSecrets | nindent 8 }}

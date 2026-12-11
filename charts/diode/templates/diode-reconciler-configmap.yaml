@@ -38,6 +38,16 @@ data:
   {{- else }}
   INGESTION_LOG_PROCESSOR_BACKPRESSURE_THRESHOLD: "100"
   {{- end }}
+  # Ingest stream reliability: bounded retries with backoff, dead-letter
+  # stream, and graceful shutdown. Defaults match the reconciler binary.
+  INGEST_STREAM_MAX_RETRIES: {{ $config.ingestStreamMaxRetries | default "5" | quote }}
+  INGEST_STREAM_RETRY_BASE_DELAY: {{ $config.ingestStreamRetryBaseDelay | default "200ms" | quote }}
+  INGEST_STREAM_RETRY_MAX_DELAY: {{ $config.ingestStreamRetryMaxDelay | default "30s" | quote }}
+  INGEST_STREAM_REAP_INTERVAL: {{ $config.ingestStreamReapInterval | default "1s" | quote }}
+  INGEST_STREAM_ORPHAN_MIN_IDLE: {{ $config.ingestStreamOrphanMinIdle | default "30s" | quote }}
+  INGEST_STREAM_READ_BLOCK: {{ $config.ingestStreamReadBlock | default "2s" | quote }}
+  INGEST_STREAM_DLQ_MAX_LEN: {{ $config.ingestStreamDlqMaxLen | default "10000" | quote }}
+  INGEST_STREAM_GRACEFUL_SHUTDOWN_TIMEOUT: {{ $config.ingestStreamGracefulShutdownTimeout | default "3s" | quote }}
   AUTO_APPLY_PROCESSOR_CONCURRENCY: {{ $config.autoApplyProcessorConcurrency | default "1" | quote }}
   AUTO_APPLY_PROCESSOR_BATCH_SIZE: {{ $config.autoApplyProcessorBatchSize | default "50" | quote }}
   NETBOX_DIODE_PLUGIN_API_TIMEOUT_SECONDS: {{ $config.netboxDiodePluginApiTimeoutSeconds | default "5" | quote }}

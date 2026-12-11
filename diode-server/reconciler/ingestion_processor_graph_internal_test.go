@@ -100,6 +100,7 @@ func TestHandleStreamMessageSharesNestedGraphNodesWithinARequest(t *testing.T) {
 		}, nil)
 	mockRedisStreamClient.On("XAck", mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(redis.NewIntCmd(ctx))
 	mockRedisStreamClient.On("XDel", mock.Anything, mock.Anything, mock.Anything).Return(redis.NewIntCmd(ctx))
+	mockRedisStreamClient.On("HDel", mock.Anything, mock.Anything, mock.Anything).Return(redis.NewIntCmd(ctx)).Maybe()
 	mockMetrics.On("RecordHandleMessage", mock.Anything, mock.Anything).Return()
 	mockMetrics.On("RecordIngestionLogCreate", mock.Anything, mock.Anything).Return()
 	mockMetrics.On("RecordGraphUpsert", mock.Anything, true, "dcim.device", mock.Anything).Return().Twice()

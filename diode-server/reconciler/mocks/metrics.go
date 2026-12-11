@@ -127,6 +127,74 @@ func (_c *Metrics_RecordGraphUpsert_Call) RunAndReturn(run func(context.Context,
 	return _c
 }
 
+// RecordIngestStreamDeadLetter provides a mock function with given fields: ctx, reason
+func (_m *Metrics) RecordIngestStreamDeadLetter(ctx context.Context, reason string) {
+	_m.Called(ctx, reason)
+}
+
+// Metrics_RecordIngestStreamDeadLetter_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'RecordIngestStreamDeadLetter'
+type Metrics_RecordIngestStreamDeadLetter_Call struct {
+	*mock.Call
+}
+
+// RecordIngestStreamDeadLetter is a helper method to define mock.On call
+//   - ctx context.Context
+//   - reason string
+func (_e *Metrics_Expecter) RecordIngestStreamDeadLetter(ctx interface{}, reason interface{}) *Metrics_RecordIngestStreamDeadLetter_Call {
+	return &Metrics_RecordIngestStreamDeadLetter_Call{Call: _e.mock.On("RecordIngestStreamDeadLetter", ctx, reason)}
+}
+
+func (_c *Metrics_RecordIngestStreamDeadLetter_Call) Run(run func(ctx context.Context, reason string)) *Metrics_RecordIngestStreamDeadLetter_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		run(args[0].(context.Context), args[1].(string))
+	})
+	return _c
+}
+
+func (_c *Metrics_RecordIngestStreamDeadLetter_Call) Return() *Metrics_RecordIngestStreamDeadLetter_Call {
+	_c.Call.Return()
+	return _c
+}
+
+func (_c *Metrics_RecordIngestStreamDeadLetter_Call) RunAndReturn(run func(context.Context, string)) *Metrics_RecordIngestStreamDeadLetter_Call {
+	_c.Run(run)
+	return _c
+}
+
+// RecordIngestStreamRetry provides a mock function with given fields: ctx, reason
+func (_m *Metrics) RecordIngestStreamRetry(ctx context.Context, reason string) {
+	_m.Called(ctx, reason)
+}
+
+// Metrics_RecordIngestStreamRetry_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'RecordIngestStreamRetry'
+type Metrics_RecordIngestStreamRetry_Call struct {
+	*mock.Call
+}
+
+// RecordIngestStreamRetry is a helper method to define mock.On call
+//   - ctx context.Context
+//   - reason string
+func (_e *Metrics_Expecter) RecordIngestStreamRetry(ctx interface{}, reason interface{}) *Metrics_RecordIngestStreamRetry_Call {
+	return &Metrics_RecordIngestStreamRetry_Call{Call: _e.mock.On("RecordIngestStreamRetry", ctx, reason)}
+}
+
+func (_c *Metrics_RecordIngestStreamRetry_Call) Run(run func(ctx context.Context, reason string)) *Metrics_RecordIngestStreamRetry_Call {
+	_c.Call.Run(func(args mock.Arguments) {
+		run(args[0].(context.Context), args[1].(string))
+	})
+	return _c
+}
+
+func (_c *Metrics_RecordIngestStreamRetry_Call) Return() *Metrics_RecordIngestStreamRetry_Call {
+	_c.Call.Return()
+	return _c
+}
+
+func (_c *Metrics_RecordIngestStreamRetry_Call) RunAndReturn(run func(context.Context, string)) *Metrics_RecordIngestStreamRetry_Call {
+	_c.Run(run)
+	return _c
+}
+
 // RecordHandleMessage provides a mock function with given fields: ctx, success
 func (_m *Metrics) RecordHandleMessage(ctx context.Context, success bool) {
 	_m.Called(ctx, success)

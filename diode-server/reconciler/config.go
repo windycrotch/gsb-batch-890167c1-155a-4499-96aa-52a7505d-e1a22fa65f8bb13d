@@ -1,6 +1,8 @@
 package reconciler
 
 import (
+	"time"
+
 	"github.com/netboxlabs/diode/diode-server/telemetry"
 	"github.com/netboxlabs/diode/diode-server/tls"
 )
@@ -38,6 +40,18 @@ type Config struct {
 	IngestionLogProcessorBatchSize             int32 `envconfig:"INGESTION_LOG_PROCESSOR_BATCH_SIZE" default:"100"`
 	IngestionLogProcessorConcurrency           int   `envconfig:"INGESTION_LOG_PROCESSOR_CONCURRENCY" default:"1"`
 	IngestionLogProcessorBackpressureThreshold int64 `envconfig:"INGESTION_LOG_PROCESSOR_BACKPRESSURE_THRESHOLD" default:"100"`
+
+	// Ingestion stream reliability knobs. They control bounded redelivery of
+	// failed stream entries, the dead-letter stream that receives entries
+	// which exhaust retries, and the graceful shutdown drain window.
+	IngestStreamMaxRetries           int           `envconfig:"INGEST_STREAM_MAX_RETRIES" default:"5"`
+	IngestStreamRetryBaseDelay       time.Duration `envconfig:"INGEST_STREAM_RETRY_BASE_DELAY" default:"200ms"`
+	IngestStreamRetryMaxDelay        time.Duration `envconfig:"INGEST_STREAM_RETRY_MAX_DELAY" default:"30s"`
+	IngestStreamReapInterval         time.Duration `envconfig:"INGEST_STREAM_REAP_INTERVAL" default:"1s"`
+	IngestStreamOrphanMinIdle        time.Duration `envconfig:"INGEST_STREAM_ORPHAN_MIN_IDLE" default:"30s"`
+	IngestStreamReadBlock            time.Duration `envconfig:"INGEST_STREAM_READ_BLOCK" default:"2s"`
+	IngestStreamDLQMaxLen            int64         `envconfig:"INGEST_STREAM_DLQ_MAX_LEN" default:"10000"`
+	IngestStreamGracefulShutdownTime time.Duration `envconfig:"INGEST_STREAM_GRACEFUL_SHUTDOWN_TIMEOUT" default:"3s"`
 
 	AutoApplyProcessorBatchSize   int32 `envconfig:"AUTO_APPLY_PROCESSOR_BATCH_SIZE" default:"100"`
 	AutoApplyProcessorConcurrency int   `envconfig:"AUTO_APPLY_PROCESSOR_CONCURRENCY" default:"1"`
