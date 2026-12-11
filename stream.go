@@ -61,7 +61,10 @@ func (s *ChatStream) setErr(err error) {
 	}
 }
 
-// Close releases the stream body and stops the reader goroutine.
+// Close releases the stream body and stops the reader goroutine. It is safe to
+// call more than once. After Close the events channel closes promptly and
+// Err reports the cancellation reason (context.Canceled) unless the stream had
+// already finished or failed on its own.
 func (s *ChatStream) Close() error {
 	s.once.Do(func() {
 		if s.cancel != nil {
@@ -69,7 +72,9 @@ func (s *ChatStream) Close() error {
 		}
 		close(s.done)
 		if s.body != nil {
-			s.body.Close()
+			// Closing the body unblocks a reader parked in Read even when the
+			// underlying RoundTripper does not watch the request context.
+			_ = s.body.Close()
 		}
 	})
 	return nil
@@ -135,6 +140,12 @@ func streamSSE(ctx context.Context, c *Client, path string, body any, op string)
 }
 
 // read parses the SSE stream: event/data pairs, [DONE], API error frames.
+//
+// The goroutine stops reading upstream as soon as the caller cancels the
+// context or calls Close: cancellation aborts the in-flight body read, the
+// deferred Close releases the connection, and the events channel is closed
+// before this function returns. Err() always reflects why the stream ended,
+// including context.Canceled for an explicit Close.
 func (s *ChatStream) read(body io.Reader, op string) {
 	defer close(s.events)
 	defer s.Close()
@@ -172,6 +183,7 @@ func (s *ChatStream) read(body io.Reader, op string) {
 		case s.events <- &chunk:
 			return true
 		case <-s.done:
+			s.setErr(&StreamError{Op: op, Err: s.cancelErr()})
 			return false
 		case <-s.ctx.Done():
 			s.setErr(&StreamError{Op: op, Err: s.ctx.Err()})
@@ -179,6 +191,10 @@ func (s *ChatStream) read(body io.Reader, op string) {
 		}
 	}
 	for scanner.Scan() {
+		if err := s.ctx.Err(); err != nil {
+			s.setErr(&StreamError{Op: op, Err: err})
+			return
+		}
 		line := scanner.Text()
 		if line == "" {
 			if !flush() {
@@ -200,11 +216,8 @@ func (s *ChatStream) read(body io.Reader, op string) {
 		}
 		// ignore event:, id:, retry: fields — data carries the payload
 	}
-	select {
-	case <-s.done: // Explicit Close is a normal way to stop early.
-		return
-	default:
-	}
+	// The scan ended. Cancellation (including an explicit Close) takes
+	// precedence over the I/O error caused by tearing the body down.
 	if err := s.ctx.Err(); err != nil {
 		s.setErr(&StreamError{Op: op, Err: err})
 	} else if err := scanner.Err(); err != nil {
@@ -212,4 +225,15 @@ func (s *ChatStream) read(body io.Reader, op string) {
 	} else {
 		s.setErr(&StreamError{Op: op, Err: io.ErrUnexpectedEOF})
 	}
+}
+
+// cancelErr is the reason a cancelled stream stopped: the caller's
+// cancellation surfaces as context.Canceled, a timeout as
+// context.DeadlineExceeded. An explicit Close cancels the stream context, so it
+// reports context.Canceled rather than a nil error.
+func (s *ChatStream) cancelErr() error {
+	if err := s.ctx.Err(); err != nil {
+		return err
+	}
+	return context.Canceled
 }

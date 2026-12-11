@@ -172,6 +172,7 @@ Use these options to adjust the defaults for your application:
 | Authentication | `X-API-Key` | `WithAuthMode` |
 | Overall timeout per call | 30 seconds | `WithTimeout` |
 | Eligible GET attempts | 3 total, including the first | `WithRetry` or `WithRetryPolicy` |
+| Retry wait budget | 500 ms total wait per call | `WithRetryPolicy` (`MaxElapsed`) |
 | Backoff | 250 ms initial delay, 5 s cap, with jitter | `WithRetry` or `WithRetryPolicy` |
 | Locale | Unset; uses the server default | `WithLocale` |
 | Locale transport | `X-Nebula-Locale` header | `WithLocaleMode` |
@@ -413,9 +414,9 @@ Import the standard `errors` package for this example. `APIError` retains status
 
 ### What the SDK retries
 
-Account-mode GETs retry on transient network errors and HTTP **429, 500, 502, 503 or 504**. Delay priority: `Retry-After`, `RateLimit-Reset`, then exponential backoff with jitter. `MaxDelay` caps computed backoff including jitter; server hints may exceed it, bounded by the overall deadline. `WithRetry(1, 0, 0)` disables retries.
+Account-mode GETs retry on transient network errors and HTTP **429, 500, 502, 503 or 504**. Delay priority: `Retry-After`, `RateLimit-Reset`, then exponential backoff with jitter. `MaxDelay` caps computed backoff including jitter; a server hint may exceed it but is still clamped to the call's retry budget and overall deadline, so it can never stretch one call past its timeout. The retry budget is two explicit limits: `MaxAttempts` (total tries) and `MaxElapsed` (total time spent waiting between tries, 500 ms by default). Once either is exhausted the call stops and returns the last classified failure. Configure both with `WithRetryPolicy`; `WithRetry(1, 0, 0)` disables retries.
 
-POST chat requests, x402 requests, other 4xx errors, decoding failures and failed body reads are never automatically retried by the SDK. If a call returns an error after eligible retries, your application receives the final failure. Adding another retry loop outside the SDK multiplies attempts, so choose a retry budget deliberately.
+POST chat requests, x402 requests, other 4xx errors (including 401), validation failures detected before the request, decoding failures and failed body reads are never automatically retried by the SDK: each makes exactly one network request. If a call returns an error after eligible retries, your application receives the final failure. Adding another retry loop outside the SDK multiplies attempts, so choose a retry budget deliberately.
 
 ## Forecasts
 
@@ -538,7 +539,7 @@ if err := stream.Err(); err != nil {
 }
 ```
 
-Keep the `defer stream.Close()` even if you expect to read the whole answer: it also releases resources when your code leaves early. Cancel the context when the caller no longer needs the answer.
+Keep the `defer stream.Close()` even if you expect to read the whole answer: it also releases resources when your code leaves early. Cancel the context when the caller no longer needs the answer. Both `Close` and context cancellation abort the in-flight upstream read, close the events channel promptly (well within a second), and free the connection; the reader goroutine does not keep consuming the response afterwards. After either, `Err()` reports `context.Canceled` so you can distinguish "the user went away" from a completed answer.
 
 A closed events channel alone does not tell you whether generation completed successfully. Always check `Err()` after the loop: it reports malformed events, API error frames, cancellation and an unexpected end before `[DONE]`. Partial text may already have been displayed, so keep that state separate from a completed answer in your UI.
 

@@ -32,6 +32,13 @@ const (
 // Retries happen only on transient transport errors, HTTP 429, and HTTP 503
 // (and other 5xx marked transient by the server contract). POST requests and
 // deterministic 4xx failures are never retried automatically.
+//
+// A call has a hard retry budget: MaxAttempts caps the number of tries and
+// MaxElapsed caps the total time spent waiting between them. Both are enforced
+// together with the call's overall timeout, so a server hint such as
+// Retry-After cannot stretch one call beyond either limit. A wait is clamped to
+// whatever budget and deadline remain, and once either is exhausted the call
+// stops and returns its last failure.
 type RetryPolicy struct {
 	// MaxAttempts is the total number of tries including the first. 1 disables
 	// retries; values < 1 are normalized to 1.
@@ -40,8 +47,19 @@ type RetryPolicy struct {
 	// MaxDelay, with +/-25% jitter.
 	BaseDelay time.Duration
 	// MaxDelay caps the computed backoff including jitter, but not server hints.
+	// Server hints are bounded by MaxElapsed and the overall deadline instead.
 	MaxDelay time.Duration
+	// MaxElapsed is the total time one call may spend waiting between attempts.
+	// It bounds Retry-After and RateLimit-Reset hints: a longer hint is clamped
+	// to the remaining budget and deadline. Zero (or negative) keeps the
+	// default of 500 ms.
+	MaxElapsed time.Duration
 }
+
+// defaultRetryBudget is the total backoff time allowed per call when
+// RetryPolicy.MaxElapsed is unset. It keeps a failing call well inside the
+// acceptance latency envelope while still allowing one exponential retry.
+const defaultRetryBudget = 500 * time.Millisecond
 
 func (p RetryPolicy) normalized() RetryPolicy {
 	if p.MaxAttempts < 1 {
@@ -52,6 +70,9 @@ func (p RetryPolicy) normalized() RetryPolicy {
 	}
 	if p.MaxDelay <= 0 {
 		p.MaxDelay = 5 * time.Second
+	}
+	if p.MaxElapsed <= 0 {
+		p.MaxElapsed = defaultRetryBudget
 	}
 	return p
 }
@@ -125,7 +146,8 @@ func WithTimeout(d time.Duration) Option {
 // WithRetry configures automatic retries of idempotent GET requests.
 // maxAttempts is the total tries including the first (1 = no retries);
 // base is the initial backoff, max the cap. The delay honors the server's
-// Retry-After and RateLimit-Reset hints before the computed backoff.
+// Retry-After and RateLimit-Reset hints only while they fit the call's retry
+// budget and overall deadline; use WithRetryPolicy to set that budget.
 func WithRetry(maxAttempts int, base, max time.Duration) Option {
 	return func(c *config) error {
 		if maxAttempts < 1 {
@@ -139,9 +161,13 @@ func WithRetry(maxAttempts int, base, max time.Duration) Option {
 	}
 }
 
-// WithRetryPolicy installs a fully specified retry policy.
+// WithRetryPolicy installs a fully specified retry policy. Unset zero values
+// fall back to the documented defaults; negative durations are rejected.
 func WithRetryPolicy(p RetryPolicy) Option {
 	return func(c *config) error {
+		if p.BaseDelay < 0 || p.MaxDelay < 0 || p.MaxElapsed < 0 {
+			return fmt.Errorf("nebula: WithRetryPolicy: negative duration")
+		}
 		c.retry = p.normalized()
 		return nil
 	}

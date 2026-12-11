@@ -59,9 +59,16 @@ func postJSON[T any](ctx context.Context, c *Client, path string, body any, op s
 
 // doJSON performs the request with retry, decodes the JSON body into a new T,
 // attaches metadata, and keeps the raw decoded object.
+//
+// Every call carries two retry budgets: the overall deadline (WithTimeout plus
+// the caller's context) and RetryPolicy.MaxElapsed, the total time one call may
+// spend waiting between attempts. A wait is clamped to whichever allowance is
+// smaller, so a server hint (Retry-After, RateLimit-Reset) can never stretch
+// one call past its timeout, and the attempt count is capped by MaxAttempts.
 func doJSON[T any](ctx context.Context, t *transport, method, path string, q url.Values, body any, op string) (*T, error) {
 	ctx, cancel := context.WithTimeout(ctx, t.cfg.timeout)
 	defer cancel()
+	waitBudget := t.cfg.retry.normalized().MaxElapsed
 	var lastErr error
 	attempts := t.retryableAttempts(method)
 	for attempt := 0; attempt < attempts; attempt++ {
@@ -69,7 +76,16 @@ func doJSON[T any](ctx context.Context, t *transport, method, path string, q url
 			return nil, &TransportError{Op: op, Err: err}
 		}
 		if attempt > 0 {
-			delay := t.backoff(attempt, lastErr)
+			delay, ok := retryWait(ctx, t.backoff(attempt, lastErr), &waitBudget)
+			if !ok {
+				// No retry budget or deadline left to wait on. If the call's
+				// deadline already passed, report the timeout rather than the
+				// stale response error; otherwise surface the last failure.
+				if err := ctx.Err(); err != nil {
+					return nil, &TransportError{Op: op, Err: err}
+				}
+				return nil, lastErr
+			}
 			if sleepErr := sleepCtx(ctx, delay); sleepErr != nil {
 				return nil, &TransportError{Op: op, Err: sleepErr}
 			}
@@ -89,6 +105,34 @@ func doJSON[T any](ctx context.Context, t *transport, method, path string, q url
 		}
 	}
 	return nil, lastErr
+}
+
+// retryWait returns the wait before the next attempt, clamped to the remaining
+// retry budget and the remaining overall deadline. The budget is reduced by the
+// actual wait. ok is false when no allowance remains, meaning the call must
+// stop and surface its last failure.
+func retryWait(ctx context.Context, d time.Duration, budget *time.Duration) (time.Duration, bool) {
+	if d < 0 {
+		d = 0
+	}
+	allowance := *budget
+	if deadline, ok := ctx.Deadline(); ok {
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return 0, false
+		}
+		if remaining < allowance {
+			allowance = remaining
+		}
+	}
+	if allowance <= 0 {
+		return 0, false
+	}
+	if d > allowance {
+		d = allowance
+	}
+	*budget -= d
+	return d, true
 }
 
 func (t *transport) retryableAttempts(method string) int {

@@ -5,6 +5,13 @@ The format is based on Keep a Changelog, and this project adheres to Semantic Ve
 
 ## [Unreleased]
 
+### Added
+- `RetryPolicy.MaxElapsed`: an explicit total wait budget per call, configured with `WithRetryPolicy`. Retries stop when either the attempt cap or the wait budget is exhausted.
+
+### Fixed
+- Bound retry waits to the remaining retry budget and overall deadline so a large `Retry-After`/`RateLimit-Reset` hint can no longer stretch a single call toward its timeout; attempt count and elapsed time are now predictable.
+- Close the chat stream's events channel promptly on `Close` or context cancellation, stop reading the upstream body, and report `context.Canceled` from `Err()` so the cancellation reason is observable.
+
 ## [0.3.2] - 2026-11-15
 
 ### Fixed
