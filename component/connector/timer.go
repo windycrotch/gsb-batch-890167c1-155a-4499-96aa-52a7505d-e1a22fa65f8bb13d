@@ -6,14 +6,13 @@ import (
 	"time"
 )
 
-
 type Timers struct {
-	dispatcher  *timer.Dispatcher
+	dispatcher         *timer.Dispatcher
 	timerDispatcherLen int
-	chanJob		chan *TimeJob
-	chanStop	chan *timer.Timer
-	closed 		bool
-	lock 		sync.RWMutex
+	chanJob            chan *TimeJob
+	chanStop           chan *timer.Timer
+	closed             bool
+	lock               sync.RWMutex
 }
 
 func NewTimer() *Timers {
@@ -26,9 +25,9 @@ func NewTimer() *Timers {
 }
 
 type TimeJob struct {
-	timeout 	time.Duration
+	timeout  time.Duration
 	cronExpr *timer.CronExpr
-	f 		func()
+	f        func()
 }
 
 func (t *Timers) RunTimer(closeSig chan bool) {
@@ -78,12 +77,22 @@ func (t *Timers) CronFunc(cronExpr *timer.CronExpr, cb func()) *timer.Cron {
 	return t.dispatcher.CronFunc(cronExpr, cb)
 }
 
-func (t *Timers) ClearTimeout(handler *timer.Timer){
+func (t *Timers) ClearTimeout(handler *timer.Timer) {
 	t.lock.RLock()
 	if t.closed {
 		t.lock.RUnlock()
 		return
 	}
 	t.lock.RUnlock()
-	t.chanStop <- handler
+	// Never block connection cleanup (especially during mass shutdown): if the
+	// dispatcher has stopped or its channel is saturated, fall through. The
+	// timer fires later at most once and its callback closes an already-closed
+	// agent idempotently, so skipping the stop request is harmless.
+	select {
+	case t.chanStop <- handler:
+	default:
+		if handler != nil {
+			handler.Stop()
+		}
+	}
 }

@@ -5,13 +5,15 @@ import (
 	"github.com/gorilla/websocket"
 	"net"
 	"sync"
+	"sync/atomic"
 )
 
 type WebsocketConnSet map[*websocket.Conn]struct{}
 
 type WSConn struct {
 	sync.Mutex
-	conn      *websocket.Conn
+	conn   *websocket.Conn
+	closed int32
 }
 
 func newWSConn(conn *websocket.Conn, pendingWriteNum int, maxMsgLen uint32) *WSConn {
@@ -21,10 +23,17 @@ func newWSConn(conn *websocket.Conn, pendingWriteNum int, maxMsgLen uint32) *WSC
 	return wsConn
 }
 
+// Close is idempotent: repeated calls from kick, disconnect and shutdown
+// paths never double-close the underlying socket.
 func (wsConn *WSConn) Close() {
+	if !atomic.CompareAndSwapInt32(&wsConn.closed, 0, 1) {
+		return
+	}
 	wsConn.Lock()
 	defer wsConn.Unlock()
-	wsConn.conn.UnderlyingConn().(*net.TCPConn).SetLinger(0)
+	if tc, ok := wsConn.conn.UnderlyingConn().(*net.TCPConn); ok {
+		tc.SetLinger(0)
+	}
 	wsConn.conn.Close()
 }
 
@@ -53,5 +62,8 @@ func (wsConn *WSConn) ReadMsg(buf *bytes.Buffer) error {
 }
 
 func (wsConn *WSConn) WriteMessage(buf []byte) error {
+	if atomic.LoadInt32(&wsConn.closed) == 1 {
+		return errConnClosed
+	}
 	return wsConn.conn.WriteMessage(websocket.BinaryMessage, buf)
 }

@@ -5,13 +5,15 @@ import (
 	"io"
 	"net"
 	"sync"
+	"sync/atomic"
 )
 
 type ConnSet map[net.Conn]struct{}
 
 type TCPConn struct {
 	sync.Mutex
-	conn      net.Conn
+	conn   net.Conn
+	closed int32
 }
 
 func newTCPConn(conn net.Conn) *TCPConn {
@@ -21,10 +23,16 @@ func newTCPConn(conn net.Conn) *TCPConn {
 	return tcpConn
 }
 
+// Close is idempotent.
 func (tcpConn *TCPConn) Close() {
+	if !atomic.CompareAndSwapInt32(&tcpConn.closed, 0, 1) {
+		return
+	}
 	tcpConn.Lock()
 	defer tcpConn.Unlock()
-	tcpConn.conn.(*net.TCPConn).SetLinger(0)
+	if tc, ok := tcpConn.conn.(*net.TCPConn); ok {
+		tc.SetLinger(0)
+	}
 	tcpConn.conn.Close()
 }
 
@@ -46,6 +54,9 @@ func (tcpConn *TCPConn) ReadMsg(buf *bytes.Buffer) error {
 }
 
 func (tcpConn *TCPConn) WriteMessage(buf []byte) error {
+	if atomic.LoadInt32(&tcpConn.closed) == 1 {
+		return errConnClosed
+	}
 	_, err := tcpConn.conn.Write(buf)
 	return err
 }

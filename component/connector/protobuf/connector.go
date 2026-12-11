@@ -12,27 +12,27 @@ import (
 	"github.com/kudoochui/kudos/service/codecService"
 )
 
-type Connector struct{
-	opts 			*Options
-	nodeId			string
-	sessions		*connector.SessionMap
-	sessionRemote	*connector.SessionRemote
-	channelRemote 	*connector.ChannelRemote
-	customerRoute 	rpc.CustomerRoute
+type Connector struct {
+	opts          *Options
+	nodeId        string
+	sessions      *connector.SessionMap
+	sessionRemote *connector.SessionRemote
+	channelRemote *connector.ChannelRemote
+	customerRoute rpc.CustomerRoute
 	//remote			*remote.Remote
-	proxy 			*proxy.Proxy
-	handlerFilter 	filter.Filter
-	connection 		connector.Connection
-	timers 			*connector.Timers
-	wsServer 		*network.WSServer
-	tcpServer 		*network.TCPServer
+	proxy         *proxy.Proxy
+	handlerFilter filter.Filter
+	connection    connector.Connection
+	timers        *connector.Timers
+	wsServer      *network.WSServer
+	tcpServer     *network.TCPServer
 }
 
-func NewConnector(opts ...Option) *Connector{
+func NewConnector(opts ...Option) *Connector {
 	options := newOptions(opts...)
 	c := &Connector{
-		opts:			options,
-		sessions:		 &connector.SessionMap{},
+		opts:     options,
+		sessions: connector.NewSessionMap(),
 	}
 	c.sessionRemote = connector.NewSessionRemote(c)
 	c.channelRemote = connector.NewChannelRemote(c)
@@ -67,7 +67,9 @@ func (c *Connector) OnRun(closeSig chan bool) {
 		c.wsServer.KeyFile = c.opts.KeyFile
 		c.wsServer.NewAgent = func(conn *network.WSConn) network.Agent {
 			a := NewAgent(conn, c)
-			c.sessions.AddSession(a)
+			if err := c.sessions.AddSession(a); err != nil {
+				log.Debug("reject new ws session while shutting down: %v", err)
+			}
 			return a
 		}
 	}
@@ -82,7 +84,9 @@ func (c *Connector) OnRun(closeSig chan bool) {
 		//c.tcpServer.LittleEndian = c.opts.LittleEndian
 		c.tcpServer.NewAgent = func(conn *network.TCPConn) network.Agent {
 			a := NewAgent(conn, c)
-			c.sessions.AddSession(a)
+			if err := c.sessions.AddSession(a); err != nil {
+				log.Debug("reject new tcp session while shutting down: %v", err)
+			}
 			return a
 		}
 	}
@@ -98,6 +102,9 @@ func (c *Connector) OnRun(closeSig chan bool) {
 }
 
 func (c *Connector) OnDestroy() {
+	// Refuse new registrations first, then stop listeners and close every
+	// live connection; OnClose drains the registry so the count reaches zero.
+	c.sessions.Shutdown()
 	if c.wsServer != nil {
 		c.wsServer.Close()
 		log.Info("websocket server %s closed", c.opts.WSAddr)
@@ -106,9 +113,12 @@ func (c *Connector) OnDestroy() {
 		c.tcpServer.Close()
 		log.Info("tcp server %s closed", c.opts.TCPAddr)
 	}
+	if count := c.sessions.GetSessionCount(); count != 0 {
+		log.Warning("connector destroyed with %d residual sessions", count)
+	}
 }
 
-func (c *Connector) Route(f rpc.CustomerRoute){
+func (c *Connector) Route(f rpc.CustomerRoute) {
 	c.customerRoute = f
 }
 
@@ -121,6 +131,6 @@ func (c *Connector) SetHandlerFilter(f filter.Filter) {
 	c.handlerFilter = f
 }
 
-func (c* Connector) GetSessionMap() *connector.SessionMap {
+func (c *Connector) GetSessionMap() *connector.SessionMap {
 	return c.sessions
 }

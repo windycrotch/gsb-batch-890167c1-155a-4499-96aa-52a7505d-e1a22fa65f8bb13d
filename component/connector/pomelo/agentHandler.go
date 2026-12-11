@@ -15,23 +15,28 @@ import (
 )
 
 const (
-	CODE_OK = 200
-	CODE_USE_ERROR = 500
+	CODE_OK         = 200
+	CODE_USE_ERROR  = 500
 	CODE_OLD_CLIENT = 501
 )
 
 type agentHandler struct {
-	agent 	*agent
+	agent        *agent
 	timerHandler *timer.Timer
 }
 
 func NewAgentHandler(a *agent) *agentHandler {
-	return &agentHandler{agent:a}
+	return &agentHandler{agent: a}
 }
 
 func (h *agentHandler) Handle(buffer *bytes.Buffer) {
+	// Once the connection has been kicked/superseded it stops processing any
+	// inbound package immediately, well before the OS socket finishes closing.
+	if h.agent.IsClosed() {
+		return
+	}
 	pkgType, body := pkg.Decode(buffer.Bytes())
- 	switch pkgType {
+	switch pkgType {
 	case pkg.TYPE_HANDSHAKE:
 		h.handleHandshake(pkgType, body)
 	case pkg.TYPE_HANDSHAKE_ACK:
@@ -65,16 +70,23 @@ func (h *agentHandler) handleHandshake(pkgType int, body []byte) {
 	sys["useDict"] = true
 	sys["dict"] = msgService.GetMsgService().GetMsgMap()
 
-	bin,_ := json.Marshal(res)
+	bin, _ := json.Marshal(res)
 	buffer := pkg.Encode(pkg.TYPE_HANDSHAKE, bin)
 	h.agent.Write(buffer)
 }
 
 func (h *agentHandler) handleHandshakeAck(pkgType int, body []byte) {
+	// Handshake finished: the connection now counts as fully established and
+	// may carry business traffic. Connections that die before this point are
+	// still removed cleanly because AddSession/DelSession stay balanced.
+	h.agent.MarkActive()
 	h.handleHeartbeat(pkgType, body)
 }
 
 func (h *agentHandler) handleHeartbeat(pkgType int, body []byte) {
+	if h.agent.IsClosed() {
+		return
+	}
 	buffer := pkg.Encode(pkg.TYPE_HEARTBEAT, nil)
 	h.agent.Write(buffer)
 
@@ -90,6 +102,13 @@ func (h *agentHandler) handleHeartbeat(pkgType int, body []byte) {
 }
 
 func (h *agentHandler) handleData(pkgType int, body []byte) {
+	// Business messages are only accepted from an active, non-closed agent.
+	// After a kick the state flips to closed synchronously, so no business
+	// request can be dispatched within the kick window.
+	if !h.agent.IsActive() || h.agent.IsClosed() {
+		log.Debug("drop data package on inactive/closed session %d", h.agent.session.GetSessionId())
+		return
+	}
 	msgId, msgType, route, data := message.Decode(body)
 	//_ = msgId
 	_ = msgType
@@ -101,8 +120,8 @@ func (h *agentHandler) handleData(pkgType int, body []byte) {
 	}
 
 	args := &rpc.Args{
-		MsgId: msgId,
-		MsgReq:  data,
+		MsgId:  msgId,
+		MsgReq: data,
 	}
 
 	msgResp := reflect.New(msgInfo.MsgRespType.Elem()).Interface()
@@ -121,8 +140,8 @@ func (h *agentHandler) handleData(pkgType int, body []byte) {
 		if err != nil {
 			log.Error("customer route error: %v", err)
 			reply := &rpc.Reply{
-				Code:    CODE_USE_ERROR,
-				ErrMsg:  err.Error(),
+				Code:   CODE_USE_ERROR,
+				ErrMsg: err.Error(),
 			}
 			h.agent.WriteResponse(msgId, reply)
 			return
@@ -132,13 +151,12 @@ func (h *agentHandler) handleData(pkgType int, body []byte) {
 		h.agent.connector.handlerFilter.Before(servicePath+"."+serviceName, args)
 	}
 	h.agent.connector.proxy.Go(nodeName, servicePath, serviceName, h.agent.session, args, msgResp, h.agent.chanRet)
-	//rpcClientService.GetRpcClientService().Go(nodeName, servicePath, serviceName, h.agent.session, args, msgResp, h.agent.chanRet)
 }
 
-func (h *agentHandler) processError(code int){
+func (h *agentHandler) processError(code int) {
 	r := make(map[string]int)
 	r["code"] = code
-	bin,_ := json.Marshal(r)
+	bin, _ := json.Marshal(r)
 	buffer := pkg.Encode(pkg.TYPE_HANDSHAKE, bin)
 	h.agent.Write(buffer)
 }

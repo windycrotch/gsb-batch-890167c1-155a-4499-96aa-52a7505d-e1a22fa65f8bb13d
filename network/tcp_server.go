@@ -1,28 +1,23 @@
 package network
 
 import (
-	"net"
 	"github.com/kudoochui/kudos/log"
+	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
 type TCPServer struct {
-	Addr            string
-	MaxConnNum      int
-	NewAgent        func(*TCPConn) Agent
-	ln              net.Listener
-	conns           ConnSet
-	mutexConns      sync.Mutex
-	wgLn            sync.WaitGroup
-	wgConns         sync.WaitGroup
-
-	// msg parser
-	//LenMsgLen    int
-	//MinMsgLen    uint32
-	//MaxMsgLen    uint32
-	//LittleEndian bool
-	//msgParser    *MsgParser
+	Addr       string
+	MaxConnNum int
+	NewAgent   func(*TCPConn) Agent
+	ln         net.Listener
+	conns      ConnSet
+	mutexConns sync.Mutex
+	wgLn       sync.WaitGroup
+	wgConns    sync.WaitGroup
+	closed     int32
 }
 
 func (server *TCPServer) Start() {
@@ -74,6 +69,12 @@ func (server *TCPServer) run() {
 		tempDelay = 0
 
 		server.mutexConns.Lock()
+		// conns is nil-ed out by Close; refuse any late accept.
+		if server.conns == nil {
+			server.mutexConns.Unlock()
+			conn.Close()
+			return
+		}
 		if len(server.conns) >= server.MaxConnNum {
 			server.mutexConns.Unlock()
 			conn.Close()
@@ -93,7 +94,9 @@ func (server *TCPServer) run() {
 			// cleanup
 			tcpConn.Close()
 			server.mutexConns.Lock()
-			delete(server.conns, conn)
+			if server.conns != nil {
+				delete(server.conns, conn)
+			}
 			server.mutexConns.Unlock()
 			agent.OnClose()
 
@@ -102,15 +105,38 @@ func (server *TCPServer) run() {
 	}
 }
 
+// Close stops accepting, closes all connections and waits bounded time for
+// cleanup so the connector shutdown always finishes inside the 3s budget.
 func (server *TCPServer) Close() {
+	server.CloseWithTimeout(defaultShutdownTimeout)
+}
+
+func (server *TCPServer) CloseWithTimeout(timeout time.Duration) {
+	if !atomic.CompareAndSwapInt32(&server.closed, 0, 1) {
+		return
+	}
+	// 1. Stop accepting.
 	server.ln.Close()
 	server.wgLn.Wait()
 
+	// 2. Force-close every live connection.
 	server.mutexConns.Lock()
 	for conn := range server.conns {
 		conn.Close()
 	}
+	conns := server.conns
 	server.conns = nil
 	server.mutexConns.Unlock()
-	server.wgConns.Wait()
+
+	// 3. Bounded wait for per-connection cleanup.
+	done := make(chan struct{})
+	go func() {
+		server.wgConns.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(timeout):
+		log.Warning("tcp shutdown timed out after %v with %d connections still draining", timeout, len(conns))
+	}
 }
