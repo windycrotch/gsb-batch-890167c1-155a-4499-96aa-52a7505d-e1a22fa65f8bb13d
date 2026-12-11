@@ -213,6 +213,14 @@ listener:
 func (server *Server) handleConnection(conn net.Conn) {
 	boundDN := "" // "" == anonymous
 
+	// LDAP response packets are small and are written one at a time while a
+	// search is streaming. Without TCP_NODELAY, Nagle's algorithm combined with
+	// delayed ACKs adds tens of milliseconds of latency to every other write,
+	// which shows up directly in search latency.
+	if tcpConn, ok := conn.(*net.TCPConn); ok {
+		_ = tcpConn.SetNoDelay(true)
+	}
+
 handler:
 	for {
 		// Read incoming LDAP packet.
@@ -411,12 +419,20 @@ handler:
 			if doneControls, err := HandleSearchRequest(req, &controls, messageID, boundDN, server, conn); err != nil {
 				// TODO: make this more testable/better err handling - stop using log, stop using breaks?
 				logger.V(1).Info("handleSearchRequest", "error", err.Error())
-				e := err.(*ldap.Error)
+				e, ok := err.(*ldap.Error)
+				if !ok {
+					e = &ldap.Error{
+						ResultCode: uint16(ldap.LDAPResultOperationsError),
+						Err:        err,
+					}
+				}
 				if err = sendPacket(conn, encodeSearchDone(messageID, LDAPResultCode(e.ResultCode), doneControls)); err != nil {
 					logger.Error(err, "sendPacket error")
 					break handler
 				}
-				break handler
+				// A failed search (for example an invalid paging cookie) is a
+				// per-request result code, not a protocol failure: the client
+				// may continue using the connection for further operations.
 			} else {
 				if err = sendPacket(conn, encodeSearchDone(messageID, ldap.LDAPResultSuccess, doneControls)); err != nil {
 					logger.Error(err, "sendPacket error")
