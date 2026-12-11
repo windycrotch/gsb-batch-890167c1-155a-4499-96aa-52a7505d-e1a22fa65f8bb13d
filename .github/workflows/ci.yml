@@ -1,0 +1,97 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        module: [".", "authkit", "authkit/features", "authkit/postgres", "authkit/ratelimit", "authkit/sqlite"]
+    defaults:
+      run:
+        working-directory: ${{ matrix.module }}
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5434:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 2s
+          --health-timeout 2s
+          --health-retries 15
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        with:
+          go-version-file: ${{ matrix.module }}/go.mod
+      - run: go test -race -covermode=atomic -coverprofile=cover.out ./...
+      - run: go vet ./...
+      - if: matrix.module == 'authkit/sqlite'
+        run: GOOS=darwin GOARCH=arm64 go vet ./...
+
+  lint:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        module: [".", "authkit", "authkit/features", "authkit/postgres", "authkit/ratelimit", "authkit/sqlite"]
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        with:
+          go-version-file: ${{ matrix.module }}/go.mod
+      - uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
+        with:
+          version: v2.14.0
+          install-mode: goinstall
+          working-directory: ${{ matrix.module }}
+
+  react-auth:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: react-auth
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+        with:
+          version: 11
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: 22
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm run cover
+      - run: pnpm exec oxlint
+      - run: pnpm exec eslint .
+      - run: pnpm run pot
+      - run: pnpm run catalogs
+      - run: git diff --exit-code -- languages src/languages
+      - run: pnpm run build
+      - run: node --input-type=module -e "const { catalogFor } = await import('./dist/languages.js'); for (const locale of ['es-ES', 'fr-FR']) { if ((await catalogFor(locale)) === undefined) { process.exit(1) } }"
+
+  vulncheck:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        module: [".", "authkit", "authkit/features", "authkit/postgres", "authkit/ratelimit", "authkit/sqlite"]
+    defaults:
+      run:
+        working-directory: ${{ matrix.module }}
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        with:
+          go-version-file: ${{ matrix.module }}/go.mod
+      - run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...

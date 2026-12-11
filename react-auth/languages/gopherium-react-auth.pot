@@ -1,0 +1,380 @@
+msgid ""
+msgstr ""
+"Project-Id-Version: gopherium-react-auth\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=utf-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Plural-Forms: nplurals=2; plural=(n != 1);\n"
+"X-Domain: gopherium-react-auth\n"
+
+msgid "\"%(name)s\" disabled."
+msgstr ""
+
+msgid "\"%(name)s\" enabled."
+msgstr ""
+
+msgid "%s user could not be disabled."
+msgid_plural "%s users could not be disabled."
+msgstr[0] ""
+msgstr[1] ""
+
+msgid "%s user could not be enabled."
+msgid_plural "%s users could not be enabled."
+msgstr[0] ""
+msgstr[1] ""
+
+msgid "%s user disabled."
+msgid_plural "%s users disabled."
+msgstr[0] ""
+msgstr[1] ""
+
+msgid "%s user enabled."
+msgid_plural "%s users enabled."
+msgstr[0] ""
+msgstr[1] ""
+
+msgid "Activation link"
+msgstr ""
+
+msgid "Add User"
+msgstr ""
+
+msgid "Avatar"
+msgstr ""
+
+msgid "Back to login"
+msgstr ""
+
+msgid "Cancel"
+msgstr ""
+
+msgid "Caps lock is on."
+msgstr ""
+
+msgid "Change role"
+msgstr ""
+
+msgid "Change role to…"
+msgstr ""
+
+msgid "Changed roles."
+msgstr ""
+
+msgid "Choose the role of %(name)s."
+msgstr ""
+
+msgid "Choose the role of %s user."
+msgid_plural "Choose the role of %s users."
+msgstr[0] ""
+msgstr[1] ""
+
+msgid "Confirm Password"
+msgstr ""
+
+msgid "Confirm use of weak password"
+msgstr ""
+
+msgid "Continue"
+msgstr ""
+
+msgid "Created"
+msgstr ""
+
+msgid "Disable"
+msgstr ""
+
+msgid "Done"
+msgstr ""
+
+msgid "Double-check your email address before continuing."
+msgstr ""
+
+msgid "Email"
+msgstr ""
+
+msgid "Enable"
+msgstr ""
+
+msgid "Generate password"
+msgstr ""
+
+msgid "Go to login"
+msgstr ""
+
+msgid "Hide"
+msgstr ""
+
+msgid "Hide password"
+msgstr ""
+
+msgid "Hint: The password should be at least %d character long. To make it stronger, use upper and lower case letters, numbers, and symbols like ! \" ? $ %% ^ & )."
+msgid_plural "Hint: The password should be at least %d characters long. To make it stronger, use upper and lower case letters, numbers, and symbols like ! \" ? $ %% ^ & )."
+msgstr[0] ""
+msgstr[1] ""
+
+msgid "If that address has an account, a reset link is on its way."
+msgstr ""
+
+msgid "Important:"
+msgstr ""
+
+msgid "Invalid email or password."
+msgstr ""
+
+msgid "Invalid user ID."
+msgstr ""
+
+msgid "Invitation sent to \"%(name)s\"."
+msgstr ""
+
+msgid "Loading…"
+msgstr ""
+
+msgid "Log in"
+msgstr ""
+
+msgid "Log out"
+msgstr ""
+
+msgid "Login failed, please try again."
+msgstr ""
+
+msgid "Logout failed, please try again."
+msgstr ""
+
+msgid "Lost your password?"
+msgstr ""
+
+msgid "Manage who can sign in and what they can do."
+msgstr ""
+
+msgid "Name"
+msgstr ""
+
+msgid "No mail server is configured. Deliver the activation link by hand."
+msgstr ""
+
+msgid "No users yet"
+msgstr ""
+
+msgid "Password"
+msgstr ""
+
+msgid "Please copy the setup code from the file and paste it below."
+msgstr ""
+
+msgid "Please provide a name."
+msgstr ""
+
+msgid "Resend invitation"
+msgstr ""
+
+msgid "Role"
+msgstr ""
+
+msgid "Role changed for \"%(name)s\"."
+msgstr ""
+
+msgid "Search users…"
+msgstr ""
+
+msgid "Send a new invitation to \"%(name)s\" (%(email)s)? The link sent before stops working."
+msgstr ""
+
+msgid "Send reset link"
+msgstr ""
+
+msgid "Set password"
+msgstr ""
+
+msgid "Setup code"
+msgstr ""
+
+msgid "Show"
+msgstr ""
+
+msgid "Show password"
+msgstr ""
+
+msgid "Somebody must be able to manage users."
+msgstr ""
+
+msgid "Something went wrong."
+msgstr ""
+
+msgid "Sorry, that is not a valid email address. Email addresses look like <code>username@example.com</code>."
+msgstr ""
+
+msgid "Sorry, you are not allowed to create users."
+msgstr ""
+
+msgid "Sorry, you are not allowed to edit this user."
+msgstr ""
+
+msgid "Sorry, you are not allowed to edit users."
+msgstr ""
+
+msgid "Sorry, you are not allowed to give users that role."
+msgstr ""
+
+msgid "Status"
+msgstr ""
+
+msgid "The account could not be created, please try again."
+msgstr ""
+
+msgid "The email address is not correct."
+msgstr ""
+
+msgid "The invitation could not be sent."
+msgstr ""
+
+msgid "The password could not be set, please try again."
+msgstr ""
+
+msgid "The request failed, please try again."
+msgstr ""
+
+msgid "The role could not be changed."
+msgstr ""
+
+msgid "The role of %s user could not be changed."
+msgid_plural "The roles of %s users could not be changed."
+msgstr[0] ""
+msgstr[1] ""
+
+msgid "The role of that account just changed. Reload the page and try again."
+msgstr ""
+
+msgid "The setup code file cannot be used. Please check it and try again."
+msgstr ""
+
+msgid "The site is starting. Please wait a moment and try again."
+msgstr ""
+
+msgid "The user could not be disabled."
+msgstr ""
+
+msgid "The user could not be enabled."
+msgstr ""
+
+msgid "This email is already registered. Please choose another one."
+msgstr ""
+
+msgid "This link is no longer valid. Ask for a new one."
+msgstr ""
+
+msgid "This link is no longer valid. Ask the person who invited you for a new one."
+msgstr ""
+
+msgid "This name is too long."
+msgstr ""
+
+msgid "This password is too long."
+msgstr ""
+
+msgid "To ensure this site is securely set up by its owner, a setup code has been written to a file on the server."
+msgstr ""
+
+msgid "Too many attempts. Please try again later."
+msgstr ""
+
+msgid "Too many attempts. Please wait a minute and try again."
+msgstr ""
+
+msgid "Try again"
+msgstr ""
+
+msgid "Unlock %s"
+msgstr ""
+
+msgid "Users could not be loaded."
+msgstr ""
+
+msgid "You appear to have already set up this site."
+msgstr ""
+
+msgid "You cannot change your own role."
+msgstr ""
+
+msgid "You cannot disable your own account."
+msgstr ""
+
+msgid "You will need this password to log in. Please store it in a secure location."
+msgstr ""
+
+msgid "Your Email"
+msgstr ""
+
+msgid "Your password is set. Sign in with it."
+msgstr ""
+
+msgid "Your setup code appears to be invalid. Please copy it again from the setup code file."
+msgstr ""
+
+msgid "Your setup code has expired. A new one is waiting in the setup code file."
+msgstr ""
+
+msgid "invalid invitation details"
+msgstr ""
+
+msgid "invalid password details"
+msgstr ""
+
+msgid "invalid user details"
+msgstr ""
+
+msgid "the account could not be updated"
+msgstr ""
+
+msgctxt "admin section"
+msgid "Users"
+msgstr ""
+
+msgctxt "field label"
+msgid "Email"
+msgstr ""
+
+msgctxt "field label"
+msgid "Name"
+msgstr ""
+
+msgctxt "no user roles"
+msgid "None"
+msgstr ""
+
+msgctxt "password strength"
+msgid "Medium"
+msgstr ""
+
+msgctxt "password strength"
+msgid "Password strength unknown"
+msgstr ""
+
+msgctxt "password strength"
+msgid "Strong"
+msgstr ""
+
+msgctxt "password strength"
+msgid "Very weak"
+msgstr ""
+
+msgctxt "password strength"
+msgid "Weak"
+msgstr ""
+
+msgctxt "role"
+msgid "No role"
+msgstr ""
+
+msgctxt "user status"
+msgid "Active"
+msgstr ""
+
+msgctxt "user status"
+msgid "Disabled"
+msgstr ""
+
+msgctxt "user status"
+msgid "Invited"
+msgstr ""

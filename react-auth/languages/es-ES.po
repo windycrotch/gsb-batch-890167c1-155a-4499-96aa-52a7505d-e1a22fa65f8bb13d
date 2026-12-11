@@ -1,0 +1,435 @@
+msgid ""
+msgstr ""
+"Project-Id-Version: gopherium-react-auth\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Plural-Forms: nplurals=3; plural=((n == 1) ? 0 : ((n != 0 && n % 1000000 == 0) ? 1 : 2));\n"
+"X-Domain: gopherium-react-auth\n"
+"Language: es-ES\n"
+
+#, fuzzy
+msgid "\"%(name)s\" disabled."
+msgstr "«%(name)s» se ha desactivado."
+
+#, fuzzy
+msgid "\"%(name)s\" enabled."
+msgstr "«%(name)s» se ha activado."
+
+#, fuzzy
+msgid "%s user could not be disabled."
+msgid_plural "%s users could not be disabled."
+msgstr[0] "No se ha podido desactivar %s usuario."
+msgstr[1] "No se han podido desactivar %s de usuarios."
+msgstr[2] "No se han podido desactivar %s usuarios."
+
+#, fuzzy
+msgid "%s user could not be enabled."
+msgid_plural "%s users could not be enabled."
+msgstr[0] "No se ha podido activar %s usuario."
+msgstr[1] "No se han podido activar %s de usuarios."
+msgstr[2] "No se han podido activar %s usuarios."
+
+#, fuzzy
+msgid "%s user disabled."
+msgid_plural "%s users disabled."
+msgstr[0] "%s usuario desactivado."
+msgstr[1] "%s de usuarios desactivados."
+msgstr[2] "%s usuarios desactivados."
+
+#, fuzzy
+msgid "%s user enabled."
+msgid_plural "%s users enabled."
+msgstr[0] "%s usuario activado."
+msgstr[1] "%s de usuarios activados."
+msgstr[2] "%s usuarios activados."
+
+msgid "Activation link"
+msgstr "Enlace de activación"
+
+msgid "Add User"
+msgstr "Añadir usuario"
+
+msgid "Avatar"
+msgstr "Avatar"
+
+msgid "Back to login"
+msgstr "Volver al inicio de sesión"
+
+msgid "Cancel"
+msgstr "Cancelar"
+
+msgid "Caps lock is on."
+msgstr "El bloqueo de mayúsculas está activado."
+
+#, fuzzy
+msgid "Change role"
+msgstr "Cambiar el rol"
+
+#, fuzzy
+msgid "Change role to…"
+msgstr "Cambiar el rol a…"
+
+#, fuzzy
+msgid "Changed roles."
+msgstr "Roles cambiados."
+
+#, fuzzy
+msgid "Choose the role of %(name)s."
+msgstr "Elige el rol de %(name)s."
+
+#, fuzzy
+msgid "Choose the role of %s user."
+msgid_plural "Choose the role of %s users."
+msgstr[0] "Elige el rol de %s usuario."
+msgstr[1] "Elige el rol de %s de usuarios."
+msgstr[2] "Elige el rol de %s usuarios."
+
+msgid "Confirm Password"
+msgstr "Confirma la contraseña"
+
+msgid "Confirm use of weak password"
+msgstr "Confirma el uso de una contraseña débil."
+
+msgid "Continue"
+msgstr "Continuar"
+
+#, fuzzy
+msgid "Created"
+msgstr "Creado"
+
+msgid "Disable"
+msgstr "Desactivar"
+
+msgid "Done"
+msgstr "Hecho"
+
+msgid "Double-check your email address before continuing."
+msgstr "Comprueba bien tu dirección de correo electrónico antes de continuar."
+
+msgid "Email"
+msgstr "Correo electrónico"
+
+msgid "Enable"
+msgstr "Activar"
+
+msgid "Generate password"
+msgstr "Generar contraseña"
+
+msgid "Go to login"
+msgstr "Ir al inicio de sesión"
+
+msgid "Hide"
+msgstr "Ocultar"
+
+msgid "Hide password"
+msgstr "Ocultar la contraseña"
+
+#, fuzzy
+msgid "Hint: The password should be at least %d character long. To make it stronger, use upper and lower case letters, numbers, and symbols like ! \" ? $ %% ^ & )."
+msgid_plural "Hint: The password should be at least %d characters long. To make it stronger, use upper and lower case letters, numbers, and symbols like ! \" ? $ %% ^ & )."
+msgstr[0] "Sugerencia: La contraseña debe ser de al menos %d carácter. Para hacerla más fuerte usa mayúsculas y minúsculas, números y símbolos como ! \" ? $ %% ^ y )."
+msgstr[1] "Sugerencia: La contraseña debe ser de al menos %d de caracteres. Para hacerla más fuerte usa mayúsculas y minúsculas, números y símbolos como ! \" ? $ %% ^ y )."
+msgstr[2] "Sugerencia: La contraseña debe ser de al menos %d caracteres. Para hacerla más fuerte usa mayúsculas y minúsculas, números y símbolos como ! \" ? $ %% ^ y )."
+
+msgid "If that address has an account, a reset link is on its way."
+msgstr "Si esa dirección tiene una cuenta, le llegará un enlace para restablecerla."
+
+msgid "Important:"
+msgstr "Importante:"
+
+msgid "Invalid email or password."
+msgstr "Correo o contraseña no válidos."
+
+msgid "Invalid user ID."
+msgstr "ID de usuario no válido."
+
+#, fuzzy
+msgid "Invitation sent to \"%(name)s\"."
+msgstr "Invitación enviada a «%(name)s»."
+
+msgid "Loading…"
+msgstr "Cargando…"
+
+msgid "Log in"
+msgstr "Iniciar sesión"
+
+msgid "Log out"
+msgstr "Cerrar sesión"
+
+msgid "Login failed, please try again."
+msgstr "No se pudo iniciar sesión, inténtalo de nuevo."
+
+msgid "Logout failed, please try again."
+msgstr "No se pudo cerrar sesión, inténtalo de nuevo."
+
+msgid "Lost your password?"
+msgstr "¿Has olvidado tu contraseña?"
+
+#, fuzzy
+msgid "Manage who can sign in and what they can do."
+msgstr "Gestiona quién puede entrar y qué puede hacer."
+
+msgid "Name"
+msgstr "Nombre"
+
+msgid "No mail server is configured. Deliver the activation link by hand."
+msgstr "No hay servidor de correo configurado. Entrega el enlace de activación a mano."
+
+#, fuzzy
+msgid "No users yet"
+msgstr "Todavía no hay usuarios"
+
+msgid "Password"
+msgstr "Contraseña"
+
+#, fuzzy
+msgid "Please copy the setup code from the file and paste it below."
+msgstr "Por favor, copia el código de configuración del archivo y pégalo abajo."
+
+#, fuzzy
+msgid "Please provide a name."
+msgstr "Por favor, facilita un nombre."
+
+#, fuzzy
+msgid "Resend invitation"
+msgstr "Reenviar invitación"
+
+#, fuzzy
+msgid "Role"
+msgstr "Rol"
+
+#, fuzzy
+msgid "Role changed for \"%(name)s\"."
+msgstr "Rol de «%(name)s» cambiado."
+
+#, fuzzy
+msgid "Search users…"
+msgstr "Buscar usuarios…"
+
+#, fuzzy
+msgid "Send a new invitation to \"%(name)s\" (%(email)s)? The link sent before stops working."
+msgstr "¿Enviar una invitación nueva a «%(name)s» (%(email)s)? El enlace anterior dejará de funcionar."
+
+msgid "Send reset link"
+msgstr "Enviar enlace de restablecimiento"
+
+msgid "Set password"
+msgstr "Guardar contraseña"
+
+#, fuzzy
+msgid "Setup code"
+msgstr "Código de configuración"
+
+msgid "Show"
+msgstr "Mostrar"
+
+msgid "Show password"
+msgstr "Mostrar la contraseña"
+
+#, fuzzy
+msgid "Somebody must be able to manage users."
+msgstr "Alguien tiene que poder gestionar los usuarios."
+
+msgid "Something went wrong."
+msgstr "Algo ha ido mal."
+
+#, fuzzy
+msgid "Sorry, that is not a valid email address. Email addresses look like <code>username@example.com</code>."
+msgstr "Lo siento, esa no es una dirección de correo electrónico válida. Las direcciones de correo electrónico deben parecerse a <code>usuario@example.com</code>."
+
+msgid "Sorry, you are not allowed to create users."
+msgstr "Lo siento, no tienes permisos para crear usuarios."
+
+msgid "Sorry, you are not allowed to edit this user."
+msgstr "Lo siento, no tienes permisos para modificar este usuario."
+
+msgid "Sorry, you are not allowed to edit users."
+msgstr "Lo siento, no tienes permisos para editar usuarios."
+
+#, fuzzy
+msgid "Sorry, you are not allowed to give users that role."
+msgstr "Lo siento, no tienes permisos para dar ese rol a los usuarios."
+
+msgid "Status"
+msgstr "Estado"
+
+#, fuzzy
+msgid "The account could not be created, please try again."
+msgstr "No se pudo crear la cuenta, inténtalo de nuevo."
+
+msgid "The email address is not correct."
+msgstr "La dirección de correo electrónico no es correcta."
+
+msgid "The invitation could not be sent."
+msgstr "No se pudo enviar la invitación."
+
+msgid "The password could not be set, please try again."
+msgstr "No se pudo guardar la contraseña, inténtalo de nuevo."
+
+msgid "The request failed, please try again."
+msgstr "No se pudo completar la petición, inténtalo de nuevo."
+
+#, fuzzy
+msgid "The role could not be changed."
+msgstr "No se ha podido cambiar el rol."
+
+#, fuzzy
+msgid "The role of %s user could not be changed."
+msgid_plural "The roles of %s users could not be changed."
+msgstr[0] "No se ha podido cambiar el rol de %s usuario."
+msgstr[1] "No se han podido cambiar los roles de %s de usuarios."
+msgstr[2] "No se han podido cambiar los roles de %s usuarios."
+
+#, fuzzy
+msgid "The role of that account just changed. Reload the page and try again."
+msgstr "El rol de esa cuenta acaba de cambiar. Recarga la página e inténtalo de nuevo."
+
+#, fuzzy
+msgid "The setup code file cannot be used. Please check it and try again."
+msgstr "No se puede usar el archivo del código de configuración. Por favor, revísalo e inténtalo de nuevo."
+
+#, fuzzy
+msgid "The site is starting. Please wait a moment and try again."
+msgstr "El sitio se está iniciando. Por favor, espera un momento e inténtalo de nuevo."
+
+#, fuzzy
+msgid "The user could not be disabled."
+msgstr "No se ha podido desactivar el usuario."
+
+#, fuzzy
+msgid "The user could not be enabled."
+msgstr "No se ha podido activar el usuario."
+
+msgid "This email is already registered. Please choose another one."
+msgstr "Este correo electrónico ya está registrado. Por favor, elige otro."
+
+msgid "This link is no longer valid. Ask for a new one."
+msgstr "Este enlace ya no es válido. Pide uno nuevo."
+
+msgid "This link is no longer valid. Ask the person who invited you for a new one."
+msgstr "Este enlace ya no es válido. Pide uno nuevo a quien te invitó."
+
+#, fuzzy
+msgid "This name is too long."
+msgstr "Este nombre es demasiado largo."
+
+#, fuzzy
+msgid "This password is too long."
+msgstr "Esta contraseña es demasiado larga."
+
+#, fuzzy
+msgid "To ensure this site is securely set up by its owner, a setup code has been written to a file on the server."
+msgstr "Para garantizar que la persona propietaria configure este sitio de forma segura, se ha escrito un código de configuración en un archivo del servidor."
+
+#, fuzzy
+msgid "Too many attempts. Please try again later."
+msgstr "Demasiados intentos. Por favor, inténtalo de nuevo más tarde."
+
+msgid "Too many attempts. Please wait a minute and try again."
+msgstr "Demasiados intentos. Espera un minuto e inténtalo de nuevo."
+
+msgid "Try again"
+msgstr "Inténtalo de nuevo"
+
+#, fuzzy
+msgid "Unlock %s"
+msgstr "Desbloquear %s"
+
+msgid "Users could not be loaded."
+msgstr "No se han podido cargar los usuarios."
+
+#, fuzzy
+msgid "You appear to have already set up this site."
+msgstr "Parece que ya has configurado este sitio."
+
+#, fuzzy
+msgid "You cannot change your own role."
+msgstr "No puedes cambiar tu propio rol."
+
+#, fuzzy
+msgid "You cannot disable your own account."
+msgstr "No puedes desactivar tu propia cuenta."
+
+msgid "You will need this password to log in. Please store it in a secure location."
+msgstr "Necesitas esta contraseña para acceder. Por favor, guárdala en un lugar seguro."
+
+msgid "Your Email"
+msgstr "Tu correo electrónico"
+
+msgid "Your password is set. Sign in with it."
+msgstr "Tu contraseña está guardada. Inicia sesión con ella."
+
+#, fuzzy
+msgid "Your setup code appears to be invalid. Please copy it again from the setup code file."
+msgstr "Tu código de configuración parece que no es válido. Por favor, cópialo de nuevo del archivo del código de configuración."
+
+#, fuzzy
+msgid "Your setup code has expired. A new one is waiting in the setup code file."
+msgstr "Tu código de configuración ha caducado. Hay uno nuevo esperando en el archivo del código de configuración."
+
+msgid "invalid invitation details"
+msgstr "datos de invitación no válidos"
+
+msgid "invalid password details"
+msgstr "datos de contraseña no válidos"
+
+msgid "invalid user details"
+msgstr "datos de usuario no válidos"
+
+msgid "the account could not be updated"
+msgstr "no se ha podido actualizar la cuenta"
+
+msgctxt "admin section"
+msgid "Users"
+msgstr "Usuarios"
+
+msgctxt "field label"
+msgid "Email"
+msgstr "Correo"
+
+msgctxt "field label"
+msgid "Name"
+msgstr "Nombre"
+
+msgctxt "no user roles"
+msgid "None"
+msgstr "Ninguno"
+
+msgctxt "password strength"
+msgid "Medium"
+msgstr "Medio"
+
+msgctxt "password strength"
+msgid "Password strength unknown"
+msgstr "Fortaleza de la contraseña desconocida"
+
+msgctxt "password strength"
+msgid "Strong"
+msgstr "Fuerte"
+
+msgctxt "password strength"
+msgid "Very weak"
+msgstr "Muy débil"
+
+msgctxt "password strength"
+msgid "Weak"
+msgstr "Débil"
+
+#, fuzzy
+msgctxt "role"
+msgid "No role"
+msgstr "Sin rol"
+
+msgctxt "user status"
+msgid "Active"
+msgstr "Activo"
+
+msgctxt "user status"
+msgid "Disabled"
+msgstr "Desactivado"
+
+#, fuzzy
+msgctxt "user status"
+msgid "Invited"
+msgstr "Invitado"
