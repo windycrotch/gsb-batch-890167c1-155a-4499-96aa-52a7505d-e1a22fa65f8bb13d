@@ -1,0 +1,6 @@
+# GitHub-hosted GA image, absent from the pinned actionlint label list.
+# https://github.blog/changelog/2026-09-17-ubuntu-26-generally-available-and-latest-migration/
+self-hosted-runner:
+  labels:
+    - ubuntu-26.04
+    - ubuntu-26.04-arm

@@ -1,0 +1,115 @@
+name: Test Linux release archives
+on:
+  workflow_call:
+    inputs:
+      run-id:
+        required: true
+        type: string
+      version:
+        required: true
+        type: string
+      ref:
+        required: true
+        type: string
+  workflow_dispatch:
+    inputs:
+      run-id:
+        description: Release workflow run that prepared the archives
+        required: true
+      version:
+        description: Version without the leading v
+        required: true
+      ref:
+        description: Commit or branch whose integration test runs the archive
+        required: true
+        default: main
+permissions:
+  actions: read
+  contents: read
+defaults:
+  run:
+    shell: bash -eo pipefail {0}
+env:
+  GH_TOKEN: ${{ github.token }}
+  GH_REPO: ${{ github.repository }}
+  RUN_ID: ${{ inputs.run-id }}
+  PASSLET_VERSION: ${{ inputs.version }}
+jobs:
+  run:
+    name: Run ${{ matrix.arch }} archive
+    strategy:
+      matrix:
+        include:
+          - os: ubuntu-26.04
+            arch: amd64
+          - os: ubuntu-26.04-arm
+            arch: arm64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    env:
+      ARCH: ${{ matrix.arch }}
+    steps:
+      - name: Download and verify the archive and packages
+        working-directory: ${{ runner.temp }}
+        run: |
+          gh run download "$RUN_ID" --name passlet-release-assets --dir dist
+          cd dist
+          grep -E "  passlet_${PASSLET_VERSION}_linux_${ARCH}\.(tar\.gz|deb|rpm)\$" "passlet_${PASSLET_VERSION}_SHA256SUMS" > selected-sums
+          test "$(wc -l < selected-sums)" -eq 3
+          sha256sum --check --strict selected-sums
+          tar -xzf "passlet_${PASSLET_VERSION}_linux_${ARCH}.tar.gz" --directory .. passlet
+      - name: Run the Agent
+        working-directory: ${{ runner.temp }}
+        run: |
+          test "$(./passlet --version)" = "passlet $PASSLET_VERSION"
+          if ./passlet approver 2> approver.err; then
+            echo "passlet approver must refuse to run on Linux" >&2
+            exit 1
+          fi
+          grep -Fx 'error: approver_requires_the_macOS_build_of_Passlet' approver.err
+      - name: Install and remove the deb package
+        working-directory: ${{ runner.temp }}
+        run: |
+          sudo apt-get install --yes "./dist/passlet_${PASSLET_VERSION}_linux_${ARCH}.deb"
+          test "$(/usr/bin/passlet --version)" = "passlet $PASSLET_VERSION"
+          test -s /usr/share/passlet/skills/passlet/SKILL.md
+          sudo apt-get remove --yes passlet
+          test ! -e /usr/bin/passlet
+      - name: Install the rpm package on Fedora
+        working-directory: ${{ runner.temp }}
+        run: |
+          docker run --rm --volume "$PWD/dist:/dist:ro" --env PASSLET_VERSION --env ARCH fedora:45@sha256:a7d72ba2745b100a3351087472e5ee7b2450af7cf331e7673007e3817612839c \
+            sh -euc 'dnf install --assumeyes "/dist/passlet_${PASSLET_VERSION}_linux_${ARCH}.rpm"
+              test "$(passlet --version)" = "passlet $PASSLET_VERSION"'
+  integration:
+    name: NixOS SSH integration with the amd64 archive
+    runs-on: ubuntu-26.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ inputs.ref }}
+      - uses: cachix/install-nix-action@v32.1.0
+      - name: Prepare user cache directory
+        run: mkdir -p "$HOME/.cache/nix"
+      - name: Restore shared Linux Nix cache
+        uses: nix-community/cache-nix-action@v7.0.2
+        with:
+          primary-key: nix-v1-ubuntu-26.04-${{ runner.arch }}-${{ hashFiles('nix/flake.lock', 'nix/*.nix', 'default.nix', 'shell.nix', 'devenv.nix') }}
+          paths: ~/.cache/nix
+          save: false
+      - uses: teamniteo/gha-actions/nix@v49
+        with:
+          cache: devenv
+      - name: Enable KVM for the Nix build users
+        run: |
+          test -c /dev/kvm
+          sudo chmod 666 /dev/kvm
+      - name: Download and verify the archive
+        run: |
+          gh run download "$RUN_ID" --name passlet-release-assets --dir "$RUNNER_TEMP/dist"
+          archive="passlet_${PASSLET_VERSION}_linux_amd64.tar.gz"
+          (cd "$RUNNER_TEMP/dist" && grep -E "  ${archive}\$" "passlet_${PASSLET_VERSION}_SHA256SUMS" | sha256sum --check --strict -)
+          echo "AGENT_ARCHIVE=$RUNNER_TEMP/dist/$archive" >> "$GITHUB_ENV"
+      - run: nix-build nix/tests.nix --no-out-link --argstr agentArchive "$AGENT_ARCHIVE"

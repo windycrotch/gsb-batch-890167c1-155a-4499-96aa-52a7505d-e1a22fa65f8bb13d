@@ -1,0 +1,48 @@
+# Run from the Linux release staging directory, which content paths are relative to.
+name: passlet
+version: ${PASSLET_VERSION}
+arch: ${PASSLET_ARCH}
+platform: linux
+section: utils
+maintainer: Pareto Security <security@paretosecurity.com>
+description: Scoped, short-lived GitHub credentials for AI agents
+homepage: https://passlet.dev
+license: MIT
+rpm:
+  # Together with SOURCE_DATE_EPOCH from the dev shell, this makes rebuilds byte-identical.
+  buildhost: localhost
+contents:
+  - src: passlet
+    dst: /usr/bin/passlet
+  - src: README.md
+    dst: /usr/share/doc/passlet/README.md
+  - src: docs
+    dst: /usr/share/doc/passlet/docs
+  - src: skills
+    dst: /usr/share/passlet/skills
+  - src: LICENSE
+    dst: /usr/share/doc/passlet/copyright
+    packager: deb
+  - src: LICENSE
+    dst: /usr/share/licenses/passlet/LICENSE
+    type: license
+    packager: rpm
+  # RPM owns only the directories listed here; deb records them itself.
+  - dst: /usr/share/doc/passlet
+    type: dir
+    packager: rpm
+  - dst: /usr/share/doc/passlet/docs
+    type: dir
+    packager: rpm
+  - dst: /usr/share/licenses/passlet
+    type: dir
+    packager: rpm
+  - dst: /usr/share/passlet
+    type: dir
+    packager: rpm
+  - dst: /usr/share/passlet/skills
+    type: dir
+    packager: rpm
+  - dst: /usr/share/passlet/skills/passlet
+    type: dir
+    packager: rpm

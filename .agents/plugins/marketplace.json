@@ -1,0 +1,20 @@
+{
+  "name": "passlet",
+  "interface": {
+    "displayName": "Passlet"
+  },
+  "plugins": [
+    {
+      "name": "passlet-dev",
+      "source": {
+        "source": "local",
+        "path": "./plugins/passlet-dev"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_USE"
+      },
+      "category": "Developer Tools"
+    }
+  ]
+}
