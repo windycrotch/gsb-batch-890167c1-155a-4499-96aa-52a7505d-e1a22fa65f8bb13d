@@ -25,7 +25,7 @@ func withPushStatus(rawURL string, succeeded, failed int) (string, error) {
 	}
 
 	status := "up"
-	if failed > 0 {
+	if classifyBackup(succeeded, failed) != outcomeSuccess {
 		status = "down"
 	}
 
@@ -48,15 +48,17 @@ const (
 
 // backupEventType classifies a run. Every run previously reported
 // backups.complete, including one in which every repository failed, which left
-// the field useless for deciding whether to alert.
+// the field useless for deciding whether to alert. It derives from the same
+// classification as the other channels' titles so the webhook can never
+// disagree with them about the same round.
 func backupEventType(succeeded, failed int) string {
-	switch {
-	case failed == 0:
-		return eventBackupsComplete
-	case succeeded > 0:
+	switch classifyBackup(succeeded, failed) {
+	case outcomePartialFailure:
 		return eventBackupsWithErrors
-	default:
+	case outcomeTotalFailure:
 		return eventBackupsFailed
+	default:
+		return eventBackupsComplete
 	}
 }
 
@@ -98,18 +100,10 @@ func sendWebhook(c *retryablehttp.Client, sendTime sobaTime, results BackupResul
 		return fmt.Errorf("error marshalling webhook data: %w", err)
 	}
 
-	// Build a dedicated webhook client so webhook-specific retry tuning does
-	// not mutate the shared client used by provider HTTP calls. retryablehttp
-	// clients are non-copyable (sync.Once), so construct a fresh one.
-	wc := retryablehttp.NewClient()
-	if c != nil && c.HTTPClient != nil {
-		wc.HTTPClient = c.HTTPClient
-	}
-
-	wc.RetryMax = webhookRetryMax
-	wc.RetryWaitMin = webhookRetryWaitMin
-	wc.RetryWaitMax = webhookRetryWaitMax
-	wc.Logger = nil
+	// Build a dedicated webhook client with the notification retry budget so
+	// webhook-specific retry tuning does not mutate the shared client used by
+	// provider HTTP calls.
+	wc := newNotifyHTTPClient(c)
 
 	var req *retryablehttp.Request
 

@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/slack-go/slack"
@@ -28,14 +29,46 @@ const (
 	titleBackupsFailed    = "️🚨 soba backups failed"
 )
 
-func backupStatusTitle(succeeded, failed int) string {
+// backupOutcome is the single conclusion drawn from a backup round. Every
+// notification channel (titles, webhook event types, push-status heartbeats)
+// derives its wording from this one classification so the channels can never
+// disagree about the same round.
+type backupOutcome int
+
+const (
+	// outcomeSuccess: no failures. A round with nothing to report (0/0) lands
+	// here too - there is no failure to raise, and startup validation
+	// guarantees at least one provider ran.
+	outcomeSuccess backupOutcome = iota
+	// outcomePartialFailure: some repositories succeeded and some failed.
+	outcomePartialFailure
+	// outcomeTotalFailure: failures occurred and nothing succeeded.
+	outcomeTotalFailure
+)
+
+// classifyBackup reduces a round's counts to its outcome. Any failure means
+// the round is not a success; partial and total failure are distinguished so
+// consumers can alert differently on "some repos missing" vs "everything
+// failed".
+func classifyBackup(succeeded, failed int) backupOutcome {
 	switch {
-	case succeeded > 0 && failed == 0:
-		return titleBackupsSucceeded
 	case failed > 0 && succeeded > 0:
-		return titleBackupsErrors
+		return outcomePartialFailure
+	case failed > 0:
+		return outcomeTotalFailure
 	default:
+		return outcomeSuccess
+	}
+}
+
+func backupStatusTitle(succeeded, failed int) string {
+	switch classifyBackup(succeeded, failed) {
+	case outcomePartialFailure:
+		return titleBackupsErrors
+	case outcomeTotalFailure:
 		return titleBackupsFailed
+	default:
+		return titleBackupsSucceeded
 	}
 }
 
@@ -50,13 +83,49 @@ func getResultsErrors(results BackupResults) []errors.E {
 		if providerResults.Results.Error != nil {
 			errs = append(errs, providerResults.Results.Error)
 		}
+
+		// Include per-repository failures so a round that failed only at
+		// repository level still surfaces the cause in the notification body
+		// instead of a bare "completed with errors" title. The message is
+		// composed explicitly because errors.Wrap hides the wrapped error's
+		// text from Error(), which would leave only the repo name.
+		for _, repoResult := range providerResults.Results.BackupResults {
+			if repoResult.Error == nil {
+				continue
+			}
+
+			if repoResult.Repo != "" {
+				errs = append(errs, errors.Errorf("%s: %s", repoResult.Repo, repoResult.Error.Error()))
+			} else {
+				errs = append(errs, repoResult.Error)
+			}
+		}
 	}
 
 	return errs
 }
 
+// newNotifyHTTPClient builds a client for a notification channel with the
+// short notification retry budget, so a channel that keeps returning 5xx
+// cannot stall the round for the minutes-long waits the shared provider
+// client allows. Transport and request timeout are inherited from the shared
+// client. retryablehttp clients are non-copyable (sync.Once), so construct a
+// fresh one per channel.
+func newNotifyHTTPClient(c *retryablehttp.Client) *retryablehttp.Client {
+	nc := retryablehttp.NewClient()
+	if c != nil && c.HTTPClient != nil {
+		nc.HTTPClient = c.HTTPClient
+	}
+
+	nc.RetryMax = notifyRetryMax
+	nc.RetryWaitMin = notifyRetryWaitMin
+	nc.RetryWaitMax = notifyRetryWaitMax
+	nc.Logger = nil
+
+	return nc
+}
+
 func notify(backupResults BackupResults, succeeded int, failed int) {
-	// optimistic create retryable http client
 	errs := getResultsErrors(backupResults)
 
 	// Check if we should only notify on failure
@@ -69,35 +138,64 @@ func notify(backupResults BackupResults, succeeded int, failed int) {
 		return
 	}
 
-	webHookURL := os.Getenv(envSobaWebHookURL)
-	if webHookURL != "" {
-		err := sendWebhook(httpClient, sobaTime{
-			Time: time.Now(),
-			f:    time.RFC3339,
-		}, backupResults, os.Getenv(envSobaWebHookURL), os.Getenv(envSobaWebHookFormat))
-		if err != nil {
-			logger.Printf("error sending webhook: %s", err)
-		} else {
-			logger.Println("webhook sent")
-		}
+	// Each configured channel is dispatched in its own goroutine. A channel
+	// that fails or keeps retrying must neither change the round's outcome
+	// nor delay or skip the remaining channels, so sends are concurrent and
+	// every send is isolated behind a recover.
+	var wg sync.WaitGroup
+
+	dispatch := func(name string, send func()) {
+		wg.Add(1)
+
+		go func() {
+			defer wg.Done()
+
+			defer func() {
+				if r := recover(); r != nil {
+					logger.Printf("%s notification failed: %v", name, r)
+				}
+			}()
+
+			send()
+		}()
 	}
 
-	ntfyURL := os.Getenv(envSobaNtfyURL)
-	if ntfyURL != "" {
-		sendNtfy(httpClient, ntfyURL, succeeded, failed, errs)
+	if webHookURL := os.Getenv(envSobaWebHookURL); webHookURL != "" {
+		dispatch("webhook", func() {
+			err := sendWebhook(httpClient, sobaTime{
+				Time: time.Now(),
+				f:    time.RFC3339,
+			}, backupResults, webHookURL, os.Getenv(envSobaWebHookFormat))
+			if err != nil {
+				logger.Printf("error sending webhook: %s", err)
+			} else {
+				logger.Println("webhook sent")
+			}
+		})
 	}
 
-	slackChannelID := os.Getenv(envSlackChannelID)
-	if slackChannelID != "" {
-		sendSlackMessage(slackChannelID, succeeded, failed, errs)
+	if ntfyURL := os.Getenv(envSobaNtfyURL); ntfyURL != "" {
+		dispatch("ntfy", func() {
+			sendNtfy(httpClient, ntfyURL, succeeded, failed, errs)
+		})
+	}
+
+	if slackChannelID := os.Getenv(envSlackChannelID); slackChannelID != "" {
+		dispatch("slack", func() {
+			sendSlackMessage(slackChannelID, succeeded, failed, errs)
+		})
 	}
 
 	telegramBotToken := os.Getenv(envTelegramBotToken)
 	telegramChatID := os.Getenv(envTelegramChatID)
 
 	if telegramBotToken != "" && telegramChatID != "" {
-		sendTelegramMessage(httpClient, telegramBotToken, telegramChatID, succeeded, failed, errs)
+		dispatch("telegram", func() {
+			sendTelegramMessage(httpClient, telegramBotToken, telegramChatID, succeeded, failed, errs)
+		})
 	}
+
+	wg.Wait()
 }
 
 func sendTelegramMessage(hc *retryablehttp.Client, botToken, chatID string, succeeded, failed int, errs []errors.E) {
@@ -124,17 +222,10 @@ func sendTelegramMessage(hc *retryablehttp.Client, botToken, chatID string, succ
 
 	// Build a dedicated client with the logger disabled — the Telegram URL
 	// contains the bot token in its path, and the shared retryablehttp logger
-	// would otherwise leak it at debug log level. retryablehttp clients are
-	// non-copyable (sync.Once), so construct a fresh one.
-	tc := retryablehttp.NewClient()
-	if hc != nil && hc.HTTPClient != nil {
-		tc.HTTPClient = hc.HTTPClient
-		tc.RetryMax = hc.RetryMax
-		tc.RetryWaitMin = hc.RetryWaitMin
-		tc.RetryWaitMax = hc.RetryWaitMax
-	}
-
-	tc.Logger = nil
+	// would otherwise leak it at debug log level. It also carries the short
+	// notification retry budget rather than the shared provider client's
+	// minutes-long waits, so a failing Telegram API cannot stall the round.
+	tc := newNotifyHTTPClient(hc)
 
 	resp, err := tc.Do(req)
 	if err != nil {
@@ -192,7 +283,10 @@ func sendNtfy(hc *retryablehttp.Client, nURL string, succeeded, failed int, errs
 
 	req.Header.Set("Tags", "soba,backup,git")
 
-	resp, err := hc.Do(req)
+	// Dedicated client with the notification retry budget: the shared
+	// provider client's minute-scale retry waits would let a failing ntfy
+	// server stall the end of the round.
+	resp, err := newNotifyHTTPClient(hc).Do(req)
 	if err != nil {
 		logger.Printf("ntfy request failed: %s", err)
 

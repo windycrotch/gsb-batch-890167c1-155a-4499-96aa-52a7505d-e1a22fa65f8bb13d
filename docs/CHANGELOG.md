@@ -1,5 +1,8 @@
 ### Unreleased
 
+- Report one consistent conclusion per backup round across every notification channel: any failure now marks the round as failed everywhere (webhook event type, ntfy/Slack/Telegram titles, and the push-status heartbeat all derive from a single classification), and partial failure stays distinguishable from total failure
+- Send notification channels concurrently with a short shared retry budget, so a channel that keeps returning 5xx cannot delay or skip the other channels, and a failed send never changes the round's recorded outcome
+- Always remove the round's working directory when the round ends — including on stop signals in scheduled mode, which now waits for the in-flight round to finish its cleanup before exiting; a `GIT_WORKING_DIR` outside the backup directory is still refused, without skipping the rest of the cleanup
 - Document Codeberg as a backup provider (README and provider docs) and harden the release pipeline (wait for goreleaser assets before Docker builds; fail macOS signing when `AC_PASSWORD` is set instead of swallowing gon errors)
 - Bump golang.org/x/crypto to v0.59.0, clearing GO-2026-5932 (unmaintained `openpgp` package removed from the module)
 - Bump dependencies (slack-go and GitHub Actions)

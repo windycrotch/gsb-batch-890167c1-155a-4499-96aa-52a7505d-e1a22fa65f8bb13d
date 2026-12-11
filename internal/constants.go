@@ -29,12 +29,22 @@ const (
 	minutesPerHour = 60
 
 	// retry settings
-	httpRetryWaitMax    = 120 * time.Second
-	httpRetryWaitMin    = 60 * time.Second
-	httpRetryMax        = 2
-	webhookRetryWaitMin = 1 * time.Second
-	webhookRetryWaitMax = 3 * time.Second
-	webhookRetryMax     = 3
+	httpRetryWaitMax = 120 * time.Second
+	httpRetryWaitMin = 60 * time.Second
+	httpRetryMax     = 2
+	// notification channels get a short retry budget: a channel that keeps
+	// returning 5xx must not stall the round (or the other channels) with the
+	// minute-scale waits the provider client uses.
+	notifyRetryWaitMin = 1 * time.Second
+	notifyRetryWaitMax = 3 * time.Second
+	notifyRetryMax     = 3
+
+	// schedulerStopTimeout bounds how long gocron waits for an in-flight
+	// round when the scheduler is shut down. The default (10s) is far shorter
+	// than a real round, and a timed-out shutdown used to let the process
+	// exit while the round - and its working-directory cleanup - was still
+	// running.
+	schedulerStopTimeout = time.Hour
 
 	// http
 	maxIdleConns    = 10

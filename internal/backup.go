@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -27,8 +28,80 @@ type BackupResults struct {
 	Results    *[]ProviderBackupResults `json:"results,omitempty"`
 }
 
+// roundTracker coordinates an in-flight backup round with process shutdown.
+// gocron's own shutdown only waits for a running job up to its stop timeout
+// (10s by default); a real round - clone, bundle, notify - routinely takes
+// longer, and returning early let the process exit while the round's deferred
+// working-directory cleanup had not run, leaving a half-written tree behind.
+// Tracking the round ourselves lets shutdown block until the round - and its
+// cleanup - has genuinely finished.
+type roundTracker struct {
+	mu       sync.Mutex
+	running  bool
+	stopping bool
+	done     chan struct{}
+}
+
+var rounds roundTracker
+
+// begin marks a round as started, reporting false if shutdown has been
+// requested and no further round should run.
+func (t *roundTracker) begin() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	if t.stopping {
+		return false
+	}
+
+	t.running = true
+	t.done = make(chan struct{})
+
+	return true
+}
+
+// end marks the in-flight round - including its deferred cleanup - complete.
+func (t *roundTracker) end() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	t.running = false
+
+	close(t.done)
+}
+
+// stop prevents any further round from beginning.
+func (t *roundTracker) stop() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	t.stopping = true
+}
+
+// wait blocks until the in-flight round, if any, has finished.
+func (t *roundTracker) wait() {
+	t.mu.Lock()
+
+	if !t.running {
+		t.mu.Unlock()
+
+		return
+	}
+
+	done := t.done
+	t.mu.Unlock()
+
+	<-done
+}
+
 func execProviderBackups() {
+	if !rounds.begin() {
+		return
+	}
+
 	failed := runProviderBackups()
+
+	rounds.end()
 
 	// If running one-shot (no scheduler) and any provider failed, surface a
 	// non-zero exit. With a scheduler the next-run banner is enough.
@@ -75,10 +148,12 @@ func runProviderBackups() int {
 
 	logBackupErrors(backupResults)
 
-	switch {
-	case succeeded == 0 && failed >= 0:
+	// The summary line draws on the same classification as every notification
+	// channel, so the log can never disagree with what was sent.
+	switch classifyBackup(succeeded, failed) {
+	case outcomeTotalFailure:
 		logger.Println("all backups failed")
-	case succeeded > 0 && failed > 0:
+	case outcomePartialFailure:
 		logger.Println("backups completed with errors")
 	default:
 		logger.Println("backups complete")
@@ -149,22 +224,16 @@ func resolveWorkingDir(backupDir string) string {
 }
 
 // cleanupWorkingDir removes the working directory after a backup run.
-// It refuses to remove anything that does not resolve to a path inside
-// backupDir to protect against a misconfigured GIT_WORKING_DIR wiping
-// arbitrary filesystem locations.
+//
+// githosts-utils always stages clones and bundles in <backupDir>/.working,
+// regardless of GIT_WORKING_DIR, so that directory is always a cleanup
+// target; the configured working directory (when different) is a second
+// target. Each target is removed only if it resolves to a path strictly
+// inside backupDir - a misconfigured GIT_WORKING_DIR pointing elsewhere must
+// never cause an arbitrary directory to be wiped. Refusing one target does
+// not skip the others: the rest of the round's cleanup still runs.
 func cleanupWorkingDir(workingDir, backupDir string) {
 	logger.Println("cleaning up")
-
-	if workingDir == "" {
-		return
-	}
-
-	absWorking, err := filepath.Abs(filepath.Clean(workingDir))
-	if err != nil {
-		logger.Printf("failed to resolve working directory %q: %v", workingDir, err)
-
-		return
-	}
 
 	absBackup, err := filepath.Abs(filepath.Clean(backupDir))
 	if err != nil {
@@ -173,20 +242,45 @@ func cleanupWorkingDir(workingDir, backupDir string) {
 		return
 	}
 
-	if absWorking == absBackup {
-		logger.Printf("refusing to clean working directory %q: equals backup directory", absWorking)
+	targets := map[string]struct{}{
+		filepath.Join(absBackup, workingDIRName): {},
+	}
+
+	if workingDir != "" {
+		absWorking, wErr := filepath.Abs(filepath.Clean(workingDir))
+		if wErr != nil {
+			logger.Printf("failed to resolve working directory %q: %v", workingDir, wErr)
+		} else {
+			targets[absWorking] = struct{}{}
+		}
+	}
+
+	for target := range targets {
+		removeWorkingDir(target, absBackup)
+	}
+}
+
+// removeWorkingDir deletes a single cleanup target, refusing anything that
+// does not resolve strictly inside the backup directory.
+func removeWorkingDir(absTarget, absBackup string) {
+	if absTarget == absBackup {
+		logger.Printf("refusing to clean working directory %q: equals backup directory", absTarget)
 
 		return
 	}
 
-	if !strings.HasPrefix(absWorking+string(os.PathSeparator), absBackup+string(os.PathSeparator)) {
-		logger.Printf("refusing to clean working directory %q: not inside backup directory %q", absWorking, absBackup)
+	if !strings.HasPrefix(absTarget+string(os.PathSeparator), absBackup+string(os.PathSeparator)) {
+		logger.Printf("refusing to clean working directory %q: not inside backup directory %q", absTarget, absBackup)
 
 		return
 	}
 
-	if err := os.RemoveAll(absWorking); err != nil {
-		logger.Printf("failed to clean working directory %q: %v", absWorking, err)
+	if _, err := os.Stat(absTarget); os.IsNotExist(err) {
+		return
+	}
+
+	if err := os.RemoveAll(absTarget); err != nil {
+		logger.Printf("failed to clean working directory %q: %v", absTarget, err)
 	}
 }
 
@@ -507,7 +601,7 @@ func scheduleBackups() error {
 	backupInterval := getBackupInterval()
 	backupCron := os.Getenv(envGitBackupCron)
 
-	s, err := gocron.NewScheduler()
+	s, err := gocron.NewScheduler(gocron.WithStopTimeout(schedulerStopTimeout))
 	if err != nil {
 		return errors.Wrap(err, "failed to create scheduler")
 	}
@@ -529,6 +623,18 @@ func scheduleBackups() error {
 			gocron.WithSingletonMode(gocron.LimitModeReschedule),
 		)
 	default:
+		// One-shot mode: without a handler, SIGINT/SIGTERM would kill the
+		// process mid-round and strand the working directory. Trap the
+		// signals so the round runs to completion - its deferred cleanup
+		// included - before the process exits.
+		sigCh := make(chan os.Signal, 1)
+		signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+
+		go func() {
+			sig := <-sigCh
+			logger.Printf("received %s; finishing current backup run before exiting", sig)
+		}()
+
 		execProviderBackups()
 	}
 
@@ -555,9 +661,10 @@ func runScheduledJob(s gocron.Scheduler, definition gocron.JobDefinition, option
 	return nil
 }
 
-// waitForShutdown blocks until SIGINT or SIGTERM is received and then
-// shuts the scheduler down gracefully so any running job finishes (and
-// its deferred cleanup runs) before the process exits.
+// waitForShutdown blocks until SIGINT or SIGTERM is received, then stops the
+// scheduler and waits for any in-flight backup round to finish - including
+// its deferred working-directory cleanup - before returning, so the process
+// never exits mid-round and strands a half-written working tree.
 func waitForShutdown(s gocron.Scheduler) {
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
@@ -565,9 +672,17 @@ func waitForShutdown(s gocron.Scheduler) {
 	sig := <-sigCh
 	logger.Printf("received %s; shutting down scheduler", sig)
 
+	// No further round may begin once shutdown starts.
+	rounds.stop()
+
 	if err := s.Shutdown(); err != nil {
 		logger.Printf("scheduler shutdown error: %v", err)
 	}
+
+	// The scheduler's own stop timeout is bounded, so Shutdown may return
+	// while a round is still running; wait for the round itself to complete
+	// before letting the process exit.
+	rounds.wait()
 }
 
 type ProviderBackupResults struct {

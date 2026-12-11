@@ -1,6 +1,8 @@
 package internal
 
 import (
+	"encoding/json"
+	"io"
 	"net/http"
 	"net/url"
 	"testing"
@@ -9,6 +11,7 @@ import (
 	"github.com/hashicorp/go-retryablehttp"
 	"github.com/jonhadfield/githosts-utils/v2"
 	"github.com/stretchr/testify/require"
+	tozdErrors "gitlab.com/tozd/go/errors"
 	"gopkg.in/h2non/gock.v1"
 )
 
@@ -28,6 +31,27 @@ var testProviderBackupResults = []ProviderBackupResults{
 					Repo:   "https://github.com/jonhadfield/soba",
 					Status: "ok",
 					Error:  nil,
+				},
+			},
+			Error: nil,
+		},
+	},
+}
+
+var testProviderBackupResultsPartialFailure = []ProviderBackupResults{
+	{
+		Provider: "GitHub",
+		Results: githosts.ProviderBackupResult{
+			BackupResults: []githosts.RepoBackupResults{
+				{
+					Repo:   "https://github.com/jonhadfield/githosts-utils",
+					Status: "ok",
+					Error:  nil,
+				},
+				{
+					Repo:   "https://github.com/jonhadfield/soba",
+					Status: "failed",
+					Error:  tozdErrors.New("clone failed"),
 				},
 			},
 			Error: nil,
@@ -118,6 +142,100 @@ func TestWebhookShortFormat(t *testing.T) {
 
 	require.NoError(t, sendWebhook(c, theTime, backupResults, exampleWebHookURL, "short"))
 	require.True(t, gock.IsDone())
+}
+
+// webhookPayloadEnvelope is a decoding view of the webhook payload used for
+// matching. It avoids unmarshalling into WebhookData itself, whose error
+// fields do not round-trip through encoding/json.
+type webhookPayloadEnvelope struct {
+	Type  string `json:"type"`
+	Stats struct {
+		Succeeded int `json:"succeeded"`
+		Failed    int `json:"failed"`
+	} `json:"stats"`
+	Data struct {
+		Results json.RawMessage `json:"results"`
+	} `json:"data"`
+}
+
+// matchWebhookPayload matches a request whose body is a webhook payload with
+// the expected conclusion, and with result data present or omitted depending
+// on the format. Field-level matching is used instead of exact JSON because
+// error values serialize with machine-specific stack traces.
+func matchWebhookPayload(expectedType string, wantSucceeded, wantFailed int, wantResults bool) gock.MatchFunc {
+	return func(req *http.Request, _ *gock.Request) (bool, error) {
+		body, err := io.ReadAll(req.Body)
+		if err != nil {
+			return false, err
+		}
+
+		var payload webhookPayloadEnvelope
+		if err := json.Unmarshal(body, &payload); err != nil {
+			return false, err
+		}
+
+		if payload.Type != expectedType ||
+			payload.Stats.Succeeded != wantSucceeded ||
+			payload.Stats.Failed != wantFailed {
+			return false, nil
+		}
+
+		if wantResults != (len(payload.Data.Results) > 0) {
+			return false, nil
+		}
+
+		return true, nil
+	}
+}
+
+// TestWebhookFormatsAgreeOnPartialFailure pins the requirement that the short
+// and long webhook formats draw the same conclusion for the same round: a
+// round with both successes and failures must report
+// backups.complete_with_errors in either format.
+func TestWebhookFormatsAgreeOnPartialFailure(t *testing.T) {
+	theTime := sobaTime{
+		Time: time.Date(2024, 1, 15, 14, 30, 45, 100, time.UTC),
+		f:    time.RFC3339,
+	}
+
+	start := theTime.Add(-time.Minute * 20)
+	end := theTime.Add(-time.Second * 10)
+
+	backupResults := BackupResults{
+		StartedAt:  start,
+		FinishedAt: end,
+		Results:    &testProviderBackupResultsPartialFailure,
+	}
+
+	for _, tc := range []struct {
+		name        string
+		format      string
+		wantResults bool
+	}{
+		{name: "long format", format: "", wantResults: true},
+		{name: "short format", format: "short", wantResults: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			defer gock.Off()
+
+			u, err := url.Parse(exampleWebHookURL)
+			require.NoError(t, err)
+
+			gock.New(exampleWebHookURL).
+				Post(u.Path).
+				MatchHeader("Content-Type", "application/json").
+				MatchType("json").
+				AddMatcher(matchWebhookPayload(eventBackupsWithErrors, 1, 1, tc.wantResults)).
+				Reply(http.StatusOK)
+
+			c := retryablehttp.NewClient()
+
+			gock.InterceptClient(c.HTTPClient)
+
+			require.NoError(t, sendWebhook(c, theTime, backupResults, exampleWebHookURL, tc.format))
+			require.True(t, gock.IsDone())
+		})
+	}
 }
 
 func TestBackupEventType(t *testing.T) {
