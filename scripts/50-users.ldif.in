@@ -1,0 +1,23 @@
+## Users LDIF. Add users to this file similar to the example.
+##
+
+## Example user record with template syntax to auto generate sequential values
+## to avoid duplicates. When adding users manually, make sure to have unique
+## attribute values as needed.
+#{{with .}}
+#{{$uid := "jonas" -}}
+#dn: uid={{$uid}},ou=People,ou={{.Company}},{{.BaseDN}}
+#objectClass: posixAccount
+#objectClass: top
+#objectClass: inetOrgPerson
+#uid: {{$uid}}
+#uidNumber: {{AutoIncrement}}
+#userPassword: {{$uid}}
+#mail: {{$uid}}@{{.MailDomain}}
+#mailAlternateAddress: jonas@{{.MailDomain}}
+#mailAlternateAddress: jonas.brekke@{{.MailDomain}}
+#cn: Jonas Brekke
+#givenName: Jonas
+#sn: Brekke
+#jpegImage:: {{"./images/jonas.jpeg" | formatAsFileBase64}}
+#{{end}}

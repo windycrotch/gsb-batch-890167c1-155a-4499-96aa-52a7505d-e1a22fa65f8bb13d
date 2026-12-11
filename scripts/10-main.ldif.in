@@ -1,0 +1,25 @@
+## Main LDIF tree configuration. Usually this file does not require any changes.
+## Add user records to users.ldif in the same directory.
+
+dn: {{.BaseDN}}
+objectClass: top
+
+dn: ou={{.Company}},{{.BaseDN}}
+objectClass: organizationalUnit
+objectClass: top
+ou: {{.Company}}
+
+dn: ou=People,ou={{.Company}},{{.BaseDN}}
+objectClass: organizationalUnit
+objectClass: top
+ou: People
+
+dn: ou=Groups,ou={{.Company}},{{.BaseDN}}
+objectClass: organizationalUnit
+objectClass: top
+ou: Groups
+
+dn: ou=Contacts,ou={{.Company}},{{.BaseDN}}
+objectClass: organizationalUnit
+objectClass: top
+ou: Contacts
