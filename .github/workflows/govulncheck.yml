@@ -1,0 +1,21 @@
+name: "govulncheck"
+on: 
+  push:
+    branches: [ master ]
+  pull_request:
+    branches: [ master ]
+  schedule:
+    - cron: '23 13 * * 1'
+
+jobs:
+  govulncheck_job:
+    runs-on: ubuntu-latest
+    name: Run govulncheck
+    steps:
+      - uses: actions/checkout@v7
+      - id: govulncheck
+        uses: golang/govulncheck-action@v1
+        with:
+           go-version-input: '1.27.x'
+           go-version-file: 'go.mod'
+           go-package: ./...

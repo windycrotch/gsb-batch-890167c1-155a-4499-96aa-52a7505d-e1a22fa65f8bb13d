@@ -1,0 +1,10 @@
+include:
+  - dev
+steps:
+  fix golang:
+    file.missing:
+      - name: /usr/local/go/fake
+      - requirements:
+        - require:
+          - add go to path
+        - require_any: add go to path
