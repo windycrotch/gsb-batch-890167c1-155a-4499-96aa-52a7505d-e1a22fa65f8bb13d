@@ -2,6 +2,12 @@ package asyncaggregate
 
 import (
 	"cmp"
+	"sort"
+	"strconv"
+	"sync"
+	"sync/atomic"
+	"time"
+
 	"github.com/n0rdy/pippin/configs"
 	"github.com/n0rdy/pippin/functions"
 	"github.com/n0rdy/pippin/logging"
@@ -10,11 +16,6 @@ import (
 	"github.com/n0rdy/pippin/types"
 	"github.com/n0rdy/pippin/types/statuses"
 	"github.com/n0rdy/pippin/utils"
-	"sort"
-	"strconv"
-	"sync"
-	"sync/atomic"
-	"time"
 )
 
 // Sum is an async aggregation function that sums all the elements from the stage channel.
@@ -31,8 +32,7 @@ import (
 func Sum[In types.Number](prevStage stages.Stage[In], confs ...configs.StageConfig) *types.Future[In] {
 	return aggregate(
 		prevStage,
-		func(aggrRes In, in In, localWg *sync.WaitGroup) In {
-			defer localWg.Done()
+		func(aggrRes In, in In) In {
 			return aggrRes + in
 		},
 		func(aggrRes In) In {
@@ -56,8 +56,7 @@ func Sum[In types.Number](prevStage stages.Stage[In], confs ...configs.StageConf
 func SumComplexType[In types.ComplexNumber](prevStage stages.Stage[In], confs ...configs.StageConfig) *types.Future[In] {
 	return aggregate(
 		prevStage,
-		func(aggrRes In, in In, localWg *sync.WaitGroup) In {
-			defer localWg.Done()
+		func(aggrRes In, in In) In {
 			return aggrRes + in
 		},
 		func(aggrRes In) In {
@@ -80,8 +79,7 @@ func SumComplexType[In types.ComplexNumber](prevStage stages.Stage[In], confs ..
 func Avg[In types.Number](prevStage stages.Stage[In], confs ...configs.StageConfig) *types.Future[float64] {
 	return aggregate(
 		prevStage,
-		func(aggrRes types.AggregationWithCounter[In], in In, localWg *sync.WaitGroup) types.AggregationWithCounter[In] {
-			defer localWg.Done()
+		func(aggrRes types.AggregationWithCounter[In], in In) types.AggregationWithCounter[In] {
 			return types.AggregationWithCounter[In]{
 				Aggregation: aggrRes.Aggregation + in,
 				Counter:     aggrRes.Counter + 1,
@@ -107,8 +105,7 @@ func Avg[In types.Number](prevStage stages.Stage[In], confs ...configs.StageConf
 func AvgComplexType[In types.ComplexNumber](prevStage stages.Stage[In], confs ...configs.StageConfig) *types.Future[complex128] {
 	return aggregate(
 		prevStage,
-		func(aggrRes types.AggregationWithCounter[In], in In, localWg *sync.WaitGroup) types.AggregationWithCounter[In] {
-			defer localWg.Done()
+		func(aggrRes types.AggregationWithCounter[In], in In) types.AggregationWithCounter[In] {
 			return types.AggregationWithCounter[In]{
 				Aggregation: aggrRes.Aggregation + in,
 				Counter:     aggrRes.Counter + 1,
@@ -134,8 +131,7 @@ func AvgComplexType[In types.ComplexNumber](prevStage stages.Stage[In], confs ..
 func Max[In types.Number](prevStage stages.Stage[In], confs ...configs.StageConfig) *types.Future[In] {
 	return aggregate(
 		prevStage,
-		func(aggrRes In, in In, localWg *sync.WaitGroup) In {
-			defer localWg.Done()
+		func(aggrRes In, in In) In {
 			if aggrRes < in {
 				return in
 			}
@@ -161,8 +157,7 @@ func Max[In types.Number](prevStage stages.Stage[In], confs ...configs.StageConf
 func Min[In types.Number](prevStage stages.Stage[In], confs ...configs.StageConfig) *types.Future[In] {
 	return aggregate(
 		prevStage,
-		func(aggrRes In, in In, localWg *sync.WaitGroup) In {
-			defer localWg.Done()
+		func(aggrRes In, in In) In {
 			if aggrRes > in {
 				return in
 			}
@@ -187,8 +182,7 @@ func Min[In types.Number](prevStage stages.Stage[In], confs ...configs.StageConf
 func Count[In any](prevStage stages.Stage[In], confs ...configs.StageConfig) *types.Future[int64] {
 	return aggregate(
 		prevStage,
-		func(aggrRes int64, in In, localWg *sync.WaitGroup) int64 {
-			defer localWg.Done()
+		func(aggrRes int64, in In) int64 {
 			return aggrRes + 1
 		},
 		func(aggrRes int64) int64 {
@@ -211,8 +205,7 @@ func Count[In any](prevStage stages.Stage[In], confs ...configs.StageConfig) *ty
 func Sort[In cmp.Ordered](prevStage stages.Stage[In], confs ...configs.StageConfig) *types.Future[[]In] {
 	return aggregate(
 		prevStage,
-		func(aggrRes []In, in In, localWg *sync.WaitGroup) []In {
-			defer localWg.Done()
+		func(aggrRes []In, in In) []In {
 			return append(aggrRes, in)
 		},
 		func(aggrRes []In) []In {
@@ -238,8 +231,7 @@ func Sort[In cmp.Ordered](prevStage stages.Stage[In], confs ...configs.StageConf
 func SortDesc[In cmp.Ordered](prevStage stages.Stage[In], confs ...configs.StageConfig) *types.Future[[]In] {
 	return aggregate(
 		prevStage,
-		func(aggrRes []In, in In, localWg *sync.WaitGroup) []In {
-			defer localWg.Done()
+		func(aggrRes []In, in In) []In {
 			return append(aggrRes, in)
 		},
 		func(aggrRes []In) []In {
@@ -268,9 +260,7 @@ func GroupBy[In any, K comparable](prevStage stages.Stage[In], groupByFunc funct
 
 	return aggregate(
 		prevStage,
-		func(aggrRes map[K][]In, in In, localWg *sync.WaitGroup) map[K][]In {
-			defer localWg.Done()
-
+		func(aggrRes map[K][]In, in In) map[K][]In {
 			once.Do(func() {
 				aggrRes = make(map[K][]In)
 			})
@@ -303,8 +293,7 @@ func GroupBy[In any, K comparable](prevStage stages.Stage[In], groupByFunc funct
 func Reduce[In any](prevStage stages.Stage[In], reduceFunc functions.ReduceFunc[In], confs ...configs.StageConfig) *types.Future[In] {
 	return aggregate(
 		prevStage,
-		func(aggrRes In, in In, localWg *sync.WaitGroup) In {
-			defer localWg.Done()
+		func(aggrRes In, in In) In {
 			return reduceFunc(aggrRes, in)
 		},
 		func(aggrRes In) In {
@@ -322,16 +311,11 @@ func Reduce[In any](prevStage stages.Stage[In], reduceFunc functions.ReduceFunc[
 // If you need to set up the pipeline, use functions from the [pipeline] package.
 // If you need to make more transformations, use functions from the [transform] package instead.
 //
-// If you need to reduce the elements to a sorted slice, use [Sort] or [SortDesc] instead.
-// If you need to reduce the elements to a map, use [AsMap] instead.
-// If you need to reduce the elements to a multimap, use [AsMultiMap] instead.
-// If you need to reduce the elements to a single value, use [Sum], [Avg], [Max], [Min], [Count] or [Reduce] instead.
 // If you need the sync version of this function, use the aggregate.AsSlice instead.
 func AsSlice[In any](prevStage stages.Stage[In], confs ...configs.StageConfig) *types.Future[[]In] {
 	return aggregate(
 		prevStage,
-		func(aggrRes []In, in In, localWg *sync.WaitGroup) []In {
-			defer localWg.Done()
+		func(aggrRes []In, in In) []In {
 			return append(aggrRes, in)
 		},
 		func(aggrRes []In) []In {
@@ -351,19 +335,13 @@ func AsSlice[In any](prevStage stages.Stage[In], confs ...configs.StageConfig) *
 // If you need to set up the pipeline, use functions from the [pipeline] package.
 // If you need to make more transformations, use functions from the [transform] package instead.
 //
-// If you need to reduce the elements to a slice, use [AsSlice] instead.
-// If you need to reduce the elements to a sorted slice, use [Sort] or [SortDesc] instead.
-// If you need to reduce the elements to a multimap, use [AsMultiMap] instead.
-// If you need to reduce the elements to a single value, use [Sum], [Avg], [Max], [Min], [Count] or [Reduce] instead.
 // If you need the sync version of this function, use the aggregate.AsMap instead.
 func AsMap[In any, K comparable, V any](prevStage stages.Stage[In], mapFunc functions.MapFunc[In, types.Tuple[K, V]], confs ...configs.StageConfig) *types.Future[map[K]V] {
 	once := &sync.Once{}
 
 	return aggregate(
 		prevStage,
-		func(aggrRes map[K]V, in In, localWg *sync.WaitGroup) map[K]V {
-			defer localWg.Done()
-
+		func(aggrRes map[K]V, in In) map[K]V {
 			once.Do(func() {
 				aggrRes = make(map[K]V)
 			})
@@ -383,25 +361,19 @@ func AsMap[In any, K comparable, V any](prevStage stages.Stage[In], mapFunc func
 // This function returns a [types.Future] that will be completed with the multimap of all the elements from the stage channel.
 // Check [types.Future] for more details.
 //
-// The key of the map is the first element of the tuple returned by the given function, and the value is the slice of all the second elements of the tuples returned by the given function that have the same first element.
+// The key of the map is the first element of the tuple returned by the given function, and the value is the slice of the second elements of the tuples returned by the given function that have the same first element.
 //
 // This is a final stage function, which means that it leads to the end of the pipeline.
 // If you need to set up the pipeline, use functions from the [pipeline] package.
 // If you need to make more transformations, use functions from the [transform] package instead.
 //
-// If you need to reduce the elements to a slice, use [AsSlice] instead.
-// If you need to reduce the elements to a sorted slice, use [Sort] or [SortDesc] instead.
-// If you need to reduce the elements to a map, use [AsMap] instead.
-// If you need to reduce the elements to a single value, use [Sum], [Avg], [Max], [Min], [Count] or [Reduce] instead.
 // If you need the sync version of this function, use the aggregate.AsMultiMap instead.
 func AsMultiMap[In any, K comparable, V any](prevStage stages.Stage[In], mapFunc functions.MapFunc[In, types.Tuple[K, V]], confs ...configs.StageConfig) *types.Future[map[K][]V] {
 	once := &sync.Once{}
 
 	return aggregate(
 		prevStage,
-		func(aggrRes map[K][]V, in In, localWg *sync.WaitGroup) map[K][]V {
-			defer localWg.Done()
-
+		func(aggrRes map[K][]V, in In) map[K][]V {
 			once.Do(func() {
 				aggrRes = make(map[K][]V)
 			})
@@ -417,7 +389,7 @@ func AsMultiMap[In any, K comparable, V any](prevStage stages.Stage[In], mapFunc
 	)
 }
 
-// ForEach is an async aggregation function that iterates over all the elements from the stage channel.
+// ForEach is an async aggregation function that iterates over all the elements from the stage channel and calls the given function for each of them.
 // This function returns a [types.Future] that will be completed with the void value.
 // Check [types.Future] for more details.
 //
@@ -428,13 +400,10 @@ func AsMultiMap[In any, K comparable, V any](prevStage stages.Stage[In], mapFunc
 // If you need to make more transformations, use functions from the [transform] package instead.
 //
 // If you need to return a value, use [Reduce] instead.
-// If you need the sync version of this function, use the aggregate.ForEach instead.
 func ForEach[In any](prevStage stages.Stage[In], forEachFunc functions.ForEachFunc[In], confs ...configs.StageConfig) *types.Future[types.Void] {
 	return aggregate(
 		prevStage,
-		func(aggrRes types.Void, in In, localWg *sync.WaitGroup) types.Void {
-			defer localWg.Done()
-
+		func(aggrRes types.Void, in In) types.Void {
 			forEachFunc(in)
 			return aggrRes
 		},
@@ -450,8 +419,6 @@ func ForEach[In any](prevStage stages.Stage[In], forEachFunc functions.ForEachFu
 // This function returns a [types.Future] that will be completed with the slice of all the distinct elements from the stage channel.
 // Check [types.Future] for more details.
 //
-// This function is useful when you need to remove all the duplicate elements from the stage channel.
-//
 // Only the comparable types are supported.
 //
 // This is a final stage function, which means that it leads to the end of the pipeline.
@@ -464,9 +431,7 @@ func Distinct[In comparable](prevStage stages.Stage[In], confs ...configs.StageC
 
 	return aggregate(
 		prevStage,
-		func(aggrRes types.AggregationWithCache[In], in In, localWg *sync.WaitGroup) types.AggregationWithCache[In] {
-			defer localWg.Done()
-
+		func(aggrRes types.AggregationWithCache[In], in In) types.AggregationWithCache[In] {
 			once.Do(func() {
 				aggrRes.Cache = make(map[In]bool)
 			})
@@ -488,8 +453,6 @@ func Distinct[In comparable](prevStage stages.Stage[In], confs ...configs.StageC
 // This function returns a [types.Future] that will be completed with the number of all the distinct elements from the stage channel.
 // Check [types.Future] for more details.
 //
-// This function is useful when you need to count all the distinct elements from the stage channel.
-//
 // Only the comparable types are supported.
 //
 // This is a final stage function, which means that it leads to the end of the pipeline.
@@ -503,9 +466,7 @@ func DistinctCount[In comparable](prevStage stages.Stage[In], confs ...configs.S
 
 	return aggregate(
 		prevStage,
-		func(aggrRes types.AggregationWithCacheAndCounter[In], in In, localWg *sync.WaitGroup) types.AggregationWithCacheAndCounter[In] {
-			defer localWg.Done()
-
+		func(aggrRes types.AggregationWithCacheAndCounter[In], in In) types.AggregationWithCacheAndCounter[In] {
 			once.Do(func() {
 				aggrRes.Cache = make(map[In]bool)
 			})
@@ -526,18 +487,19 @@ func DistinctCount[In comparable](prevStage stages.Stage[In], confs ...configs.S
 
 // aggregate is a generic async aggregation function that aggregates all the elements from the stage channel by the given functions.
 // This function returns a [types.Future] that will be completed with the result of the aggregation.
-func aggregate[In, Aggr, Res any](prevStage stages.Stage[In], aggFunc func(aggrRes Aggr, in In, localWg *sync.WaitGroup) Aggr, resFunc func(aggrRes Aggr) Res, confs ...configs.StageConfig) *types.Future[Res] {
+//
+// The driver goroutine is the single owner of the future completion and of the
+// terminal status arbitration. The completion decision is aligned with the
+// pipeline lifecycle: a successful result is produced only when Done wins the
+// terminal arbitration; if interrupt/timeout wins the race, the future is
+// failed with the context error instead.
+func aggregate[In, Aggr, Res any](prevStage stages.Stage[In], aggFunc func(aggrRes Aggr, in In) Aggr, resFunc func(aggrRes Aggr) Res, confs ...configs.StageConfig) *types.Future[Res] {
 	inChan := prevStage.Chan
 	var aggrRes Aggr
 	m := sync.Mutex{}
-	doneChan := make(chan struct{})
-	errChan := make(chan error)
 
 	localRateLimiter := localRateLimiter(prevStage.StageRateLimiter, confs...)
 	localLogger, stageSpecific := localLogger(prevStage.Logger, confs...)
-	if stageSpecific {
-		defer localLogger.Close()
-	}
 	localTimeout := localTimeout(confs...)
 
 	var stageIdAsString string
@@ -550,44 +512,75 @@ func aggregate[In, Aggr, Res any](prevStage stages.Stage[In], aggFunc func(aggrR
 
 	localLogger.Debug(stageIdAsString + "initiating...")
 
+	futureRes := types.NewFuture[Res]()
+
 	go func() {
 		defer ratelimiter.CloseSafely(localRateLimiter)
+		if stageSpecific {
+			defer func() {
+				_ = localLogger.Close()
+			}()
+		}
+
+		// Manual delayed start: wait on the shared broadcast channel or on
+		// cancellation. The channel is closed once by Pipeline.Start and is
+		// never closed by a stage, so there is no close-vs-send race.
 		if prevStage.Starter != nil {
 			localLogger.Debug(stageIdAsString + "waiting for the start signal...")
 
 			select {
-			case _, ok := <-prevStage.Starter:
-				if ok {
-					localLogger.Debug(stageIdAsString + "start signal received")
-					close(prevStage.Starter)
-				}
+			case <-prevStage.Starter:
+				localLogger.Debug(stageIdAsString + "start signal received")
 			case <-prevStage.Context().Done():
 				localLogger.Debug(stageIdAsString + "context done signal received before the start signal")
-
-				errChan <- prevStage.Context().Err()
-				close(prevStage.Starter)
-				// if the pipeline is interrupted before it is started, then return
+				// A concurrent Start/Interrupt race may have released upstream
+				// stages that are already producing. Drain the input until the
+				// upstream chain closes it so no worker is left blocked on a
+				// send; only then fail the future.
+				utils.DrainChan(inChan)
+				futureRes.Fail(prevStage.Context().Err())
+				localLogger.Info(stageIdAsString + "finished")
 				return
 			}
 		}
 
 		localLogger.Info(stageIdAsString + "started")
 
-		var timeoutTimer *time.Timer
-		go func() {
-			if localTimeout > 0 {
-				timeoutTimer = time.AfterFunc(localTimeout, func() {
+		// Stage-local timeout watcher.
+		if localTimeout > 0 {
+			go func() {
+				select {
+				case <-time.After(localTimeout):
 					localLogger.Info(stageIdAsString + "timeout reached for stage - interrupting the pipeline")
 					prevStage.InterruptPipeline()
-					prevStage.SetPipelineStatus(statuses.TimedOut)
-				})
-			}
-		}()
+					prevStage.Lifecycle().Finish(statuses.TimedOut)
+				case <-prevStage.Context().Done():
+				}
+			}()
+		}
 
 		numOfWorkers := &atomic.Int64{}
 		localWg := &sync.WaitGroup{}
-		running := true
-		for running {
+
+		// completeSuccess is called once when the input channel is closed and
+		// every aggregation worker has finished. It aligns the future outcome
+		// with the single terminal pipeline status.
+		completeSuccess := func() {
+			localWg.Wait()
+
+			res := resFunc(aggrRes)
+			winner := prevStage.Lifecycle().Finish(statuses.Done)
+			if winner == statuses.Done {
+				localLogger.Debug(stageIdAsString + "future completed successfully")
+				futureRes.Complete(res)
+			} else {
+				localLogger.Error(stageIdAsString + "aggregation finished but pipeline already terminated with status " + winner.String())
+				futureRes.Fail(prevStage.Context().Err())
+			}
+			localLogger.Info(stageIdAsString + "finished")
+		}
+
+		for {
 			select {
 			case in, ok := <-inChan:
 				if ok {
@@ -599,48 +592,34 @@ func aggregate[In, Aggr, Res any](prevStage stages.Stage[In], aggFunc func(aggrR
 					ratelimiter.AcquireSafely(localRateLimiter)
 
 					go func(inArg In, pipelineRateLimiterAcquired bool) {
+						// Done is reported only after the aggregation update has
+						// been assigned and the mutex released, so WaitGroup
+						// completion guarantees the final aggrRes is visible.
+						defer localWg.Done()
 						defer ratelimiter.ReleaseSafelyIfAcquired(prevStage.PipelineRateLimiter, pipelineRateLimiterAcquired, numOfWorkers)
 						defer ratelimiter.ReleaseSafely(localRateLimiter)
 
 						m.Lock()
 						defer m.Unlock()
-						aggrRes = aggFunc(aggrRes, inArg, localWg)
+						aggrRes = aggFunc(aggrRes, inArg)
 						localLogger.Debug(stageIdAsString + "input processed")
 					}(in, acquired)
 				} else {
 					localLogger.Debug(stageIdAsString + "input channel closed")
-					// without this wait, the future might be completed before all the goroutines are finished
-					localWg.Wait()
-					doneChan <- struct{}{}
-					running = false
+					completeSuccess()
+					return
 				}
 			case <-prevStage.Context().Done():
 				localLogger.Debug(stageIdAsString + "context done signal received")
+				// Keep draining the upstream channel until it is closed so
+				// that upstream workers blocked on sends are released and the
+				// whole pipeline winds down without goroutine residue.
 				utils.DrainChan(inChan)
-				errChan <- prevStage.Context().Err()
-				running = false
+				futureRes.Fail(prevStage.Context().Err())
+				localLogger.Info(stageIdAsString + "finished")
+				return
 			}
 		}
-
-		utils.StopSafely(timeoutTimer)
-	}()
-
-	futureRes := types.NewFuture[Res]()
-
-	go func() {
-		defer close(doneChan)
-		defer close(errChan)
-
-		select {
-		case <-doneChan:
-			localLogger.Debug(stageIdAsString + "future completed successfully")
-			futureRes.Complete(resFunc(aggrRes))
-			prevStage.SetPipelineStatus(statuses.Done)
-		case err := <-errChan:
-			localLogger.Error(stageIdAsString + "future completed with error")
-			futureRes.Fail(err)
-		}
-		localLogger.Info(stageIdAsString + "finished")
 	}()
 
 	return &futureRes

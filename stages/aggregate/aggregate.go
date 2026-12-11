@@ -529,21 +529,36 @@ func aggregate[In, Aggr, Res any](prevStage stages.Stage[In], aggFunc func(aggrR
 
 	localLogger.Debug(stageIdAsString + "initiating...")
 
-	var timeoutTimer *time.Timer
-	go func() {
-		if localTimeout > 0 {
-			timeoutTimer = time.AfterFunc(localTimeout, func() {
+	// Stage-local timeout watcher. It only arbitrates the terminal status;
+	// the shared lifecycle callback cancels the pipeline context, which also
+	// makes this watcher exit on every other terminal transition.
+	if localTimeout > 0 {
+		go func() {
+			select {
+			case <-time.After(localTimeout):
 				localLogger.Info(stageIdAsString + "timeout reached for stage - interrupting the pipeline")
 				prevStage.InterruptPipeline()
-				prevStage.SetPipelineStatus(statuses.TimedOut)
-			})
-		}
-	}()
+				prevStage.Lifecycle().Finish(statuses.TimedOut)
+			case <-prevStage.Context().Done():
+			}
+		}()
+	}
 
 	var result Aggr
 
-	running := true
-	for running {
+	// The aggregation loop has two ways to finish:
+	//  1. the input channel is closed by the upstream stage after all data has
+	//     been delivered — this is the normal completion path, but it can race
+	//     with an interrupt/timeout that canceled the context and caused the
+	//     upstream chain to close its channels during shutdown. The lifecycle
+	//     arbitration decides the single terminal outcome, and the result is
+	//     only returned as success when Done wins;
+	//  2. the stage context is canceled — the pipeline was interrupted or
+	//     timed out. We must keep draining the input channel until it is closed
+	//     so that upstream worker goroutines blocked on sends can finish and
+	//     the whole pipeline winds down without residue; then we return the
+	//     cancellation error.
+	for {
 		select {
 		case in, ok := <-inChan:
 			if ok {
@@ -552,23 +567,26 @@ func aggregate[In, Aggr, Res any](prevStage stages.Stage[In], aggFunc func(aggrR
 				localLogger.Debug(stageIdAsString + "input processed")
 			} else {
 				localLogger.Debug(stageIdAsString + "input channel closed")
-				running = false
+
+				res := resFunc(result)
+				winner := prevStage.Lifecycle().Finish(statuses.Done)
+				if winner == statuses.Done {
+					localLogger.Info(stageIdAsString + "finished")
+					return &res, nil
+				}
+
+				// An interrupt/timeout won the terminal arbitration concurrently
+				// with the channel closure. The result must not be reported as
+				// success — the outcome side has to match the pipeline status.
+				localLogger.Error(stageIdAsString + "aggregation completed but pipeline already finished with status " + winner.String())
+				return nil, prevStage.Context().Err()
 			}
 		case <-prevStage.Context().Done():
 			localLogger.Debug(stageIdAsString + "context done signal received")
-			utils.StopSafely(timeoutTimer)
+			utils.DrainChan(inChan)
 			return nil, prevStage.Context().Err()
 		}
 	}
-
-	utils.StopSafely(timeoutTimer)
-
-	res := resFunc(result)
-	prevStage.SetPipelineStatus(statuses.Done)
-
-	localLogger.Info(stageIdAsString + "finished")
-
-	return &res, nil
 }
 
 func validate[In any](prevStage stages.Stage[In]) {

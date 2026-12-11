@@ -238,16 +238,8 @@ func transform[In, Out any](prevStage stages.Stage[In], transformFunc func(inArg
 	inChan := prevStage.Chan
 	outChan := make(chan Out)
 
-	var nextStageStarter chan struct{}
-	if prevStage.Starter != nil {
-		nextStageStarter = make(chan struct{})
-	}
-
 	localRateLimiter := localRateLimiter(prevStage.StageRateLimiter, confs...)
 	localLogger, stageSpecific := localLogger(prevStage.Logger, confs...)
-	if stageSpecific {
-		defer localLogger.Close()
-	}
 	localTimeout := localTimeout(confs...)
 
 	var stageIdAsString string
@@ -263,38 +255,47 @@ func transform[In, Out any](prevStage stages.Stage[In], transformFunc func(inArg
 	go func() {
 		defer ratelimiter.CloseSafely(localRateLimiter)
 		defer close(outChan)
+		if stageSpecific {
+			defer func() {
+				_ = localLogger.Close()
+			}()
+		}
 
+		// Manual delayed start: every stage waits on the same broadcast
+		// channel, which Pipeline.Start closes once. Cancellation before the
+		// start signal releases this wait via the context.
 		if prevStage.Starter != nil {
 			localLogger.Debug(stageIdAsString + "waiting for the start signal...")
 
 			select {
-			case _, ok := <-prevStage.Starter:
-				if ok {
-					localLogger.Debug(stageIdAsString + "start signal received")
-					nextStageStarter <- struct{}{}
-					close(prevStage.Starter)
-				}
+			case <-prevStage.Starter:
+				localLogger.Debug(stageIdAsString + "start signal received")
 			case <-prevStage.Context().Done():
 				localLogger.Debug(stageIdAsString + "context done signal received before the start signal")
-
-				close(prevStage.Starter)
-				// if the pipeline is interrupted before it is started, then return
+				// A concurrent Start/Interrupt race may have already released
+				// an upstream stage that is now producing into our input
+				// channel. Drain it until closed so those producers cannot
+				// block forever on a send; our deferred close(outChan) then
+				// propagates the shutdown to the next stage.
+				utils.DrainChan(inChan)
 				return
 			}
 		}
 
 		localLogger.Info(stageIdAsString + "started")
 
-		var timeoutTimer *time.Timer
-		go func() {
-			if localTimeout > 0 {
-				timeoutTimer = time.AfterFunc(localTimeout, func() {
+		// Stage-local timeout watcher; it exits on the shared context cancellation.
+		if localTimeout > 0 {
+			go func() {
+				select {
+				case <-time.After(localTimeout):
 					localLogger.Info(stageIdAsString + "timeout reached for stage - interrupting the pipeline")
 					prevStage.InterruptPipeline()
-					prevStage.SetPipelineStatus(statuses.TimedOut)
-				})
-			}
-		}()
+					prevStage.Lifecycle().Finish(statuses.TimedOut)
+				case <-prevStage.Context().Done():
+				}
+			}()
+		}
 
 		numOfWorkers := &atomic.Int64{}
 		localWg := &sync.WaitGroup{}
@@ -325,28 +326,24 @@ func transform[In, Out any](prevStage stages.Stage[In], transformFunc func(inArg
 			case <-prevStage.Context().Done():
 				localLogger.Debug(stageIdAsString + "context done signal received")
 
+				// Drain the upstream channel until it is closed so that
+				// upstream producers cannot block forever on sends.
 				utils.DrainChan(inChan)
 				running = false
 			}
 		}
 
 		localWg.Wait()
-		utils.StopSafely(timeoutTimer)
 
 		localLogger.Info(stageIdAsString + "finished")
 	}()
 
-	return stages.FromStage(prevStage, outChan, nextStageStarter)
+	return stages.FromStage(prevStage, outChan, prevStage.Starter)
 }
 
 func transformAsync[In, Out any](prevStage stages.Stage[In], transformAsyncFunc func(inArg In, outChan chan<- Out, localWg *sync.WaitGroup, pipelineRateLimiter *ratelimiter.RateLimiter, localRateLimiter *ratelimiter.RateLimiter, numOfWorkers *atomic.Int64), confs ...configs.StageConfig) stages.Stage[Out] {
 	inChan := prevStage.Chan
 	outChan := make(chan Out)
-
-	var nextStageStarter chan struct{}
-	if prevStage.Starter != nil {
-		nextStageStarter = make(chan struct{})
-	}
 
 	localRateLimiter := localRateLimiter(prevStage.StageRateLimiter, confs...)
 	// localAsyncRateLimiter is used to limit the number of async workers
@@ -355,9 +352,6 @@ func transformAsync[In, Out any](prevStage stages.Stage[In], transformAsyncFunc 
 	// that's why we need a separate rate limiter for the async workers.
 	localAsyncRateLimiter := ratelimiter.Copy(localRateLimiter)
 	localLogger, stageSpecific := localLogger(prevStage.Logger, confs...)
-	if stageSpecific {
-		defer localLogger.Close()
-	}
 	localTimeout := localTimeout(confs...)
 
 	var stageIdAsString string
@@ -374,22 +368,25 @@ func transformAsync[In, Out any](prevStage stages.Stage[In], transformAsyncFunc 
 		defer ratelimiter.CloseSafely(localRateLimiter)
 		defer ratelimiter.CloseSafely(localAsyncRateLimiter)
 		defer close(outChan)
+		if stageSpecific {
+			defer func() {
+				_ = localLogger.Close()
+			}()
+		}
 
+		// Manual delayed start: shared broadcast channel, closed once by Start.
 		if prevStage.Starter != nil {
 			localLogger.Debug(stageIdAsString + "waiting for the start signal...")
 
 			select {
-			case _, ok := <-prevStage.Starter:
-				if ok {
-					localLogger.Debug(stageIdAsString + "start signal received")
-
-					nextStageStarter <- struct{}{}
-					close(prevStage.Starter)
-				}
+			case <-prevStage.Starter:
+				localLogger.Debug(stageIdAsString + "start signal received")
 			case <-prevStage.Context().Done():
 				localLogger.Debug(stageIdAsString + "context done signal received before the start signal")
-
-				close(prevStage.Starter)
+				// Drain in case a concurrent Start/Interrupt race already
+				// released an upstream producer; see the same handling in
+				// transform.
+				utils.DrainChan(inChan)
 				// if the pipeline is interrupted before it is started, then return
 				return
 			}
@@ -397,17 +394,19 @@ func transformAsync[In, Out any](prevStage stages.Stage[In], transformAsyncFunc 
 
 		localLogger.Info(stageIdAsString + "started")
 
-		var timeoutTimer *time.Timer
-		go func() {
-			if localTimeout > 0 {
-				timeoutTimer = time.AfterFunc(localTimeout, func() {
+		// Stage-local timeout watcher; it exits on the shared context cancellation.
+		if localTimeout > 0 {
+			go func() {
+				select {
+				case <-time.After(localTimeout):
 					localLogger.Info(stageIdAsString + "timeout reached for stage - interrupting the pipeline")
 
 					prevStage.InterruptPipeline()
-					prevStage.SetPipelineStatus(statuses.TimedOut)
-				})
-			}
-		}()
+					prevStage.Lifecycle().Finish(statuses.TimedOut)
+				case <-prevStage.Context().Done():
+				}
+			}()
+		}
 
 		numOfWorkers := &atomic.Int64{}
 		numOfAsyncWorkers := &atomic.Int64{}
@@ -444,12 +443,11 @@ func transformAsync[In, Out any](prevStage stages.Stage[In], transformAsyncFunc 
 		}
 
 		localWg.Wait()
-		utils.StopSafely(timeoutTimer)
 
 		localLogger.Info(stageIdAsString + "finished")
 	}()
 
-	return stages.FromStage(prevStage, outChan, nextStageStarter)
+	return stages.FromStage(prevStage, outChan, prevStage.Starter)
 }
 
 func localRateLimiter(stageRateLimiter *ratelimiter.RateLimiter, confs ...configs.StageConfig) *ratelimiter.RateLimiter {

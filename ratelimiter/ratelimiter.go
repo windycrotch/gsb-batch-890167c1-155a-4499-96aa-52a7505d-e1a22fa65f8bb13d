@@ -1,14 +1,33 @@
 package ratelimiter
 
-import "sync/atomic"
+import (
+	"sync"
+	"sync/atomic"
+)
 
 // RateLimiter is a simple rate limiter that uses a buffered channel with defined size to limit the number of goroutines.
 // Please, note that the real number of goroutines is always greater than the defined size, as:
 // - there are service goroutines that are not limited by the rate limiter
 // - even if the rate limiter is full, the program will spawn a new goroutine if there is no workers for the current stage
+//
+// A RateLimiter is safe for concurrent use and for being closed while acquires
+// or releases are in flight: [RateLimiter.Close] is idempotent and unblocks
+// pending [RateLimiter.Acquire] / [RateLimiter.Release] calls instead of
+// panicking on a closed channel.
 type RateLimiter struct {
-	ch  chan struct{}
-	max int
+	// ch is the semaphore channel: its buffer capacity is the max number of
+	// concurrent acquisitions, and each acquire sends one token while each
+	// release receives one.
+	ch chan struct{}
+
+	// closeCh is closed exactly once by Close and is used to wake up blocked
+	// acquire/release calls during shutdown. ch itself is never closed, so
+	// concurrent sends/receives can never panic with "send on closed channel".
+	closeCh chan struct{}
+
+	max       int
+	closeOnce sync.Once
+	closed    atomic.Bool
 }
 
 // AcquireSafely acquires a resource from the rate limiter.
@@ -54,7 +73,8 @@ func ReleaseSafelyIfAcquired(rl *RateLimiter, acquired bool, numOfWorkers *atomi
 }
 
 // CloseSafely closes the rate limiter.
-// The function is safe to call with a nil rate limiter.
+// The function is safe to call with a nil rate limiter and safe to call
+// multiple times for the same rate limiter.
 func CloseSafely(rl *RateLimiter) {
 	if rl != nil {
 		rl.Close()
@@ -64,8 +84,9 @@ func CloseSafely(rl *RateLimiter) {
 // NewRateLimiter creates a new rate limiter with the given max number of goroutines.
 func NewRateLimiter(max int) *RateLimiter {
 	return &RateLimiter{
-		ch:  make(chan struct{}, max),
-		max: max,
+		ch:      make(chan struct{}, max),
+		closeCh: make(chan struct{}),
+		max:     max,
 	}
 }
 
@@ -75,28 +96,43 @@ func Copy(rateLimiter *RateLimiter) *RateLimiter {
 	if rateLimiter == nil {
 		return nil
 	}
-	return &RateLimiter{
-		ch:  make(chan struct{}, rateLimiter.max),
-		max: rateLimiter.max,
-	}
+	return NewRateLimiter(rateLimiter.max)
 }
 
 // Acquire acquires a resource from the rate limiter.
-// If the rate limiter is full, the function blocks until a resource is released.
+// If the rate limiter is full, the function blocks until a resource is released
+// or the rate limiter is closed (in which case it returns immediately so that
+// pipeline shutdown cannot deadlock).
 // Use [RateLimiter.Release] to release a resource.
 func (r *RateLimiter) Acquire() {
-	r.ch <- struct{}{}
+	if r.closed.Load() {
+		return
+	}
+	select {
+	case r.ch <- struct{}{}:
+	case <-r.closeCh:
+	}
 }
 
 // Release releases a resource from the rate limiter.
 // If the rate limiter is empty, the function blocks until a resource is acquired.
-// If this situation has happened, there is a bug in the library implementation - please, create an issue in the GitHub repository.
+// If the rate limiter is closed, the call returns immediately.
 func (r *RateLimiter) Release() {
-	<-r.ch
+	if r.closed.Load() {
+		return
+	}
+	select {
+	case <-r.ch:
+	case <-r.closeCh:
+	}
 }
 
-// Close closes the rate limiter and releases all resources.
+// Close closes the rate limiter and unblocks any pending acquire/release
+// calls. It is idempotent and never panics.
 func (r *RateLimiter) Close() error {
-	close(r.ch)
+	r.closeOnce.Do(func() {
+		r.closed.Store(true)
+		close(r.closeCh)
+	})
 	return nil
 }
