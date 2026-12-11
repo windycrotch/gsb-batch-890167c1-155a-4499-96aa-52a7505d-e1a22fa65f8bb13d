@@ -1,0 +1,107 @@
+go 1.26.8
+
+use (
+	./tests
+
+	./agent
+	./cmd/llmstxt
+	./cmd/modelsync
+
+	./types
+	./tracing
+	./schema
+	./tool
+	./prompt
+	./memory
+	./memory/pgvector
+	./memory/postgres
+	./memory/postgres/tests
+	./memory/sqlite
+	./memory/sqlite/tests
+
+	./message
+
+	./session
+
+	./image
+	./image/openai
+	./image/gemini
+	./image/xai
+	./image/azure
+	./image/openrouter
+
+	./rerankers
+	./rerankers/voyage
+	./rerankers/cohere
+	./rerankers/berget
+
+	./decision
+	./decision/jev
+	./decision/openrouter
+
+	./fim
+	./fim/mistral
+	./fim/deepseek
+
+	./stt
+	./stt/openai
+	./stt/google
+	./stt/assemblyai
+	./stt/deepgram
+	./stt/elevenlabs
+	./stt/azure
+	./stt/berget
+	./stt/openrouter
+
+	./embeddings
+	./embeddings/openai
+	./embeddings/voyage
+	./embeddings/cohere
+	./embeddings/mistral
+	./embeddings/gemini
+	./embeddings/bedrock
+	./embeddings/berget
+
+	./tts
+	./tts/openai
+	./tts/elevenlabs
+	./tts/google
+	./tts/azure
+	./tts/deepgram
+	./tts/openrouter
+
+	./hostedtool
+	./hostedtool/openai
+
+	./llm
+	./llm/anthropic
+	./llm/openai
+	./llm/gemini
+	./llm/azure
+	./llm/vertexai
+	./llm/bedrock
+	./llm/xai
+	./llm/openrouter
+	./llm/groq
+	./llm/deepseek
+	./llm/perplexity
+	./llm/mistral
+	./llm/cerebras
+	./llm/fireworks
+	./llm/together
+	./llm/ollama
+	./llm/berget
+
+	./tokens
+	./tokens/sliding
+	./tokens/truncate
+	./tokens/summarize
+
+	./batch
+	./batch/openai
+	./batch/anthropic
+	./batch/gemini
+	./batch/concurrent
+
+	./voice
+)
