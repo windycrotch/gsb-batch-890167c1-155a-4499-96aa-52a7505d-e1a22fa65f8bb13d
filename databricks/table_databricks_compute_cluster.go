@@ -4,7 +4,6 @@ import (
 	"context"
 
 	"github.com/databricks/databricks-sdk-go/service/compute"
-	"github.com/databricks/databricks-sdk-go/service/iam"
 	"github.com/turbot/steampipe-plugin-sdk/v6/grpc/proto"
 	"github.com/turbot/steampipe-plugin-sdk/v6/plugin"
 	"github.com/turbot/steampipe-plugin-sdk/v6/plugin/transform"
@@ -275,28 +274,23 @@ func tableDatabricksComputeCluster(_ context.Context) *plugin.Table {
 func listComputeClusters(ctx context.Context, d *plugin.QueryData, h *plugin.HydrateData) (interface{}, error) {
 	logger := plugin.Logger(ctx)
 
-	// Create client
-	client, err := getWorkspaceClient(ctx, d)
+	// The stable engine enforces LIMIT exactly, de-duplicates by cluster id,
+	// applies bounded rate-limit retries and stops promptly on cancellation.
+	limit := d.QueryContext.Limit
+
+	up, err := getUpstreamClient(ctx, d)
 	if err != nil {
 		logger.Error("databricks_compute_cluster.listComputeClusters", "connection_error", err)
 		return nil, err
 	}
 
-	request := compute.ListClustersRequest{}
-
-	clusters, err := client.Clusters.ListAll(ctx, request)
-	if err != nil {
-		logger.Error("databricks_compute_cluster.listComputeClusters", "api_error", err)
-		return nil, err
-	}
-
-	for _, item := range clusters {
+	_, err = RunClusterListing(ctx, up, limit, func(item compute.ClusterDetails) error {
 		d.StreamListItem(ctx, item)
-
-		// Context can be cancelled due to manual cancellation or the limit has been hit
-		if d.RowsRemaining(ctx) == 0 {
-			return nil, nil
-		}
+		return nil
+	})
+	if err != nil {
+		logger.Error("databricks_compute_cluster.listComputeClusters", "listing_error", "error", err)
+		return nil, err
 	}
 	return nil, nil
 }
@@ -328,25 +322,8 @@ func getComputeCluster(ctx context.Context, d *plugin.QueryData, _ *plugin.Hydra
 }
 
 func getComputeClusterPermissions(ctx context.Context, d *plugin.QueryData, h *plugin.HydrateData) (interface{}, error) {
-	logger := plugin.Logger(ctx)
-	id := h.Item.(compute.ClusterDetails).ClusterId
-
-	// Create client
-	client, err := getWorkspaceClient(ctx, d)
-	if err != nil {
-		logger.Error("databricks_compute_cluster.getComputeClusterPermission", "connection_error", err)
-		return nil, err
-	}
-
-	request := iam.GetPermissionRequest{
-		RequestObjectId:   id,
-		RequestObjectType: "clusters",
-	}
-
-	permission, err := client.Permissions.Get(ctx, request)
-	if err != nil {
-		logger.Error("databricks_compute_cluster.getComputeClusterPermission", "api_error", err)
-		return nil, err
-	}
-	return permission, nil
+	// Resource-keyed memoization + single-flight ensures a cluster's
+	// permissions are requested at most once per query even if duplicate
+	// cluster rows are hydrated concurrently.
+	return getComputeClusterPermissionsMemoized(ctx, d, h)
 }

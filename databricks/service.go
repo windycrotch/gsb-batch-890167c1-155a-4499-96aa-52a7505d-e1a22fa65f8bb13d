@@ -22,7 +22,81 @@ func getAccountClient(ctx context.Context, d *plugin.QueryData) (*databricks.Acc
 var getAccountClientCached = plugin.HydrateFunc(getAccountClientUncached).Memoize()
 
 func getAccountClientUncached(ctx context.Context, d *plugin.QueryData, h *plugin.HydrateData) (interface{}, error) {
+	config, err := buildAccountConfig(d)
+	if err != nil {
+		return nil, err
+	}
 
+	client, err := databricks.NewAccountClient(config)
+	if err != nil {
+		plugin.Logger(ctx).Error("Unable to initialize account client:", err.Error())
+		return nil, err
+	}
+
+	return client, nil
+}
+
+func getWorkspaceClient(ctx context.Context, d *plugin.QueryData) (*databricks.WorkspaceClient, error) {
+	i, err := getWorkspacetClientCached(ctx, d, nil)
+	if err != nil {
+		return nil, err
+	}
+	return i.(*databricks.WorkspaceClient), nil
+}
+
+// Cached form of getClient, using the per-connection and parallel safe
+// Memoize() method.
+var getWorkspacetClientCached = plugin.HydrateFunc(getWorkspacetClientUncached).Memoize()
+
+func getWorkspacetClientUncached(ctx context.Context, d *plugin.QueryData, h *plugin.HydrateData) (interface{}, error) {
+	config, err := buildWorkspaceConfig(d)
+	if err != nil {
+		return nil, err
+	}
+
+	client, err := databricks.NewWorkspaceClient(config)
+	if err != nil {
+		plugin.Logger(ctx).Error("Unable to initialize workspace client:", err.Error())
+		return nil, err
+	}
+
+	return client, nil
+}
+
+// getUpstreamClient returns the cancellation-aware HTTP adapter used by the
+// stable listing and permission path. It is memoized per connection together
+// with the SDK client; constructing the SDK client first resolves auth and
+// gives us the same Authenticate function and host configuration.
+func getUpstreamClient(ctx context.Context, d *plugin.QueryData) (*UpstreamClient, error) {
+	i, err := getUpstreamClientCached(ctx, d, nil)
+	if err != nil {
+		return nil, err
+	}
+	return i.(*UpstreamClient), nil
+}
+
+var getUpstreamClientCached = plugin.HydrateFunc(getUpstreamClientUncached).Memoize()
+
+func getUpstreamClientUncached(ctx context.Context, d *plugin.QueryData, h *plugin.HydrateData) (interface{}, error) {
+	config, err := buildWorkspaceConfig(d)
+	if err != nil {
+		return nil, err
+	}
+
+	client, err := databricks.NewWorkspaceClient(config)
+	if err != nil {
+		plugin.Logger(ctx).Error("Unable to initialize workspace upstream client:", err.Error())
+		return nil, err
+	}
+
+	up := NewUpstreamClient(client.Config.Host, client.Config.Authenticate)
+	plugin.Logger(ctx).Debug("databricks upstream client initialized", "host", client.Config.Host)
+	return up, nil
+}
+
+// buildAccountConfig assembles the Databricks SDK config for the account
+// client from the connection configuration and environment.
+func buildAccountConfig(d *plugin.QueryData) (*databricks.Config, error) {
 	databricksConfig := GetConfig(d.Connection)
 	config := &databricks.Config{}
 
@@ -75,28 +149,12 @@ func getAccountClientUncached(ctx context.Context, d *plugin.QueryData, h *plugi
 		}
 	}
 
-	client, err := databricks.NewAccountClient(config)
-	if err != nil {
-		plugin.Logger(ctx).Error("Unable to initialize account client:", err.Error())
-		return nil, err
-	}
-
-	return client, nil
+	return config, nil
 }
 
-func getWorkspaceClient(ctx context.Context, d *plugin.QueryData) (*databricks.WorkspaceClient, error) {
-	i, err := getWorkspacetClientCached(ctx, d, nil)
-	if err != nil {
-		return nil, err
-	}
-	return i.(*databricks.WorkspaceClient), nil
-}
-
-// Cached form of getClient, using the per-connection and parallel safe
-// Memoize() method.
-var getWorkspacetClientCached = plugin.HydrateFunc(getWorkspacetClientUncached).Memoize()
-
-func getWorkspacetClientUncached(ctx context.Context, d *plugin.QueryData, h *plugin.HydrateData) (interface{}, error) {
+// buildWorkspaceConfig assembles the Databricks SDK config for the workspace
+// client from the connection configuration and environment.
+func buildWorkspaceConfig(d *plugin.QueryData) (*databricks.Config, error) {
 	databricksConfig := GetConfig(d.Connection)
 	config := &databricks.Config{}
 
@@ -149,11 +207,5 @@ func getWorkspacetClientUncached(ctx context.Context, d *plugin.QueryData, h *pl
 		}
 	}
 
-	client, err := databricks.NewWorkspaceClient(config)
-	if err != nil {
-		plugin.Logger(ctx).Error("Unable to initialize workspace client:", err.Error())
-		return nil, err
-	}
-
-	return client, nil
+	return config, nil
 }

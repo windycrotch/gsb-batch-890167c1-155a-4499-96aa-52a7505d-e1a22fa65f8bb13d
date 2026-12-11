@@ -2,9 +2,7 @@ package databricks
 
 import (
 	"context"
-	"strconv"
 
-	"github.com/databricks/databricks-sdk-go/service/iam"
 	"github.com/databricks/databricks-sdk-go/service/jobs"
 	"github.com/turbot/steampipe-plugin-sdk/v6/grpc/proto"
 	"github.com/turbot/steampipe-plugin-sdk/v6/plugin"
@@ -181,52 +179,28 @@ func tableDatabricksJob(_ context.Context) *plugin.Table {
 func listJobs(ctx context.Context, d *plugin.QueryData, h *plugin.HydrateData) (interface{}, error) {
 	logger := plugin.Logger(ctx)
 
-	// Limiting the results
-	maxLimit := int32(100)
-	if d.QueryContext.Limit != nil {
-		limit := int32(*d.QueryContext.Limit)
-		if limit < maxLimit {
-			maxLimit = limit
-		}
-	}
+	// The engine owns the LIMIT boundary (including LIMIT <= 0, which issues
+	// no upstream request), stable cursor pagination, ID de-duplication,
+	// bounded rate-limit retries and cancellation.
+	limit := d.QueryContext.Limit
+	nameFilter := d.EqualsQualString("name")
 
-	request := jobs.ListJobsRequest{
-		ExpandTasks: true,
-		Limit:       int(maxLimit),
-	}
-	if d.EqualsQualString("name") != "" {
-		request.Name = d.EqualsQualString("name")
-	}
-
-	// Create client
-	client, err := getWorkspaceClient(ctx, d)
+	// Create the cancellation-aware upstream adapter (memoized per connection).
+	up, err := getUpstreamClient(ctx, d)
 	if err != nil {
 		logger.Error("databricks_job.listJobs", "connection_error", err)
 		return nil, err
 	}
 
-	for {
-		response, err := client.Jobs.Impl().List(ctx, request)
-		if err != nil {
-			logger.Error("databricks_job.listJobs", "api_error", err)
-			return nil, err
-		}
-
-		for _, item := range response.Jobs {
-			d.StreamListItem(ctx, item)
-
-			// Context can be cancelled due to manual cancellation or the limit has been hit
-			if d.RowsRemaining(ctx) == 0 {
-				return nil, nil
-			}
-		}
-
-		if response.HasMore {
-			request.PageToken = response.NextPageToken
-		} else {
-			return nil, nil
-		}
+	_, err = RunJobListing(ctx, up, limit, nameFilter, func(item jobs.BaseJob) error {
+		d.StreamListItem(ctx, item)
+		return nil
+	})
+	if err != nil {
+		logger.Error("databricks_job.listJobs", "listing_error", "error", err)
+		return nil, err
 	}
+	return nil, nil
 }
 
 //// HYDRATE FUNCTIONS
@@ -262,27 +236,10 @@ func getJob(ctx context.Context, d *plugin.QueryData, h *plugin.HydrateData) (in
 }
 
 func getJobPermissions(ctx context.Context, d *plugin.QueryData, h *plugin.HydrateData) (interface{}, error) {
-	logger := plugin.Logger(ctx)
-	id := getJobId(h.Item)
-
-	// Create client
-	client, err := getWorkspaceClient(ctx, d)
-	if err != nil {
-		logger.Error("databricks_job.getJobPermissions", "connection_error", err)
-		return nil, err
-	}
-
-	request := iam.GetPermissionRequest{
-		RequestObjectId:   strconv.Itoa(int(id)),
-		RequestObjectType: "jobs",
-	}
-
-	permission, err := client.Permissions.Get(ctx, request)
-	if err != nil {
-		logger.Error("databricks_job.getJobPermissions", "api_error", err)
-		return nil, err
-	}
-	return permission, nil
+	// Resource-keyed memoization + single-flight ensures a job's permissions
+	// are requested at most once per query even when duplicate rows reach the
+	// column hydrate.
+	return getJobPermissionsMemoized(ctx, d, h)
 }
 
 func getJobId(item interface{}) int64 {

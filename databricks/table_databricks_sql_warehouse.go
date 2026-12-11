@@ -3,7 +3,6 @@ package databricks
 import (
 	"context"
 
-	"github.com/databricks/databricks-sdk-go/service/iam"
 	"github.com/databricks/databricks-sdk-go/service/sql"
 	"github.com/turbot/steampipe-plugin-sdk/v6/grpc/proto"
 	"github.com/turbot/steampipe-plugin-sdk/v6/plugin"
@@ -144,28 +143,25 @@ func tableDatabricksSQLWarehouse(_ context.Context) *plugin.Table {
 
 func listSQLWarehouses(ctx context.Context, d *plugin.QueryData, h *plugin.HydrateData) (interface{}, error) {
 	logger := plugin.Logger(ctx)
-	request := sql.ListWarehousesRequest{}
 
-	// Create client
-	client, err := getWorkspaceClient(ctx, d)
+	// The stable engine enforces LIMIT exactly, de-duplicates by warehouse
+	// id, applies bounded rate-limit retries and stops promptly on
+	// cancellation or LIMIT satisfaction.
+	limit := d.QueryContext.Limit
+
+	up, err := getUpstreamClient(ctx, d)
 	if err != nil {
 		logger.Error("databricks_sql_warehouse.listSQLWarehouses", "connection_error", err)
 		return nil, err
 	}
 
-	warehouses, err := client.Warehouses.ListAll(ctx, request)
-	if err != nil {
-		logger.Error("databricks_sql_warehouse.listSQLWarehouses", "api_error", err)
-		return nil, err
-	}
-
-	for _, item := range warehouses {
+	_, err = RunWarehouseListing(ctx, up, limit, func(item sql.EndpointInfo) error {
 		d.StreamListItem(ctx, item)
-
-		// Context can be cancelled due to manual cancellation or the limit has been hit
-		if d.RowsRemaining(ctx) == 0 {
-			return nil, nil
-		}
+		return nil
+	})
+	if err != nil {
+		logger.Error("databricks_sql_warehouse.listSQLWarehouses", "listing_error", "error", err)
+		return nil, err
 	}
 	return nil, nil
 }
@@ -197,27 +193,10 @@ func getSQLWarehouse(ctx context.Context, d *plugin.QueryData, _ *plugin.Hydrate
 }
 
 func getSQLWarehousePermissions(ctx context.Context, d *plugin.QueryData, h *plugin.HydrateData) (interface{}, error) {
-	logger := plugin.Logger(ctx)
-	id := getWarehouseId(h.Item)
-
-	// Create client
-	client, err := getWorkspaceClient(ctx, d)
-	if err != nil {
-		logger.Error("databricks_sql_warehouse.getSQLWarehousePermissions", "connection_error", err)
-		return nil, err
-	}
-
-	request := iam.GetPermissionRequest{
-		RequestObjectId:   id,
-		RequestObjectType: "warehouses",
-	}
-
-	permission, err := client.Permissions.Get(ctx, request)
-	if err != nil {
-		logger.Error("databricks_sql_warehouse.getSQLWarehousePermissions", "api_error", err)
-		return nil, err
-	}
-	return permission, nil
+	// Resource-keyed memoization + single-flight ensures a warehouse's
+	// permissions are requested at most once per query even if duplicate
+	// warehouse rows are hydrated concurrently.
+	return getSQLWarehousePermissionsMemoized(ctx, d, h)
 }
 
 func getWarehouseId(item interface{}) string {
