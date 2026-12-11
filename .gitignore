@@ -1,0 +1,18 @@
+
+# no extension on linux, .exe on windows
+rogueserver*
+!/rogueserver/*
+/userdata/*
+secret.key
+
+# local testing
+/.data/
+
+# Jetbrains IDEs
+/.idea/
+*.iml
+*.ipr
+*.iws
+.vscode/
+
+/.vs
