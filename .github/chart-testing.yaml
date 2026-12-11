@@ -1,0 +1,9 @@
+remote: origin
+target-branch: main
+debug: true
+check-version-increment: true
+upgrade: true
+validate-chart-schema: true
+validate-yaml: true
+chart-dirs:
+  - chart
