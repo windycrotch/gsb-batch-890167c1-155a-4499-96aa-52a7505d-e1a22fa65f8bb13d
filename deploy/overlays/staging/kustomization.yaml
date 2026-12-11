@@ -1,0 +1,23 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: lcp-staging
+resources:
+  - ../../k8s
+  - status-ingress.yaml
+images:
+  - name: registry.example.com/lcp/lcp-server
+    newName: registry.yourdomain.com:5000/lcp-server
+    newTag: staging-v21
+  - name: registry.example.com/lcp/lcp-server-core
+    newName: registry.yourdomain.com:5000/lcp-server
+    newTag: staging-v21
+  - name: registry.example.com/lcp/lcp-admin-ui
+    newName: registry.yourdomain.com:5000/lcp-admin-ui
+    newTag: staging-v21
+labels:
+  - pairs:
+      environment: staging
+patches:
+  - path: patch-configmap.yaml
+  - path: patch-ingress.yaml
+  - path: patch-hpa.yaml

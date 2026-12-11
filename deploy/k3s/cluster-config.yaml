@@ -1,0 +1,8 @@
+write-kubeconfig-mode: "0644"
+tls-san:
+  - registry.yourdomain.com
+  - argocd.yourdomain.com
+  - yourdomain.com
+  - status.yourdomain.com
+  - dev.yourdomain.com
+  - staging.yourdomain.com

@@ -1,0 +1,110 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: lcp-server
+  labels:
+    app: lcp-server
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: lcp-server
+  template:
+    metadata:
+      labels:
+        app: lcp-server
+    spec:
+      containers:
+        - name: lcp-server
+          image: registry.example.com/lcp/lcp-server:latest
+          imagePullPolicy: Always
+          envFrom:
+            - configMapRef:
+                name: lcp-config
+          env:
+            - name: DB_DSN
+              valueFrom:
+                secretKeyRef:
+                  name: lcp-secrets
+                  key: db-dsn
+            - name: JWT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: lcp-secrets
+                  key: jwt-secret
+            - name: ADMIN_2FA_CODE
+              valueFrom:
+                secretKeyRef:
+                  name: lcp-secrets
+                  key: admin-2fa-code
+            - name: ADMIN_USERNAME
+              valueFrom:
+                secretKeyRef:
+                  name: lcp-secrets
+                  key: admin-username
+            - name: ADMIN_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: lcp-secrets
+                  key: admin-password
+            - name: PUBLISHER_USERNAME
+              valueFrom:
+                secretKeyRef:
+                  name: lcp-secrets
+                  key: publisher-username
+            - name: PUBLISHER_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: lcp-secrets
+                  key: publisher-password
+            - name: LCP_CORE_USER
+              valueFrom:
+                secretKeyRef:
+                  name: readium-core-secret
+                  key: readium-core-user
+            - name: LCP_CORE_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: readium-core-secret
+                  key: readium-core-password
+          ports:
+            - name: http
+              containerPort: 8080
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 15
+            failureThreshold: 12
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 10
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 5
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+          volumeMounts:
+            - name: storage
+              mountPath: /var/lib/lcp/storage
+            - name: data
+              mountPath: /var/lib/lcp/data
+      volumes:
+        - name: storage
+          persistentVolumeClaim:
+            claimName: lcp-storage
+        - name: data
+          persistentVolumeClaim:
+            claimName: lcp-data

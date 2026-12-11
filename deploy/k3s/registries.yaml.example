@@ -1,0 +1,4 @@
+mirrors:
+  "registry.yourdomain.com:5000":
+    endpoint:
+      - "http://registry.yourdomain.com:5000"

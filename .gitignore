@@ -1,0 +1,47 @@
+# Build artifacts
+/bin/
+/dist/
+/coverage/
+/artifacts/
+
+# Go
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+*.test
+*.out
+*.cover
+*.log
+
+# IDE/editor
+.vscode/
+.idea/
+*.swp
+
+# Dependencies & vendors
+vendor/
+node_modules/
+frontend/node_modules/
+frontend/dist/
+
+# Runtime
+.env
+*.sqlite
+*.db
+certification-report.json
+certification-packet/
+
+# Cache
+**/*wal
+**/*shm
+
+# TLS material
+*.pem
+*.key
+
+# Python cache artifacts
+__pycache__/
+*.py[cod]
+*$py.class
