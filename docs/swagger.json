@@ -359,11 +359,17 @@
                         "description": "指定的音源数组(留空则默认全平台)。例: netease, qq",
                         "name": "sources",
                         "in": "query"
+                    },
+                    {
+                        "type": "string",
+                        "description": "客户端标识。同一 client_id 的新搜索会取消仍在进行的旧搜索",
+                        "name": "client_id",
+                        "in": "query"
                     }
                 ],
                 "responses": {
                     "200": {
-                        "description": "成功时返回解析的数据，包含歌曲、歌单或专辑列表",
+                        "description": "成功时返回解析的数据；data.sources 逐平台列出 success/failed/timeout/canceled/unsupported，data.partial 标记部分失败",
                         "schema": {
                             "$ref": "#/definitions/handler.Response"
                         }

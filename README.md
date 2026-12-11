@@ -132,6 +132,14 @@ netease, qq, qq_wx, kugou, bilibili, soda
 
 `/api/v1/music/search` 的 `q` 可以是关键词，也可以是平台分享链接。链接解析会自动识别歌曲、歌单或专辑。
 
+多源聚合搜索的行为：
+
+- 各平台并发搜索。第一个平台返回后最多再等 `MUSIC_SEARCH_GRACE_MS`（默认 700ms）收集其余平台，因此慢平台不会拖住已经就绪的结果；整体硬上限为 `MUSIC_SEARCH_BUDGET_MS`（默认 1600ms）。
+- 响应 `data.sources` 逐个列出平台状态：`success` / `failed` / `timeout` / `canceled` / `unsupported`，并附带 `count`、`duration_ms`、`error`。`data.partial` 表示本轮存在非成功平台。
+- 单个或多个平台失败不会导致整体 5xx，成功平台的结果照常返回，失败信息在 `data.sources` 中逐源给出。
+- 同一客户端连续提交搜索时，可带上 `client_id`（查询参数或 `X-Client-Id` 头，如 `client_id=tab-1`）。新请求会取消该客户端上一个仍在进行的搜索，旧请求立即停止累积结果；响应中的 `data.request_id`（同时写入 `X-Request-Id` 响应头）单调递增，客户端据此丢弃迟到的旧响应。未提供 `client_id` 的请求彼此完全独立，不会被互相取消。
+- 客户端断开连接后，服务端停止等待剩余平台并释放资源。分享链接解析仍走原有单源路径，不受聚合改造影响。
+
 `/music/url`、`/music/stream` 和 `/music/inspect` 均支持 `quality` 参数。请求的档位不可用时，API 会按平台音质阶梯自动降级，并在响应或 `X-Audio-Quality` 头中返回实际档位。音质查询接口默认只返回平台支持的完整档位；增加 `probe=true` 后会探测当前 Cookie 对应的真实可用范围。
 
 ### Ranking

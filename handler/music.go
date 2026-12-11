@@ -2,6 +2,7 @@ package handler
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -337,7 +338,8 @@ func CheckQRLogin(c *gin.Context) {
 // @Param q query string true "关键词或音乐分享链接" default(香水有毒) example(香水有毒)
 // @Param type query string false "搜索类型: song (单曲)、playlist (歌单) 或 album (专辑)" Enums(song, playlist, album) default(song)
 // @Param sources query []string false "指定的音源数组(留空则默认全平台)。例: netease, qq" collectionFormat(multi)
-// @Success 200 {object} Response "成功时返回解析的数据，包含歌曲、歌单或专辑列表"
+// @Param client_id query string false "客户端标识。同一 client_id 的新搜索会取消仍在进行的旧搜索"
+// @Success 200 {object} Response "成功时返回解析的数据；data.sources 逐平台列出 success/failed/timeout/canceled/unsupported，data.partial 标记部分失败"
 // @Failure 400 {object} Response "不支持的链接解析"
 // @Failure 500 {object} Response "解析过程出现错误"
 // @Router /api/v1/music/search [get]
@@ -346,8 +348,11 @@ func UnifiedSearch(c *gin.Context) {
 	if keyword == "" {
 		keyword = strings.TrimSpace(c.Query("keyword")) // 兼容旧版
 	}
-	searchType := c.DefaultQuery("type", "song")
-	sources := c.QueryArray("sources")
+	searchType := strings.ToLower(strings.TrimSpace(c.DefaultQuery("type", "song")))
+	if searchType != "album" && searchType != "playlist" {
+		searchType = "song"
+	}
+	sources := parseSourceList(c.QueryArray("sources"))
 
 	if len(sources) == 0 {
 		if searchType == "album" {
@@ -363,6 +368,28 @@ func UnifiedSearch(c *gin.Context) {
 	var allPlaylists []model.Playlist
 	var allAlbums []model.Playlist
 	var errorMsg string
+	var sourceReports []service.SourceReport
+	var partial bool
+
+	// A client that identifies itself gets its previous search canceled when
+	// it submits a new one, so stale requests stop waiting for slow platforms
+	// and stop accumulating results. Each request still owns its own result
+	// buffer, so cancellation can never mix results between requests.
+	// Requests without a client id are never grouped: two different callers
+	// (or a load test firing many parallel searches) can never cancel each
+	// other.
+	requestCtx := c.Request.Context()
+	var session *service.SearchSession
+	requestID := ""
+	if clientID := searchClientID(c); clientID != "" && !isShareLink(keyword) {
+		var finish func()
+		// Scope the session to the search type so a client's concurrent song
+		// and playlist searches do not cancel each other.
+		session, finish = service.DefaultSearchSessions.Begin(requestCtx, clientID+"\x00"+searchType)
+		defer finish()
+		requestCtx = session.Ctx
+		requestID = session.RequestID
+	}
 
 	if isShareLink(keyword) {
 		src := service.DetectSource(keyword)
@@ -372,7 +399,7 @@ func UnifiedSearch(c *gin.Context) {
 		}
 
 		parsed := false
-		if parseFn := service.GetParseFunc(src); parseFn != nil {
+		if parseFn := service.ParseSongFuncForSource(src); parseFn != nil {
 			if song, err := parseFn(keyword); err == nil {
 				allSongs = append(allSongs, *song)
 				searchType = "song"
@@ -380,7 +407,7 @@ func UnifiedSearch(c *gin.Context) {
 			}
 		}
 		if !parsed {
-			if parsePlaylistFn := service.GetParsePlaylistFunc(src); parsePlaylistFn != nil {
+			if parsePlaylistFn := service.ParsePlaylistFuncForSource(src); parsePlaylistFn != nil {
 				if playlist, songs, err := parsePlaylistFn(keyword); err == nil {
 					if searchType == "playlist" {
 						allPlaylists = append(allPlaylists, *playlist)
@@ -393,7 +420,7 @@ func UnifiedSearch(c *gin.Context) {
 			}
 		}
 		if !parsed {
-			if parseAlbumFn := service.GetParseAlbumFunc(src); parseAlbumFn != nil {
+			if parseAlbumFn := service.ParseAlbumFuncForSource(src); parseAlbumFn != nil {
 				if album, songs, err := parseAlbumFn(keyword); err == nil {
 					if searchType == "album" {
 						allAlbums = append(allAlbums, *album)
@@ -409,50 +436,16 @@ func UnifiedSearch(c *gin.Context) {
 			errorMsg = fmt.Sprintf("解析失败: 暂不支持 %s 平台的此链接类型或解析出错", src)
 		}
 	} else {
-		var wg sync.WaitGroup
-		var mu sync.Mutex
-
-		for _, src := range sources {
-			wg.Add(1)
-			go func(s string) {
-				defer wg.Done()
-				if searchType == "album" {
-					if fn := service.GetAlbumSearchFunc(s); fn != nil {
-						if res, err := fn(keyword); err == nil {
-							for i := range res {
-								res[i].Source = s
-							}
-							mu.Lock()
-							allAlbums = append(allAlbums, res...)
-							mu.Unlock()
-						}
-					}
-				} else if searchType == "playlist" {
-					if fn := service.GetPlaylistSearchFunc(s); fn != nil {
-						if res, err := fn(keyword); err == nil {
-							for i := range res {
-								res[i].Source = s
-							}
-							mu.Lock()
-							allPlaylists = append(allPlaylists, res...)
-							mu.Unlock()
-						}
-					}
-				} else {
-					if fn := service.GetSearchFunc(s); fn != nil {
-						if res, err := fn(keyword); err == nil {
-							for i := range res {
-								res[i].Source = s
-							}
-							mu.Lock()
-							allSongs = append(allSongs, res...)
-							mu.Unlock()
-						}
-					}
-				}
-			}(src)
-		}
-		wg.Wait()
+		aggregated := service.Aggregate(
+			requestCtx,
+			buildSearchRuns(searchType, sources, keyword),
+			service.DefaultAggregateOptions(),
+		)
+		allSongs = aggregated.Items.Songs
+		allPlaylists = aggregated.Items.Playlists
+		allAlbums = aggregated.Items.Albums
+		sourceReports = aggregated.Reports
+		partial = aggregated.Partial
 	}
 
 	if errorMsg != "" {
@@ -460,16 +453,158 @@ func UnifiedSearch(c *gin.Context) {
 		return
 	}
 
+	// A newer search from the same client replaced this one before it could
+	// finish. Answer promptly with an explicit marker (and no items) so a
+	// client that renders responses in arrival order can never let this stale
+	// payload overwrite the newest result.
+	if session != nil && session.WasSuperseded() {
+		c.Header("X-Request-Id", requestID)
+		c.JSON(http.StatusOK, Response{
+			Code: http.StatusOK,
+			Msg:  "superseded",
+			Data: gin.H{
+				"type":       searchType,
+				"keyword":    keyword,
+				"request_id": requestID,
+				"superseded": true,
+				"songs":      []model.Song{},
+				"playlists":  []model.Playlist{},
+				"albums":     []model.Playlist{},
+			},
+		})
+		return
+	}
+
+	data := gin.H{
+		"type":      searchType,
+		"keyword":   keyword,
+		"songs":     allSongs,
+		"playlists": allPlaylists,
+		"albums":    allAlbums,
+	}
+	if sourceReports != nil {
+		data["sources"] = sourceReports
+		data["partial"] = partial
+		if requestID != "" {
+			data["request_id"] = requestID
+			data["client_id"] = searchClientID(c)
+			c.Header("X-Request-Id", requestID)
+		}
+		c.Header("X-Search-Partial", strconv.FormatBool(partial))
+	}
+
 	c.JSON(200, Response{
 		Code: 200,
 		Msg:  "success",
-		Data: gin.H{
-			"type":      searchType,
-			"songs":     allSongs,
-			"playlists": allPlaylists,
-			"albums":    allAlbums,
-		},
+		Data: data,
 	})
+}
+
+// parseSourceList accepts both repeated parameters (sources=netease&sources=qq)
+// and comma-separated values (sources=netease,qq), normalizing and deduping.
+func parseSourceList(raw []string) []string {
+	if len(raw) == 0 {
+		return nil
+	}
+	result := make([]string, 0, len(raw))
+	seen := make(map[string]struct{}, len(raw))
+	for _, value := range raw {
+		for _, part := range strings.Split(value, ",") {
+			source := strings.ToLower(strings.TrimSpace(part))
+			if source == "" {
+				continue
+			}
+			if _, exists := seen[source]; exists {
+				continue
+			}
+			seen[source] = struct{}{}
+			result = append(result, source)
+		}
+	}
+	return result
+}
+
+// searchClientID returns the caller-supplied identity used to group a client's
+// successive searches so the newest one can cancel the stale ones. It is only
+// used for cancellation, never for authentication or response isolation.
+func searchClientID(c *gin.Context) string {
+	clientID := strings.TrimSpace(c.Query("client_id"))
+	if clientID == "" {
+		clientID = strings.TrimSpace(c.GetHeader("X-Client-Id"))
+	}
+	return clientID
+}
+
+// buildSearchRuns turns the requested sources into aggregation work items.
+// Every source always gets a report slot, even when it does not implement the
+// requested search kind, so the response can state which platforms succeeded,
+// which failed, and which never answered.
+func buildSearchRuns(searchType string, sources []string, keyword string) []service.SourceRun {
+	runs := make([]service.SourceRun, 0, len(sources))
+	seen := make(map[string]struct{}, len(sources))
+	for _, rawSource := range sources {
+		source := strings.ToLower(strings.TrimSpace(rawSource))
+		if source == "" {
+			continue
+		}
+		if _, exists := seen[source]; exists {
+			continue
+		}
+		seen[source] = struct{}{}
+
+		run := service.SourceRun{
+			Source: source,
+			Name:   service.GetSourceDescription(source),
+		}
+
+		switch searchType {
+		case "album":
+			fn := service.AlbumPlaylistSearchFuncForSource(source)
+			if fn != nil {
+				run.Run = func(ctx context.Context) (service.SearchItems, error) {
+					albums, err := fn(ctx, keyword)
+					if err != nil {
+						return service.SearchItems{}, err
+					}
+					for i := range albums {
+						albums[i].Source = source
+					}
+					return service.SearchItems{Albums: albums}, nil
+				}
+			}
+		case "playlist":
+			fn := service.PlaylistSearchFuncForSource(source)
+			if fn != nil {
+				run.Run = func(ctx context.Context) (service.SearchItems, error) {
+					playlists, err := fn(ctx, keyword)
+					if err != nil {
+						return service.SearchItems{}, err
+					}
+					for i := range playlists {
+						playlists[i].Source = source
+					}
+					return service.SearchItems{Playlists: playlists}, nil
+				}
+			}
+		default:
+			fn := service.SongSearchFuncForSource(source)
+			if fn != nil {
+				run.Run = func(ctx context.Context) (service.SearchItems, error) {
+					songs, err := fn(ctx, keyword)
+					if err != nil {
+						return service.SearchItems{}, err
+					}
+					for i := range songs {
+						songs[i].Source = source
+					}
+					return service.SearchItems{Songs: songs}, nil
+				}
+			}
+		}
+
+		runs = append(runs, run)
+	}
+	return runs
 }
 
 // ==========================================
