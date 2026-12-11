@@ -1,0 +1,6 @@
+package conf
+
+var BaseConfig = `
+
+
+`

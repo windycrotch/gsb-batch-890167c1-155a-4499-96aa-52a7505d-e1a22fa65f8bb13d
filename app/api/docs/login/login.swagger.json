@@ -1,0 +1,76 @@
+{
+  "openapi": "3.0.3",
+  "info": {
+    "title": "LoginService API",
+    "version": "0.0.1"
+  },
+  "paths": {
+    "/login/logout": {
+      "post": {
+        "tags": [
+          "LoginService"
+        ],
+        "operationId": "LoginService_Logout",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/.LogoutReq"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/.TLogoutResp"
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      ".LogoutReq": {
+        "type": "object",
+        "properties": {}
+      },
+      ".LogoutResp": {
+        "type": "object",
+        "properties": {}
+      },
+      ".TLogoutResp": {
+        "required": [
+          "code",
+          "msg",
+          "data"
+        ],
+        "type": "object",
+        "properties": {
+          "code": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "msg": {
+            "type": "string"
+          },
+          "data": {
+            "$ref": "#/components/schemas/.LogoutResp"
+          }
+        }
+      }
+    }
+  },
+  "tags": [
+    {
+      "name": "LoginService"
+    }
+  ]
+}

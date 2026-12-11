@@ -1,0 +1,31 @@
+syntax = "proto3";
+
+option go_package = "api/dumplinks";
+
+import "google/api/annotations.proto";
+import "google/api/client.proto";
+
+service DumplinksService {
+  rpc ExportBookmarks(ExportBookmarksReq) returns (TExportBookmarksResp){
+    option (google.api.http) = {
+      post: "/dumplinks/exportBookmarks"
+    };
+  };
+}
+
+message Folder {
+  string name = 1;
+  repeated string bookmark = 2;
+}
+message ExportBookmarksReq {
+}
+
+message ExportBookmarksResp {
+  repeated Folder folders = 2;
+}
+
+message TExportBookmarksResp {
+   int32 code = 1; // binding:"required"
+   string msg = 2; // binding:"required"
+   ExportBookmarksResp data = 3; // binding:"required"
+}
