@@ -1,0 +1,10 @@
+Makefile
+.github
+.git
+.venv
+.run
+.idea
+bin/
+bundle.Dockerfile
+.golangci.yaml
+internal/e2e/

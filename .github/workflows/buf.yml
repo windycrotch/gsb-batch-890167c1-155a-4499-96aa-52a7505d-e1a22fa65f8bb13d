@@ -1,0 +1,67 @@
+name: Buf
+on:
+  push:
+    paths:
+      - api/proto/**
+  pull_request:
+    types: [ opened, synchronize ]
+    paths:
+      - api/proto/**
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        if: github.event_name == 'push' && github.ref == 'refs/heads/master'
+        with:
+          token: ${{ secrets.BOT_PAT }}
+      - uses: actions/checkout@v4
+        if: github.event_name != 'push' && github.ref != 'refs/heads/master'
+      - name: Setup Go environment
+        uses: actions/setup-go@v5
+        with:
+          go-version: '^1.22'
+      - uses: bufbuild/buf-setup-action@v1
+        with:
+          github_token: ${{ github.token }}
+      - uses: bufbuild/buf-lint-action@v1
+        with:
+          input: api/proto
+      - uses: bufbuild/buf-breaking-action@v1
+        with:
+          input: api/proto
+          against: https://github.com/raptor-ml/raptor.git#branch=master,subdir=api/proto
+      - name: Building buf
+        id: build
+        if: success() && github.event_name == 'push' && github.ref == 'refs/heads/master'
+        run: |
+          make buf-build BUF=`which buf`
+          if [[ `git status api/v1alpha1/gen --porcelain` ]]; then
+            echo "changed=true" >> $GITHUB_OUTPUT
+          else
+            echo "changed=false" >> $GITHUB_OUTPUT
+          fi
+      - name: Push changes
+        if: success() && github.event_name == 'push' && github.ref == 'refs/heads/master' && steps.build.outputs.changed == 'true'
+        run: |
+          git config --global user.email "github-actions[bot]@users.noreply.github.com"
+          git config --global user.name "github-actions[bot]"
+          git add api/proto/gen/*
+          git commit -m "chore: update protobuf generated code"
+          git push
+      - name: Pushing to BSR
+        if: success() && github.event_name == 'push' && github.ref == 'refs/heads/master' && steps.build.outputs.changed == 'true'
+        uses: bufbuild/buf-push-action@v1
+        with:
+          buf_token: ${{ secrets.BUF_BSR_TOKEN }}
+          input: api/proto
+      - name: Report failure
+        if: failure() && github.event_name == 'push' && github.ref == 'refs/heads/master'
+        uses: actions-cool/issues-helper@v3
+        with:
+          actions: 'create-issue'
+          token: ${{ secrets.GITHUB_TOKEN }}
+          title: 🐛 Protobuf broken in ${{ github.sha }}
+          body: https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          labels: bug

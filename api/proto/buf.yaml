@@ -1,0 +1,19 @@
+version: v1
+name: buf.build/raptor/core
+deps:
+  - buf.build/googleapis/googleapis
+#   - buf.build/envoyproxy/protoc-gen-validate
+#   - buf.build/grpc-ecosystem/grpc-gateway
+lint:
+  use:
+    - DEFAULT
+    - PACKAGE_NO_IMPORT_CYCLE
+  ignore:
+    - validate
+    - protoc-gen-openapiv2
+breaking:
+  use:
+    - FILE
+  ignore:
+    - validate
+    - protoc-gen-openapiv2
