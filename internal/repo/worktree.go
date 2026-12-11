@@ -2,6 +2,7 @@ package repo
 
 import (
 	"bufio"
+	"context"
 	"fmt"
 	"io"
 	"path/filepath"
@@ -73,6 +74,13 @@ type WorktreePruneConfig struct {
 	Output    io.Writer
 	Input     io.Reader
 	Logger    logger.FieldLogger
+	// Context bounds the scan and removal phases. When nil, a context cancelled by
+	// SIGINT (and SIGTERM, where it exists) is installed, so Ctrl+C interrupts both
+	// phases while the progress file keeps the run resumable.
+	Context context.Context
+	// ProgressPath overrides where the resume state is kept. Empty means a file under
+	// the scan root. Tests use it to keep fixtures clean. Dry-run never writes here.
+	ProgressPath string
 }
 
 func (c *WorktreePruneConfig) log() logger.FieldLogger {
@@ -311,19 +319,56 @@ func toBranchSet(branches []string) map[string]struct{} {
 // ScanAllWorktrees classifies the worktrees of every repository in parallel,
 // preserving the repository order for deterministic reporting.
 func ScanAllWorktrees(repos []string, rootDir string, runner GitRunner) []WorktreeCandidate {
+	candidates, _ := ScanWorktreesProgress(context.Background(), repos, rootDir, runner, nil)
+	return candidates
+}
+
+// ScanWorktreesProgress classifies every repository's worktrees on a bounded worker pool,
+// invoking onProgress with the completed/total repository count as each repository
+// finishes, so a long scan keeps showing progress instead of going silent.
+//
+// The context makes the scan interruptible: cancellation stops dispatching further
+// repositories and returns the candidates gathered so far alongside the context error;
+// repositories already in flight finish their git calls.
+func ScanWorktreesProgress(
+	ctx context.Context,
+	repos []string,
+	rootDir string,
+	runner GitRunner,
+	onProgress func(done, total int),
+) ([]WorktreeCandidate, error) {
 	workers := runtime.NumCPU()
 	sem := make(chan struct{}, workers)
 	results := make([][]WorktreeCandidate, len(repos))
 	var wg sync.WaitGroup
+	var done int
+	var doneMu sync.Mutex
 
+	worker := func(idx int, path string) {
+		defer wg.Done()
+		defer func() { <-sem }()
+		results[idx] = ScanWorktrees(path, rootDir, runner)
+
+		// One lock covers the counter and the callback so callers always observe
+		// strictly increasing counts, regardless of how the workers interleave.
+		doneMu.Lock()
+		done++
+		finished := done
+		doneMu.Unlock()
+		if onProgress != nil {
+			onProgress(finished, len(repos))
+		}
+	}
+
+dispatch:
 	for i, repoPath := range repos {
-		wg.Add(1)
-		sem <- struct{}{}
-		go func(idx int, path string) {
-			defer wg.Done()
-			defer func() { <-sem }()
-			results[idx] = ScanWorktrees(path, rootDir, runner)
-		}(i, repoPath)
+		select {
+		case <-ctx.Done():
+			break dispatch
+		case sem <- struct{}{}:
+			wg.Add(1)
+			go worker(i, repoPath)
+		}
 	}
 
 	wg.Wait()
@@ -332,7 +377,7 @@ func ScanAllWorktrees(repos []string, rootDir string, runner GitRunner) []Worktr
 	for _, r := range results {
 		all = append(all, r...)
 	}
-	return all
+	return all, ctx.Err()
 }
 
 // FilterRemovableWorktrees returns only the candidates marked for removal.
@@ -365,6 +410,8 @@ func RemoveWorktree(c WorktreeCandidate, runner GitRunner) error {
 // RunWorktreeList reports every worktree found under rootDir with its classification.
 func RunWorktreeList(rootDir string, runner GitRunner, output io.Writer) error {
 	log := NewLogger(output)
+	ctx, stop := newPruneContext()
+	defer stop()
 
 	repos := FindAllRepos(rootDir)
 	if len(repos) == 0 {
@@ -372,7 +419,15 @@ func RunWorktreeList(rootDir string, runner GitRunner, output io.Writer) error {
 		return nil
 	}
 
-	candidates := ScanAllWorktrees(repos, rootDir, runner)
+	log.WithField("count", len(repos)).Info("scanning repositories for worktrees")
+	candidates, err := ScanWorktreesProgress(ctx, repos, rootDir, runner, func(done, total int) {
+		log.WithFields(logger.Fields{"done": done, "total": total}).Info("scan progress")
+	})
+	if err != nil {
+		log.WithError(err).Warn("scan interrupted")
+		return nil
+	}
+
 	linked := 0
 	for _, c := range candidates {
 		if c.Worktree.IsMain {
@@ -397,9 +452,14 @@ func RunWorktreeList(rootDir string, runner GitRunner, output io.Writer) error {
 }
 
 // RunWorktreePrune removes disposable worktrees under rootDir. Scanning runs in
-// parallel; removal is sequential so each worktree can be confirmed interactively.
+// parallel with per-repository progress and is interruptible via the configured context
+// (Ctrl+C by default); removal is sequential so each worktree can be confirmed
+// interactively and its outcome is persisted immediately, letting an interrupted run
+// resume without touching any candidate twice.
 func RunWorktreePrune(cfg WorktreePruneConfig) error {
 	log := cfg.log()
+	ctx, stop := cfg.context()
+	defer stop()
 
 	repos := FindAllRepos(cfg.RootDir)
 	if len(repos) == 0 {
@@ -412,22 +472,114 @@ func RunWorktreePrune(cfg WorktreePruneConfig) error {
 		log.Info("dry-run mode enabled")
 	}
 
-	candidates := ScanAllWorktrees(repos, cfg.RootDir, cfg.Runner)
+	candidates, scanErr := ScanWorktreesProgress(ctx, repos, cfg.RootDir, cfg.Runner, func(done, total int) {
+		log.WithFields(logger.Fields{"done": done, "total": total}).Info("scan progress")
+	})
 	LogGuardedWorktrees(candidates, log)
 
 	removable := FilterRemovableWorktrees(candidates)
 	if len(removable) == 0 {
+		if scanErr != nil {
+			log.WithError(scanErr).Warn("scan interrupted before finding disposable worktrees; rerun to resume")
+			return nil
+		}
 		log.Info("no disposable worktrees found")
 		return nil
 	}
 
-	removed, kept, failed := ProcessWorktreeRemovals(removable, cfg, log)
-	log.WithFields(logger.Fields{
-		"removed":          removed,
-		"kept":             kept,
-		mirrorStatusFailed: failed,
-	}).Info("summary")
+	// Dry-run changes nothing on disk: it must neither remove worktrees nor write or
+	// read resume state, so every dry-run always shows the full picture.
+	if cfg.DryRun {
+		removed, kept, failed := ProcessWorktreeRemovals(ctx, removable, cfg, log, nil)
+		log.WithFields(logger.Fields{
+			"removed":          removed,
+			"kept":             kept,
+			mirrorStatusFailed: failed,
+		}).Info("summary")
+		return nil
+	}
+
+	progressPath := cfg.ProgressPath
+	if progressPath == "" {
+		progressPath = defaultWorktreeProgressPath(cfg.RootDir)
+	}
+	store, err := newWorktreeProgressStore(cfg.RootDir, progressPath)
+	if err != nil {
+		// A corrupt or foreign progress file must not crash the run: discard it and
+		// treat this invocation as a fresh round.
+		log.WithError(err).Warn("ignoring unusable progress file and starting a fresh run")
+		store, err = newFreshWorktreeProgressStore(cfg.RootDir, progressPath)
+		if err != nil {
+			return err
+		}
+	}
+	if pending := countPendingRemovals(removable, store); pending > 0 {
+		log.WithFields(logger.Fields{
+			"progress": progressPath,
+			"pending":  pending,
+			"total":    len(removable),
+		}).Info("resuming worktree prune from saved progress")
+	}
+
+	removed, kept, failed := ProcessWorktreeRemovals(ctx, removable, cfg, log, store)
+	interrupted := errorsIsContext(scanErr) || errorsIsContext(ctx.Err())
+	switch {
+	case interrupted:
+		log.WithFields(logger.Fields{
+			"removed":          removed,
+			"kept":             kept,
+			mirrorStatusFailed: failed,
+			"progress":         progressPath,
+		}).Warn("interrupted; rerun the same command to resume from saved progress")
+	case failed > 0:
+		// Keep the progress file: failed candidates were never marked completed, so the
+		// next run retries them while skipping everything already handled.
+		log.WithFields(logger.Fields{
+			"removed":          removed,
+			"kept":             kept,
+			mirrorStatusFailed: failed,
+			"progress":         progressPath,
+		}).Warn("completed with failures; rerun to retry the failed worktrees")
+	default:
+		if err := store.Remove(); err != nil {
+			log.WithError(err).Warn("could not remove progress file")
+		}
+		log.WithFields(logger.Fields{
+			"removed":          removed,
+			"kept":             kept,
+			mirrorStatusFailed: failed,
+		}).Info("summary")
+	}
 	return nil
+}
+
+// newFreshWorktreeProgressStore starts an empty store, clearing any unusable file at the
+// same path first so the first persisted state replaces it outright.
+func newFreshWorktreeProgressStore(rootDir, path string) (*worktreeProgressStore, error) {
+	if err := osRemoveIgnoringMissing(path); err != nil {
+		return nil, err
+	}
+	return newWorktreeProgressStore(rootDir, path)
+}
+
+// countPendingRemovals counts removable candidates that neither an earlier run completed
+// nor the user already declined.
+func countPendingRemovals(removable []WorktreeCandidate, store *worktreeProgressStore) int {
+	pending := 0
+	for _, c := range removable {
+		key := worktreeProgressKey(c)
+		if !store.IsCompleted(key) && !store.IsSkipped(key) {
+			pending++
+		}
+	}
+	return pending
+}
+
+// worktreeProgressKey identifies a candidate across runs. The worktree path is unique
+// within a parent repository; the repository path prefix keeps the key unique across the
+// repositories scanned under one root, including identically named sibling worktrees.
+func worktreeProgressKey(c WorktreeCandidate) string {
+	return filepath.Clean(c.RepoPath) + "|" + filepath.Clean(c.Worktree.Path)
 }
 
 // LogGuardedWorktrees reports worktrees that were protected for a notable reason,
@@ -447,14 +599,46 @@ func LogGuardedWorktrees(candidates []WorktreeCandidate, log logger.FieldLogger)
 
 // ProcessWorktreeRemovals walks the removal candidates and applies the configured
 // policy to each one. Returns the removed, kept, and failed counts.
+//
+// When store is non-nil (a real, non-dry-run prune), each candidate's outcome is
+// persisted before the next one is touched: a successful removal is marked completed,
+// so it is never asked about or deleted twice; a declined confirmation is marked
+// skipped. Failures are deliberately not recorded, so a rerun retries them. Candidates
+// already recorded in the store are skipped without prompting.
 func ProcessWorktreeRemovals(
+	ctx context.Context,
 	removable []WorktreeCandidate, cfg WorktreePruneConfig, log logger.FieldLogger,
+	store *worktreeProgressStore,
 ) (int, int, int) {
 	isInteractive := isTerminal(cfg.Input)
 	scanner := bufio.NewScanner(cfg.Input)
 	removed, kept, failed := 0, 0, 0
 
 	for _, c := range removable {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			log.WithError(ctxErr).Warn("removal interrupted before all candidates were handled")
+			break
+		}
+
+		key := worktreeProgressKey(c)
+		if store != nil {
+			switch {
+			case store.IsCompleted(key):
+				log.WithFields(logger.Fields{
+					logFieldRepo:     c.Repo,
+					logFieldWorktree: c.Worktree.Path,
+				}).Info("worktree already removed in a previous run")
+				continue
+			case store.IsSkipped(key):
+				log.WithFields(logger.Fields{
+					logFieldRepo:     c.Repo,
+					logFieldWorktree: c.Worktree.Path,
+				}).Info("worktree kept in a previous run")
+				kept++
+				continue
+			}
+		}
+
 		entry := log.WithFields(logger.Fields{
 			logFieldRepo:     c.Repo,
 			logFieldWorktree: c.Worktree.Path,
@@ -467,30 +651,50 @@ func ProcessWorktreeRemovals(
 			entry.Info("would remove worktree")
 			kept++
 		case cfg.AssumeYes:
-			removed, failed = applyWorktreeRemoval(c, cfg.Runner, entry, removed, failed)
+			removed, kept, failed = applyWorktreeRemoval(c, cfg, store, key, entry, removed, kept, failed)
 		case !isInteractive:
 			entry.Warn("disposable worktree (kept, non-interactive)")
 			kept++
 		case PromptRemoveWorktree(c, scanner, cfg.Output):
-			removed, failed = applyWorktreeRemoval(c, cfg.Runner, entry, removed, failed)
+			removed, kept, failed = applyWorktreeRemoval(c, cfg, store, key, entry, removed, kept, failed)
 		default:
 			entry.Info("kept worktree")
 			kept++
+			if store != nil {
+				if err := store.MarkSkipped(key); err != nil {
+					entry.WithError(err).Warn("could not save progress for kept worktree")
+				}
+			}
 		}
 	}
 
 	return removed, kept, failed
 }
 
+// applyWorktreeRemoval removes one worktree and only records success after git accepted
+// the removal. A failed removal is counted but never written to the progress store, so a
+// rerun retries it instead of assuming it is gone.
 func applyWorktreeRemoval(
-	c WorktreeCandidate, runner GitRunner, entry logger.FieldLogger, removed, failed int,
-) (int, int) {
-	if err := RemoveWorktree(c, runner); err != nil {
+	c WorktreeCandidate,
+	cfg WorktreePruneConfig,
+	store *worktreeProgressStore,
+	key string,
+	entry logger.FieldLogger,
+	removed, kept, failed int,
+) (int, int, int) {
+	if err := RemoveWorktree(c, cfg.Runner); err != nil {
 		entry.WithError(err).Error("could not remove worktree")
-		return removed, failed + 1
+		return removed, kept, failed + 1
+	}
+	// Persist before reporting success: the file must agree with the real removal.
+	if store != nil {
+		if err := store.MarkCompleted(key); err != nil {
+			entry.WithError(err).Error("worktree removed but progress could not be saved; it will be checked again on rerun")
+			return removed, kept, failed + 1
+		}
 	}
 	entry.Info("removed worktree")
-	return removed + 1, failed
+	return removed + 1, kept, failed
 }
 
 // PromptRemoveWorktree asks the user to confirm removal of a single worktree.

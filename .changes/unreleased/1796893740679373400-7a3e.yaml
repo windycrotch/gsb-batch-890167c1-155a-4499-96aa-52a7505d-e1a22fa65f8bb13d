@@ -1,0 +1,3 @@
+kind: 'Added'
+body: 'added interruptible and resumable `dev repo worktree prune`: the scan now reports its completed/total repository count continuously and reacts to Ctrl+C, and every removal is persisted to a progress file under the scan root before the next candidate, so reruns skip already removed and declined worktrees, retry failed removals, keep protected worktrees intact, and start fresh when the progress file is missing or corrupt; --dry-run still changes and writes nothing'
+time: '2026-12-12T00:00:00.000000000Z'

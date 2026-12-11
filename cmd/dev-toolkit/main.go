@@ -307,7 +307,17 @@ default branch, and worktrees whose upstream branch was deleted on the remote.
 Removal always goes through "git worktree remove", so the parent repository's
 metadata stays consistent. Worktrees that are locked, on a detached HEAD, hold
 uncommitted changes, or hold unpushed commits are never removed. Each removal is
-confirmed interactively unless --yes is given.`,
+confirmed interactively unless --yes is given.
+
+Both the scan and the removal phases can be interrupted with Ctrl+C: the scan
+prints its completed/total repository count as it goes, and every removal is
+written to a progress file under the scan root before the next candidate is
+touched. Rerunning the same command resumes from that file -- already removed
+worktrees are never asked about or deleted twice, declined worktrees are not
+asked again, and failed removals are retried -- then deletes the file once the
+round finishes without failures. The progress file is ignored and treated as a
+fresh round if it is missing or corrupt. --dry-run changes nothing and never
+writes progress.`,
 		Args: cobra.MaximumNArgs(1),
 		RunE: func(_ *cobra.Command, args []string) error {
 			return repo.RunWorktreePrune(repo.WorktreePruneConfig{
