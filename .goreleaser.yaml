@@ -1,0 +1,156 @@
+# SPDX-FileCopyrightText: © 2023-2025 Triad National Security, LLC. All rights reserved.
+# SPDX-FileCopyrightText: © 2025-2026 OpenCHAMI a Series of LF Projects, LLC
+#
+# SPDX-License-Identifier: MIT
+
+version: 2
+
+before:
+  hooks:
+    - go mod download
+    - go install github.com/cpuguy83/go-md2man/v2@latest
+    - go-md2man -in README.md -out magellan.1
+
+builds:
+  - binary: magellan
+    main: ./main.go
+    # export GIT_STATE=$(if git diff-index --quiet HEAD --; then echo 'clean'; else echo 'dirty'; fi)
+    # export BUILD_HOST=$(hostname)
+    # export GO_VERSION=$(go version | awk '{print $3}')
+    # export BUILD_USER=$(whoami)
+    ldflags:
+      - "-X github.com/openchami/magellan/internal/version.GitCommit={{ .Commit }} \
+        -X github.com/openchami/magellan/internal/version.BuildTime={{ .Date }} \
+        -X github.com/openchami/magellan/internal/version.Version={{ .Version }} \
+        -X github.com/openchami/magellan/internal/version.GitBranch={{ .Branch }} \
+        -X github.com/openchami/magellan/internal/version.GitTag={{ .Tag }} \
+        -X github.com/openchami/magellan/internal/version.GitState={{ .Env.GIT_STATE }} \
+        -X github.com/openchami/magellan/internal/version.BuildHost={{ .Env.BUILD_HOST }} \
+        -X github.com/openchami/magellan/internal/version.GoVersion={{ .Env.GO_VERSION }} \
+        -X github.com/openchami/magellan/internal/version.BuildUser={{ .Env.BUILD_USER }} "
+    tags:
+      - version
+    goos:
+      - linux
+    goarch:
+      - amd64
+      - arm64
+    goamd64:
+      - v3
+    goarm:
+      - 7
+    env:
+      - CGO_ENABLED=1
+      - CC={{ if eq .Arch "arm64" }}aarch64-linux-gnu-gcc{{ else }}gcc{{ end }}
+      - CXX={{ if eq .Arch "arm64" }}aarch64-linux-gnu-g++{{ else }}g++{{ end }}
+
+archives:
+  - formats: [ 'tar.gz' ]
+    # this name template makes the OS and Arch compatible with the results of uname.
+    name_template: >-
+      {{ .ProjectName }}_
+      {{- title .Os }}_
+      {{- if eq .Arch "amd64" }}x86_64
+      {{- else if eq .Arch "386" }}i386
+      {{- else }}{{ .Arch }}{{ end }}
+      {{- if .Arm }}v{{ .Arm }}{{ end }}
+    files:
+      - LICENSES/MIT.txt
+      - CHANGELOG.md
+      - README.md
+      - magellan.1
+
+nfpms:
+  - id: magellan
+    formats: 
+      - deb
+      - rpm
+      - apk
+      - archlinux
+    maintainer: "David J. Allen <allend@lanl.gov>"
+    description: "Magellan is a discovery tool for BMCs."
+    homepage: "https://www.openchami.org"
+    license: MIT
+    section: utils
+    priority: optional
+    contents:
+      - src: magellan.1
+        dst: /usr/share/man/man1/
+
+
+
+dockers:
+  - dockerfile: goreleaser.dockerfile
+    image_templates:
+      - &amd64_linux_image 'ghcr.io/openchami/{{ .ProjectName }}:{{ if eq .Env.IS_PR_BUILD "true" }}{{ .Env.DOCKER_TAG }}{{ else }}{{ .Tag }}{{ end }}-amd64'
+      - '{{ if ne .Env.IS_PR_BUILD "true" }}ghcr.io/openchami/{{ .ProjectName }}:{{ .Major }}-amd64{{ end }}'
+      - '{{ if ne .Env.IS_PR_BUILD "true" }}ghcr.io/openchami/{{ .ProjectName }}:{{ .Major }}.{{ .Minor }}-amd64{{ end }}'
+    use: buildx
+    build_flag_templates:
+      - "--pull"
+      - "--platform=linux/amd64"
+      - "--label=org.opencontainers.image.created={{.Date}}"
+      - "--label=org.opencontainers.image.title={{.ProjectName}}"
+      - "--label=org.opencontainers.image.revision={{.FullCommit}}"
+      - "--label=org.opencontainers.image.version={{.Version}}"
+    goarch: amd64
+    goamd64: v3
+    extra_files:
+      - LICENSES/MIT.txt
+      - CHANGELOG.md
+      - README.md
+  - dockerfile: goreleaser.dockerfile
+    image_templates:
+      - &arm64_linux_image 'ghcr.io/openchami/{{ .ProjectName }}:{{ if eq .Env.IS_PR_BUILD "true" }}{{ .Env.DOCKER_TAG }}{{ else }}{{ .Tag }}{{ end }}-arm64'
+      - '{{ if ne .Env.IS_PR_BUILD "true" }}ghcr.io/openchami/{{ .ProjectName }}:{{ .Major }}-arm64{{ end }}'
+      - '{{ if ne .Env.IS_PR_BUILD "true" }}ghcr.io/openchami/{{ .ProjectName }}:{{ .Major }}.{{ .Minor }}-arm64{{ end }}'
+    use: buildx
+    build_flag_templates:
+      - "--pull"
+      - "--platform=linux/arm64"
+      - "--label=org.opencontainers.image.created={{.Date}}"
+      - "--label=org.opencontainers.image.title={{.ProjectName}}"
+      - "--label=org.opencontainers.image.revision={{.FullCommit}}"
+      - "--label=org.opencontainers.image.version={{.Version}}"
+    extra_files:
+      - LICENSES/MIT.txt
+      - CHANGELOG.md
+      - README.md
+    goarch: arm64
+
+docker_manifests:
+  - name_template: '{{ if ne .Env.IS_PR_BUILD "true" }}ghcr.io/openchami/{{ .ProjectName }}:latest{{ end }}'
+    skip_push: '{{ eq .Env.IS_PR_BUILD "true" }}'
+    image_templates:
+      - *amd64_linux_image
+      - *arm64_linux_image
+
+  - name_template: 'ghcr.io/openchami/{{ .ProjectName }}:{{ if eq .Env.IS_PR_BUILD "true" }}{{ .Env.DOCKER_TAG }}{{ else }}{{ .Tag }}{{ end }}'
+    image_templates:
+      - *amd64_linux_image
+      - *arm64_linux_image
+
+  - name_template: '{{ if ne .Env.IS_PR_BUILD "true" }}ghcr.io/openchami/{{ .ProjectName }}:{{ .Major }}{{ end }}'
+    skip_push: '{{ eq .Env.IS_PR_BUILD "true" }}'
+    image_templates:
+      - *amd64_linux_image
+      - *arm64_linux_image
+
+  - name_template: '{{ if ne .Env.IS_PR_BUILD "true" }}ghcr.io/openchami/{{ .ProjectName }}:{{ .Major }}.{{ .Minor }}{{ end }}'
+    skip_push: '{{ eq .Env.IS_PR_BUILD "true" }}'
+    image_templates:
+      - *amd64_linux_image
+      - *arm64_linux_image
+
+checksum:
+  name_template: 'checksums.txt'
+snapshot:
+  version_template: '{{ if eq .Env.IS_PR_BUILD "true" }}{{ .Tag }}{{ else }}{{ incpatch .Version }}-next{{ end }}'
+release:
+  disable: '{{ eq .Env.IS_PR_BUILD "true" }}'
+changelog:
+  sort: asc
+  filters:
+    exclude:
+      - '^docs:'
+      - '^test:'

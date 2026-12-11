@@ -1,0 +1,10 @@
+magellan
+emulator/rf-emulator
+**/*.db
+**.tar.gz
+**.tar.zst
+**.part
+dist/*
+**coverage.out**
+**coverage.html**
+magellan.1
