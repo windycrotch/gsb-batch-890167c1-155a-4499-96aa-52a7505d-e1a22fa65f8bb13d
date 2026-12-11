@@ -1,0 +1,13 @@
+name: Setup repo
+description: "Setup repo"
+
+runs:
+  using: "composite"
+  steps:
+    - name: Set up Go
+      uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+      env:
+        # to handle cache overwrite errors
+        TAR_OPTIONS: --skip-old-files
+      with:
+        go-version-file: go.mod
