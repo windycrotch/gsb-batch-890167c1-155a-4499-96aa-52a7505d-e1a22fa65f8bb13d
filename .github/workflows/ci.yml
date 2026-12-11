@@ -1,0 +1,147 @@
+name: CI
+
+on:
+  pull_request:
+    branches:
+      - main
+  push:
+    branches:
+      - main
+      - "pe/**"
+  workflow_dispatch:
+    inputs:
+      judge-inspection:
+        description: Run the live judge smoke (uses OPENAI_API_KEY)
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+env:
+  MACOSX_DEPLOYMENT_TARGET: '13.0'
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  judge-inspection:
+    if: github.event_name == 'workflow_dispatch' && inputs.judge-inspection
+    uses: ./.github/workflows/judge-inspection-smoke.yml
+    secrets:
+      OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+
+  lint-workflows:
+    name: Lint workflows
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Lint workflows
+        uses: docker://rhysd/actionlint:1.7.12@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667
+
+      - name: Test the Security Signals Space preview offline
+        run: python3 -B -m unittest discover -s leaderboard/space -v
+
+      - name: Test the release preflight offline
+        run: python3 -B scripts/test_release_preflight.py
+
+      - name: Test runtime publication contracts with offline command stubs
+        run: python3 -m unittest discover -s scripts/runtime-image -p 'test_*.py' -v
+
+      - name: Test the Decisions judge against an offline API stub
+        run: python3 -m unittest discover -s docker/clawscan-runtime/tests -p 'test_decisions_judge.py' -v
+
+      - name: Test leaderboard upload and score previews
+        run: python3 -B -m unittest discover -s leaderboard/space -p 'test_*.py' -v
+
+  test:
+    name: ${{ matrix.check_name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            check_name: Test
+          - os: xcode-27
+            check_name: Test (macOS 27)
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version: "1.27.3"
+          go-version-file: go.mod
+          cache: true
+
+      - name: Set up Node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24.22.2
+
+      - name: Set up npm
+        run: npm install -g npm@^12.0.2
+
+      - name: Check formatting
+        if: runner.os == 'Linux'
+        run: |
+          unformatted="$(git ls-files '*.go' | xargs gofmt -l)"
+          if [ -n "$unformatted" ]; then
+            echo "Go files need gofmt:"
+            echo "$unformatted"
+            exit 1
+          fi
+
+      - name: Test
+        run: go test ./...
+
+      - name: Build CLI for Docker mount tests
+        if: runner.os == 'Linux'
+        run: go build ./cmd/clawscan
+
+      - name: Test Docker mount paths and permissions
+        if: runner.os == 'Linux'
+        run: |
+          docker pull alpine:3.23
+          node --test scripts/docker-mounts.test.mjs
+
+      - name: Check npm package
+        run: |
+          node --test npm/clawscan/test/*.test.mjs
+          node --test scripts/build-npm-package.test.mjs
+
+      - name: Smoke the full npm package
+        if: runner.os == 'Linux'
+        run: node scripts/build-npm-package.mjs --version v0.0.0 --pack --smoke
+
+      - name: Verify macOS minimum and both architectures
+        if: runner.os == 'macOS'
+        run: |
+          node scripts/build-npm-package.mjs --version v0.0.0 --platform darwin-arm64 --out dist/npm-arm64 --pack --smoke
+          node scripts/build-npm-package.mjs --version v0.0.0 --platform darwin-x64 --out dist/npm-x64
+          if ! arch -x86_64 /usr/bin/true; then
+            softwareupdate --install-rosetta --agree-to-license
+          fi
+          arch -x86_64 /usr/bin/true
+          for npm_arch in arm64 x64; do
+            binary="dist/npm-${npm_arch}/package/binaries/darwin-${npm_arch}/clawscan"
+            minos=$(xcrun vtool -show-build "$binary" | awk '$1 == "minos" { print $2 }')
+            test "$minos" = 13.0
+          done
+          dist/npm-arm64/package/binaries/darwin-arm64/clawscan --version
+          dist/npm-arm64/package/binaries/darwin-arm64/clawscan --help
+          arch -x86_64 dist/npm-x64/package/binaries/darwin-x64/clawscan --version
+          arch -x86_64 dist/npm-x64/package/binaries/darwin-x64/clawscan --help
+
+      - name: Test runtime update branch push
+        run: node --test scripts/push-runtime-tool-update-branch.test.mjs
+
+      - name: Test Security Signals publishing and validation
+        run: node --test scripts/publish-security-signals-results.test.mjs scripts/validate-security-signals-submissions.test.mjs
