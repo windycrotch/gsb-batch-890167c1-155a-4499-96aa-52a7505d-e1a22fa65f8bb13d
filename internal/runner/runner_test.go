@@ -14,6 +14,7 @@ import (
 	"reflect"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -4836,8 +4837,11 @@ func fixedClock(values ...string) func() time.Time {
 		}
 		times = append(times, parsed)
 	}
+	var mu sync.Mutex
 	index := 0
 	return func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
 		if index >= len(times) {
 			return times[len(times)-1]
 		}

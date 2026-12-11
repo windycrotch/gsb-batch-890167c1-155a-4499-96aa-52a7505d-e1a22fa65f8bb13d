@@ -21,11 +21,39 @@ import (
 
 const defaultOutputPath = "clawscan-results/artifact.json"
 
+// Distinct process exit codes make the terminal fate observable to a wrapper
+// or supervisor without parsing the artifact: ordinary operational failures and
+// completed scans with findings share exit 1, while an operator cancellation and
+// a deadline timeout each get their own stable code. 2/3 avoid the 128+signal
+// band so they cannot be confused with a process killed by a POSIX signal, and
+// stay well below the 124 budget reserved for scanner verdict policy.
+const (
+	exitCodeFailure  = 1
+	exitCodeCanceled = 2
+	exitCodeTimedOut = 3
+)
+
 var (
 	version = "dev"
 	commit  = "unknown"
 	date    = "unknown"
 )
+
+// exitCodeForError maps a run error to the stable process exit code that
+// describes how the run ended. Deadline takes precedence over cancellation
+// because a fired deadline is itself recorded as the stricter terminal state.
+func exitCodeForError(err error) int {
+	if err == nil {
+		return 0
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return exitCodeTimedOut
+	}
+	if errors.Is(err, context.Canceled) {
+		return exitCodeCanceled
+	}
+	return exitCodeFailure
+}
 
 func main() {
 	ctx := context.Background()
@@ -39,7 +67,7 @@ func main() {
 	stop()
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err.Error())
-		os.Exit(1)
+		os.Exit(exitCodeForError(err))
 	}
 }
 

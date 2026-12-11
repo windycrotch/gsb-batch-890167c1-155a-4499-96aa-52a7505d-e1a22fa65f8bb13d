@@ -89,6 +89,11 @@ func RunOverviewContext(ctx context.Context, opts OverviewOptions, artifact Arti
 	if err != nil {
 		result.CommandStarted = boolPointer(false)
 		result.Error = overviewError(ctx, overviewCtx, timeout, redactEnvValues(err.Error(), env))
+		// A parent-run interruption is an interrupted overview, distinct from
+		// the contained overview-only timeout which stays a failed overview.
+		if ctx.Err() != nil {
+			result.Status = interruptedStatus(errors.Is(ctx.Err(), context.Canceled), errors.Is(ctx.Err(), context.DeadlineExceeded))
+		}
 		return result
 	}
 	attempt := outcome.result

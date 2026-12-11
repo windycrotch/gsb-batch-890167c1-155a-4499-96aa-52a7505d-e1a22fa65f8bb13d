@@ -49,7 +49,14 @@ func TestRunCancellationRetainsCompletedEvidence(t *testing.T) {
 		if artifact.Scanners[fixtureScannerID].Status != "completed" || len(artifact.Scanners[fixtureScannerID].Raw) == 0 {
 			t.Fatal("completed raw evidence discarded")
 		}
-		if artifact.Scanners["slow"].Status != "failed" || artifact.Scanners["snyk"].Status != "not_started" || artifact.Judge == nil || artifact.Judge.Status != "not_started" {
+		// The interrupted scanners converge to an explicit interrupted terminal
+		// state instead of a vague failure; the judge never acquired a stage and
+		// stays honestly not_started.
+		slowResult := artifact.Scanners["slow"]
+		if slowResult.Status != "deadline_exceeded" || slowResult.CompletedAt == "" {
+			t.Fatalf("interrupted scanner not represented truthfully: %+v", slowResult)
+		}
+		if artifact.Scanners["snyk"].Status != "deadline_exceeded" || artifact.Judge == nil || artifact.Judge.Status != "not_started" {
 			t.Fatal("interrupted or unstarted stages not represented truthfully")
 		}
 		if artifact.Complete || artifact.Status != "deadline_exceeded" || artifact.Gate != "error" {
@@ -62,6 +69,14 @@ func TestRunCancellationRetainsCompletedEvidence(t *testing.T) {
 		var stored Artifact
 		if readErr != nil || json.Unmarshal(raw, &stored) != nil || stored.Complete || stored.Status != "deadline_exceeded" {
 			t.Fatalf("missing truthful persisted evidence: %s, %v", raw, readErr)
+		}
+		if stored.Scanners["slow"].Status != "deadline_exceeded" || stored.Scanners["snyk"].Status != "deadline_exceeded" {
+			t.Fatalf("persisted terminal states disagree with memory: slow=%+v snyk=%+v", stored.Scanners["slow"], stored.Scanners["snyk"])
+		}
+		for scanner, stage := range stored.Scanners {
+			if stage.Status == "running" {
+				t.Fatalf("persisted artifact still carries a running scanner %s", scanner)
+			}
 		}
 		if !strings.Contains(string(stored.Scanners[fixtureScannerID].Raw), "fixture.prompt_injection") {
 			t.Fatal("raw finding was lost")

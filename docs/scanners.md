@@ -26,23 +26,33 @@ receive numeric suffixes so every report is preserved. Read the recorded
 ## Cancellation and incomplete evidence
 
 The scan CLI handles SIGINT and SIGTERM as cancellation, stops starting work,
-and best-effort writes already-known evidence before exiting nonzero. A library
-caller's `RunContext.Context` applies across preparation, sequential scanners,
-judge preparation, commands and judge retries. A stage's existing timeout is
-an additional cap, not a renewal of the caller's deadline. `Now` controls artifact
-timestamps only; deadlines use Go contexts and the monotonic clock.
+and best-effort writes already-known evidence before exiting with a distinct
+cancellation/timeout code. A library caller's `RunContext.Context` applies
+across preparation, the bounded pool of concurrent scanners, judge
+preparation, commands and judge retries. Up to eight scanners run at once;
+each slot re-checks the context under the run lock before claiming a stage, so
+a scanner whose slot is never reached stays `not_started` and starts no
+subprocess. A stage's existing timeout is an additional cap, not a renewal of
+the caller's deadline. `Now` controls artifact timestamps only; deadlines use
+Go contexts and the monotonic clock.
 
 Check `status` and `complete` before using a new artifact as a security result:
 
 - `completed` with `complete: true` means the requested run finished.
-- `running` with `complete: false` is a checkpoint, not a terminal receipt.
+- `running` with `complete: false` is only ever a checkpoint, never a terminal
+  receipt. Finalization converges every in-flight stage, so a canceled or
+  timed-out run cannot leave `running` in the terminal artifact or on disk.
 - `canceled`, `deadline_exceeded`, or `failed` with `complete: false` is an
   operational failure, never a benign verdict, publisher rejection, or security
   block. Its `gate` is `error`; completed stages' fired `gateRules` remain visible.
-- Unstarted stages have `status: not_started`; interrupted stages are failed.
-  A failed scanner prevents judge execution. Valid raw evidence, warnings,
-  findings and completeness information remain attached to their stage. Failed
-  stages' raw JSON stays inline and is not exported as a standalone scanner report.
+  Cancellation and deadline are distinct both at run level and per interrupted
+  stage, and the CLI maps them to distinct process exit codes (2 and 3), while
+  ordinary failures and completed scans with findings exit 1.
+- Unstarted stages have `status: not_started`; interrupted stages carry
+  `canceled` or `deadline_exceeded` instead of a generic failure. A failed
+  scanner prevents judge execution. Valid raw evidence, warnings, findings and
+  completeness information remain attached to their stage. Failed stages' raw
+  JSON stays inline and is not exported as a standalone scanner report.
 
 `--output` writes atomic JSON checkpoints before stages and a terminal artifact
 on normal return, including error return. Artifact and raw-report replacements
@@ -60,18 +70,20 @@ Filesystem errors can prevent all disk evidence. SIGKILL, process crashes,
 blocked OS I/O and an exhausted supervisor grace period cannot guarantee a final
 artifact. A checkpoint may survive instead, and must remain incomplete.
 
-ClawScan keeps child commands in the inherited process group. It never signals
-a host/user process group or creates scanner groups that escape a supervisor.
-Its command context kills the direct child and bounds inherited-pipe draining
-to 100ms; this is **not descendant cleanup proof**. `processCleanup: unknown`
-deliberately makes no claim of descendant absence. A process-tree supervisor must
-retain ownership through TERM, KILL and independent absence verification, even
-when the CLI has already returned or the command leader exited early. Plain CLI
-signals and library cancellation alone do not guarantee descendant termination.
-Docker-client cancellation likewise does not prove container termination; the
-container supervisor must clean up exact owned containers, using run/command
-labels where configured. Do not deploy a cancellation contract that assumes
-killing the Docker client removes its containers.
+ClawScan bounds every host command tree so cancellation leaves no owned
+descendants. On POSIX each command leads its own process group and
+cancellation signals the group with SIGKILL; on Windows the command is created
+suspended, assigned to a Job Object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`,
+and resumed, so terminating the job kills the whole tree and an unexpected
+parent exit still reaps it. Inherited-pipe draining is bounded to 100ms. A run
+that used this boundary records `processCleanup: tree_terminated`;
+`processCleanup: unknown` is retained for paths where no in-process boundary can
+prove descendant absence — the Docker client, an injected library runner, or a
+legacy non-contextual callback whose synchronous command cannot be canceled
+mid-flight. Docker-client cancellation likewise does not prove container
+termination; the container supervisor must clean up exact owned containers,
+using run/command labels where configured. Do not deploy a cancellation
+contract that assumes killing the Docker client removes its containers.
 
 Cancelable custom library implementations must implement `ContextCommandRunner`
 or `ContextScannerRunner` as appropriate. Legacy synchronous callbacks remain

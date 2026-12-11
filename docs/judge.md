@@ -85,10 +85,11 @@ checkpoint or entry into the judge phase does not prove invocation. Shell start
 does not independently prove a native/model invocation or its count; arbitrary
 harnesses may fail before that point or invoke more than once. Keep provider
 exposure unknown unless independently evidenced. Pre-command workspace failures
-retain a failed judge with `commandStarted: false`; canceled started commands
-retain failed results and attempt history. A canceled run is never complete;
-consumers must reject incomplete top-level artifacts before considering scanner
-or judge verdicts.
+retain a failed judge with `commandStarted: false`; a judge interrupted by
+cancellation or a deadline converges to the matching `canceled` or
+`deadline_exceeded` terminal status while retaining its attempt history. A
+canceled run is never complete; consumers must reject incomplete top-level
+artifacts before considering scanner or judge verdicts.
 
 ## Overview step
 

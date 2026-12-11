@@ -581,9 +581,10 @@ func Run(opts Options, ctx RunContext) (artifact Artifact, runErr error) {
 		return artifact, err
 	}
 	commands := &boundCommandRunner{ctx: ctx.Context, runner: commandRunner}
+	cleanupStatus := processCleanupForRunner(commandRunner)
 	defer func() {
 		if commands.attempted {
-			artifact.ProcessCleanup = "unknown"
+			artifact.ProcessCleanup = cleanupStatus
 		}
 	}()
 	commandRunner = commands
@@ -619,51 +620,108 @@ func Run(opts Options, ctx RunContext) (artifact Artifact, runErr error) {
 		}
 		artifact.Context = json.RawMessage(context)
 	}
+	// Dedup first: the artifact map and checkpoint must name each requested
+	// scanner exactly once even if the flag was repeated.
+	requestedScanners := make([]string, 0, len(opts.Scanners))
 	scanned := make(map[string]bool, len(opts.Scanners))
-	progress.endPhase(false)
 	for _, scanner := range opts.Scanners {
-		if err := ctx.Context.Err(); err != nil {
-			return artifact, err
-		}
 		if scanned[scanner] {
 			continue
 		}
 		scanned[scanner] = true
-		scannerStartedAt := now().UTC().Format(time.RFC3339Nano)
-		scannerTimerStarted := time.Now()
-		progress.startPhase(scannerProgressPhase(scanner))
-		artifact.Scanners[scanner] = ScannerResult{Status: "running", StartedAt: scannerStartedAt}
-		if err := checkpointArtifact(checkpointOpts, &artifact, ctx.Context); err != nil {
-			artifact.Scanners[scanner] = ScannerResult{Status: "not_started"}
-			return artifact, err
+		requestedScanners = append(requestedScanners, scanner)
+	}
+	progress.endPhase(false)
+	// A context already done before any scanner launches means no stage may
+	// start and no target-dependent work may run. Returning here keeps the
+	// output-alias protections intact: the terminal artifact is written through
+	// finishArtifact without ever claiming a scanner, exactly like the
+	// preparation-phase cancellation path.
+	if err := ctx.Context.Err(); err != nil {
+		return artifact, err
+	}
+	coordinator := newScanCoordinator(&artifact, checkpointOpts, ctx.Context, progress, now)
+	for _, scanner := range requestedScanners {
+		// Imported scanner-result files do not inspect the target, so they must
+		// not relax the output-alias protections on a submitted source.
+		if opts.ScannerResultPaths[scanner] == "" {
+			coordinator.consumesTarget[scanner] = true
 		}
-		result, err := scannerResultContext(ctx.Context, opts, scanner, target, scannerStartedAt, scannerRunner)
-		err = errors.Join(err, commands.failure, ctx.Context.Err())
-		progress.endPhase(err != nil || result.Status == "failed")
-		if err != nil {
-			result.Status = "failed"
+	}
+	// Legacy synchronous ScannerRunner callbacks have no cancellation seam: the
+	// documented contract is to keep supporting them without moving them into
+	// detached goroutines that could not be canceled. Context-aware runners
+	// (the production path) fan out concurrently; legacy fixtures stay inline
+	// in requested order.
+	_, contextualRunner := scannerRunner.(ContextScannerRunner)
+	if !contextualRunner {
+		for _, scanner := range requestedScanners {
+			scannerStartedAt := now().UTC().Format(time.RFC3339Nano)
+			scannerTimerStarted := time.Now()
+			if !coordinator.claim(scanner, scannerStartedAt) {
+				if err := ctx.Context.Err(); err != nil {
+					return artifact, err
+				}
+				return artifact, coordinator.firstStageError()
+			}
+			progress.startPhase(scannerProgressPhase(scanner))
+			result, runErr := scannerResultContext(ctx.Context, opts, scanner, target, scannerStartedAt, scannerRunner)
+			runErr = errors.Join(runErr, commands.failureSnapshot())
+			progress.endPhase(runErr != nil || result.Status == "failed")
 			result.StartedAt = scannerStartedAt
-			result.CompletedAt = now().UTC().Format(time.RFC3339Nano)
-			result.Error = commandError(err, result.Error, env)
+			result.DurationMs = time.Since(scannerTimerStarted).Milliseconds()
+			if runErr != nil {
+				result.Status = "failed"
+				result.CompletedAt = now().UTC().Format(time.RFC3339Nano)
+				result.Error = commandError(runErr, result.Error, env)
+				coordinator.record(scanner, result)
+				return artifact, runErr
+			}
+			coordinator.record(scanner, result)
 		}
-		result.DurationMs = time.Since(scannerTimerStarted).Milliseconds()
-		artifact.Scanners[scanner] = result
-		if err != nil {
-			return artifact, err
+	} else {
+		for _, scanner := range requestedScanners {
+			scanner := scanner
+			scannerTimerStarted := time.Now()
+			coordinator.launch(scanner, func(runCtx context.Context) (ScannerResult, error) {
+				result, runErr := scannerResultContext(runCtx, opts, scanner, target, now().UTC().Format(time.RFC3339Nano), scannerRunner)
+				runErr = errors.Join(runErr, commands.failureSnapshot())
+				if runErr != nil {
+					result.Status = "failed"
+					result.Error = commandError(runErr, result.Error, env)
+				}
+				return result, runErr
+			}, scannerTimerStarted)
 		}
-		if result.Status == "completed" && opts.ScannerResultPaths[scanner] == "" {
-			artifact.targetConsumed = true
-		}
+		coordinator.wait()
+	}
+	// Once every goroutine has settled, no further artifact mutation races the
+	// gate evaluation or the terminal checkpoint.
+	if ctx.Context.Err() != nil {
+		coordinator.observeCancel()
+		return artifact, ctx.Context.Err()
+	}
+	if stageErr := coordinator.firstStageError(); stageErr != nil {
+		return artifact, stageErr
+	}
+	if canceled := firstScannerByStatus(requestedScanners, artifact, "canceled"); canceled != "" {
+		coordinator.observeCancel()
+		return artifact, context.Canceled
+	}
+	if timedOut := firstScannerByStatus(requestedScanners, artifact, "deadline_exceeded"); timedOut != "" {
+		coordinator.observeCancel()
+		return artifact, context.DeadlineExceeded
 	}
 	evaluateGate(&artifact, opts)
 	if opts.Judge != nil {
 		if err := ctx.Context.Err(); err != nil {
+			coordinator.observeCancel()
 			return artifact, err
 		}
-		for scanner, result := range artifact.Scanners {
-			if result.Status == "failed" {
-				return artifact, fmt.Errorf("judge not started: scanner %s failed", scanner)
-			}
+		// A failed scanner prevents judge execution. Iteration follows the
+		// requested order so the error names the first failure deterministically.
+		if failed := firstScannerByStatus(requestedScanners, artifact, "failed"); failed != "" {
+			return artifact, fmt.Errorf("judge not started: scanner %s failed", failed)
 		}
 		progress.startPhase("judge")
 		artifact.Judge = &JudgeResult{Status: "running"}
@@ -680,15 +738,46 @@ func Run(opts Options, ctx RunContext) (artifact Artifact, runErr error) {
 			}
 		}
 		if err != nil {
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || ctx.Context.Err() != nil {
+				coordinator.observeCancel()
+				if artifact.Judge != nil && artifact.Judge.Status != "completed" {
+					// The judge retry harness reports an interrupted command as
+					// "failed"; converge it to the same explicit interrupted
+					// state the scanners use so the fate is unambiguous.
+					if errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Context.Err(), context.DeadlineExceeded) {
+						artifact.Judge.Status = "deadline_exceeded"
+					} else {
+						artifact.Judge.Status = "canceled"
+					}
+					if artifact.Judge.Error == "" {
+						artifact.Judge.Error = err.Error()
+					}
+				}
+			}
 			return artifact, err
 		}
 	}
 	if opts.Overview != nil {
 		if err := runOverviewStep(ctx, opts, &artifact, commands, checkpointOpts, env, sandbox.Mode); err != nil {
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				coordinator.observeCancel()
+			}
 			return artifact, err
 		}
 	}
 	return artifact, nil
+}
+
+// firstScannerByStatus returns the first requested scanner currently in the
+// given status, or "" when none is. Iteration follows the requested order so
+// failure messages are stable across runs.
+func firstScannerByStatus(requested []string, artifact Artifact, status string) string {
+	for _, scanner := range requested {
+		if result, ok := artifact.Scanners[scanner]; ok && result.Status == status {
+			return scanner
+		}
+	}
+	return ""
 }
 
 func RunTargets(opts Options, ctx RunContext, cwd string) (RunTargetsResult, error) {
@@ -2553,7 +2642,8 @@ func (runner defaultCommandRunner) RunContext(parent context.Context, command st
 	ctx, cancel := context.WithTimeout(workContext(parent), timeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, command, args...)
-	cmd.WaitDelay = 100 * time.Millisecond
+	cleanup := configureProcessCleanup(cmd)
+	defer releaseProcessCleanup(cleanup)
 	cmd.Dir = cwd
 	if runner.Env != nil {
 		cmd.Env = envMapToEnviron(runner.Env)
@@ -2570,6 +2660,7 @@ func (runner defaultCommandRunner) RunContext(parent context.Context, command st
 	err := cmd.Start()
 	pid := 0
 	if err == nil {
+		attachProcessCleanup(cmd, cleanup)
 		pid = cmd.Process.Pid
 		runner.Progress.emit(progressEvent{Event: "command_start", PID: pid})
 		if childProgress != nil {
