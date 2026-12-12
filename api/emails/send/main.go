@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"time"
@@ -16,6 +17,7 @@ import (
 	"github.com/harryzcy/mailbox/internal/email"
 	"github.com/harryzcy/mailbox/internal/env"
 	"github.com/harryzcy/mailbox/internal/platform"
+	"github.com/harryzcy/mailbox/internal/sendtx"
 	"github.com/harryzcy/mailbox/internal/util/apiutil"
 )
 
@@ -61,13 +63,8 @@ func handler(ctx context.Context, req events.APIGatewayV2HTTPRequest) (apiutil.R
 	client := newSendClient(cfg)
 	result, err := email.Send(ctx, client, messageID)
 	if err != nil {
-		if err == platform.ErrTooManyRequests {
-			fmt.Println("too many requests")
-			return apiutil.NewErrorResponse(http.StatusTooManyRequests, "too many requests"), nil
-		}
-
 		fmt.Printf("email send failed: %v\n", err)
-		return apiutil.NewErrorResponse(http.StatusInternalServerError, "internal error"), nil
+		return sendErrorResponse(err), nil
 	}
 
 	body, err := json.Marshal(result)
@@ -80,4 +77,43 @@ func handler(ctx context.Context, req events.APIGatewayV2HTTPRequest) (apiutil.R
 
 func main() {
 	lambda.Start(handler)
+}
+
+// sendErrorResponse maps the send chain's classified errors to HTTP responses.
+// Draft-state and idempotency outcomes are structured business errors (never a
+// bare 500); the sent-but-not-persisted outcome carries retryable=false and
+// takes precedence over a wrapped throttling cause, because the mail has
+// already been accepted and the safe recovery is an idempotent re-submission.
+func sendErrorResponse(err error) apiutil.Response {
+	var businessErr *sendtx.Error
+	if errors.As(err, &businessErr) && businessErr.Code == sendtx.CodeSentButNotPersisted {
+		fmt.Printf("send sent-but-not-persisted: %v\n", err)
+		return apiutil.NewBusinessErrorResponse(
+			businessErr.HTTPStatus(),
+			string(businessErr.Code),
+			businessErr.Message,
+			businessErr.Retryable,
+			businessErr.SentMessageID,
+		)
+	}
+
+	if errors.Is(err, platform.ErrTooManyRequests) {
+		fmt.Println("too many requests")
+		return apiutil.NewErrorResponse(http.StatusTooManyRequests, "too many requests")
+	}
+
+	if errors.As(err, &businessErr) {
+		fmt.Printf("send business error: code=%s retryable=%v err=%v\n",
+			businessErr.Code, businessErr.Retryable, err)
+		return apiutil.NewBusinessErrorResponse(
+			businessErr.HTTPStatus(),
+			string(businessErr.Code),
+			businessErr.Message,
+			businessErr.Retryable,
+			businessErr.SentMessageID,
+		)
+	}
+
+	fmt.Printf("email send failed: %v\n", err)
+	return apiutil.NewErrorResponse(http.StatusInternalServerError, "internal error")
 }

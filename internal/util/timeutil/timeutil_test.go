@@ -19,7 +19,8 @@ func TestSleep(t *testing.T) {
 func TestConflictWait(t *testing.T) {
 	for range 100 {
 		wait := ConflictWait()
-		assert.GreaterOrEqual(t, wait, 50*time.Millisecond)
-		assert.Less(t, wait, 250*time.Millisecond)
+		// The send-chain budget caps every conflict backoff at 50ms.
+		assert.GreaterOrEqual(t, wait, 10*time.Millisecond)
+		assert.LessOrEqual(t, wait, 50*time.Millisecond)
 	}
 }

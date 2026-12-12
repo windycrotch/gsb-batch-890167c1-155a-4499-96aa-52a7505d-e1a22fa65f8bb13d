@@ -56,3 +56,15 @@ fmt:
 .PHONY: test
 test:
 	@CGO_ENABLED=1 go test -race -covermode=atomic $(shell go list ./... | grep -v /integration)
+
+# Runs the repeatable local acceptance sample: three required scenarios plus
+# the 200-request concurrency/latency/memory benchmark. Writes
+# doc/acceptance-report.md and exits non-zero if any invariant or budget fails.
+.PHONY: acceptance
+acceptance:
+	@bash script/acceptance.sh
+
+# Fast unit tests for the idempotent send state machine and its AWS adapter.
+.PHONY: test-sendtx
+test-sendtx:
+	@go test -race -count=1 ./internal/sendtx/ ./internal/email/ ./api/emails/send/

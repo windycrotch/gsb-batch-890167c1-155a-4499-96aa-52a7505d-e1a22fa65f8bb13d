@@ -154,3 +154,21 @@ It runs on AWS services, including SES, Lambda, API Gateway, DynamoDB, and SQS.
 - Go >= 1.27
 
 Note that only the most recent minor versions of Go are officially supported.
+
+### Idempotent send acceptance sample
+
+The draft→sent transition is covered by a dependency-free, repeatable local
+sample that constructs concurrent conversation appends, post-send persistence
+failure with recovery, and duplicate submission of the same draft, and measures
+P95/P99 latency and resident-memory delta for 200 concurrent sends (40 on one
+draft):
+
+```shell
+make acceptance        # or: bash script/acceptance.sh
+```
+
+It runs the real `internal/sendtx` state machine against an in-memory
+DynamoDB-semantics store and a fake SES provider, writes
+`doc/acceptance-report.md`, and fails on any violated invariant or budget. See
+[doc/acceptance.md](doc/acceptance.md) and [doc/api.md](doc/api.md#send) for
+details. The focused race suite is `make test-sendtx`.

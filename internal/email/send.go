@@ -9,7 +9,6 @@ import (
 	"net/mail"
 	"slices"
 	"strconv"
-	"strings"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/feature/dynamodb/attributevalue"
@@ -24,52 +23,6 @@ import (
 	"github.com/harryzcy/mailbox/internal/util/timeutil"
 	"github.com/jhillyerd/enmime/v2"
 )
-
-type SendResult struct {
-	MessageID string
-}
-
-// Send sends a draft email
-func Send(ctx context.Context, client platform.GetAndSendEmailAPI, messageID string) (*SendResult, error) {
-	if !strings.HasPrefix(messageID, "draft-") {
-		return nil, platform.ErrEmailIsNotDraft
-	}
-
-	resp, err := Get(ctx, client, messageID)
-	if err != nil {
-		return nil, err
-	}
-
-	email := &Input{
-		MessageID:  messageID,
-		Subject:    resp.Subject,
-		From:       resp.From,
-		To:         resp.To,
-		Cc:         resp.Cc,
-		Bcc:        resp.Bcc,
-		ReplyTo:    resp.ReplyTo,
-		InReplyTo:  resp.InReplyTo,
-		References: resp.References,
-		Text:       resp.Text,
-		HTML:       resp.HTML,
-		ThreadID:   resp.ThreadID,
-	}
-	newMessageID, err := sendEmailViaSES(ctx, client, email)
-	if err != nil {
-		return nil, err
-	}
-	email.MessageID = newMessageID
-
-	err = markEmailAsSent(ctx, client, messageID, email)
-	if err != nil {
-		return nil, err
-	}
-
-	fmt.Println("send method finished successfully")
-	return &SendResult{
-		MessageID: newMessageID,
-	}, nil
-}
 
 // sendEmailViaSES sends an email via SES.
 // If it is a reply, it will build the MIME message and send it as a raw email.

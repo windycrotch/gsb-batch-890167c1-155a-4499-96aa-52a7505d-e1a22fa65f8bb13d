@@ -357,13 +357,54 @@ Send a draft email, which is identified by messageID.
 
 Path Parameters:
 
-- `messageID`: ID of the email message
+- `messageID`: ID of the draft email (must start with `draft-`)
 
-Error Response:
+The transition is idempotent and linearized by a durable send ledger:
 
-| Status Code | Error Message |
-| ----------- | ------------- |
-| 429 Too Many Requests | too many requests |
+1. A conditional claim (`sendledger#<messageID>`) is inserted before the mail
+   provider is called. Concurrent submissions of the same draft race for the
+   claim; exactly one calls the provider.
+2. After the provider accepts the message, the ledger records the provider
+   message id (`committing`). The draft deletion, sent-email put, thread
+   append and latest-marker move then commit in one DynamoDB transaction, and
+   the ledger becomes `committed`.
+3. A repeated submission of an already committed draft returns `200` with
+   `status: "already_committed"` and the original `messageID`; it never sends
+   again. A submission that finds a `committing` record whose commit lease is
+   released/expired reconciles it (`status: "recovered"`) and reuses the
+   recorded provider id.
+
+Success response:
+
+| Field | Type | Description |
+| ----- | ---- | ----------- |
+| `MessageID` | string | Provider message id of the sent email (legacy field name) |
+| `status` | string | `sent`, `recovered`, or `already_committed` |
+| `idempotent` | boolean | `true` when this call produced no new outbound mail |
+| `recovered` | boolean | `true` when the call completed an earlier interrupted attempt |
+
+Error Response (structured JSON `{message, code, retryable, messageID?}`):
+
+| Status Code | `code` | `retryable` | Meaning |
+| ----------- | ------ | ----------- | ------- |
+| 400 Bad Request | `DRAFT_ID_INVALID` | false | Message id does not start with `draft-` |
+| 400 Bad Request | `DRAFT_NOT_DRAFT` | false | Stored item is not a draft |
+| 404 Not Found | `DRAFT_NOT_FOUND` | false | Draft and send ledger do not exist (already sent drafts are deleted) |
+| 409 Conflict | `DRAFT_SEND_IN_PROGRESS` | true | Another request owns the claim/commit lease |
+| 409 Conflict | `DRAFT_ALREADY_SENT` | false | The stored item is already a sent email |
+| 409 Conflict | `SENT_BUT_NOT_PERSISTED` | **false** | Provider accepted the mail but the commit did not finish after retries; do not auto-resend. Re-POST the same draft to reconcile |
+| 429 Too Many Requests | — | — | DynamoDB throughput exceeded (`too many requests`) |
+| 502 Bad Gateway | `UPSTREAM_SEND_FAILED` | true | Provider rejected the draft before accepting it; the claim was released |
+| 503 Service Unavailable | `STORE_FAILURE` | true | Storage operation failed before the send |
+| 500 Internal Server Error | — | — | Unexpected error |
+
+Thread updates are retried up to 3 times on optimistic-conflict
+(`size(EmailIDs) = :count`) with backoff capped at 50 ms per wait; retries are
+per-request and never block other drafts.
+
+See [acceptance.md](./acceptance.md) for the repeatable local sample that
+demonstrates concurrent thread appends, post-send persistence failure with
+recovery, and duplicate submission, together with measured latency and memory.
 
 ### Other object definitions
 
