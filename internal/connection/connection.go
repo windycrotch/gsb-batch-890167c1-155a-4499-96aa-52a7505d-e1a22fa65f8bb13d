@@ -115,6 +115,16 @@ type Connection struct {
 	// Status gates whether this connection may start or complete logins.
 	Status ConnectionStatus
 
+	// Epoch is bumped on every real status change and is the fence that
+	// retires in-flight logins. A login records the epoch current when it
+	// started; any later status change moves the epoch forward, so the two
+	// can never agree again. WHY a counter instead of just checking Status:
+	// a disable followed by a re-enable would otherwise leave Status active
+	// again and let a login that was started before the disable finish and
+	// mint a redeemable code. The epoch makes "was disabled in between"
+	// observable forever, not just while the status happens to be disabled.
+	Epoch int64
+
 	// CreatedAt records when the connection was provisioned, for audit trails.
 	CreatedAt time.Time
 }

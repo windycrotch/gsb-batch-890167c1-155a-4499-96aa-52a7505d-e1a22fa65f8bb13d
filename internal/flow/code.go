@@ -25,6 +25,17 @@ type AuthCode struct {
 	// TenantID scopes the code to the customer it was issued for.
 	TenantID string
 
+	// ConnectionID is the connection that proved this identity. Empty only
+	// for codes constructed outside a login flow (tests, tooling); when set,
+	// redemption re-checks that connection's persisted state so a code can
+	// never outlive the connection that minted it.
+	ConnectionID string
+
+	// ConnectionEpoch is the connection's lifecycle generation at issuance.
+	// Redemption requires the persisted epoch still to match, so any disable
+	// (even followed by a re-enable) retires outstanding codes.
+	ConnectionEpoch int64
+
 	// Identity is the verified, normalized user this login proved.
 	Identity normalize.Identity
 
@@ -39,6 +50,14 @@ type AuthCode struct {
 // NewAuthCode mints a single-use code for one completed login, expiring
 // now plus CodeTTL.
 func NewAuthCode(tenantID string, identity normalize.Identity, redirectURI string, now time.Time) (AuthCode, error) {
+	return NewConnectionAuthCode(tenantID, "", 0, identity, redirectURI, now)
+}
+
+// NewConnectionAuthCode mints a code bound to the connection and lifecycle
+// generation that completed the login. The binding is what lets redemption
+// consult the persisted connection state; NewAuthCode's unbound variant
+// exists for direct construction in tests and tooling.
+func NewConnectionAuthCode(tenantID, connectionID string, connectionEpoch int64, identity normalize.Identity, redirectURI string, now time.Time) (AuthCode, error) {
 	if tenantID == "" || redirectURI == "" {
 		return AuthCode{}, fmt.Errorf("flow: new auth code: tenant and redirect URI are required")
 	}
@@ -50,11 +69,13 @@ func NewAuthCode(tenantID string, identity normalize.Identity, redirectURI strin
 		return AuthCode{}, fmt.Errorf("flow: new auth code: %w", err)
 	}
 	return AuthCode{
-		Code:        hex.EncodeToString(raw),
-		TenantID:    tenantID,
-		Identity:    identity,
-		RedirectURI: redirectURI,
-		ExpiresAt:   now.Add(CodeTTL),
-		CreatedAt:   now,
+		Code:            hex.EncodeToString(raw),
+		TenantID:        tenantID,
+		ConnectionID:    connectionID,
+		ConnectionEpoch: connectionEpoch,
+		Identity:        identity,
+		RedirectURI:     redirectURI,
+		ExpiresAt:       now.Add(CodeTTL),
+		CreatedAt:       now,
 	}, nil
 }

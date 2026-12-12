@@ -24,7 +24,7 @@ func randomHex(n int) (string, error) {
 func (s *Service) getOIDCAdapter(ctx context.Context, conn connection.Connection) (*oidc.Adapter, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if adapter, ok := s.oidc[conn.ID]; ok {
+	if adapter, ok := s.oidc[conn.ID]; ok && s.oidcEpoch[conn.ID] == conn.Epoch {
 		return adapter, nil
 	}
 	adapter, err := oidc.NewAdapter(ctx, conn, oidc.DefaultDiscover)
@@ -32,13 +32,14 @@ func (s *Service) getOIDCAdapter(ctx context.Context, conn connection.Connection
 		return nil, err
 	}
 	s.oidc[conn.ID] = adapter
+	s.oidcEpoch[conn.ID] = conn.Epoch
 	return adapter, nil
 }
 
 func (s *Service) getSAMLAdapter(conn connection.Connection) (*saml.Adapter, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if adapter, ok := s.samls[conn.ID]; ok {
+	if adapter, ok := s.samls[conn.ID]; ok && s.samlEpoch[conn.ID] == conn.Epoch {
 		return adapter, nil
 	}
 	adapter, err := saml.NewAdapter(conn, saml.SPConfig{
@@ -52,6 +53,7 @@ func (s *Service) getSAMLAdapter(conn connection.Connection) (*saml.Adapter, err
 		return nil, err
 	}
 	s.samls[conn.ID] = adapter
+	s.samlEpoch[conn.ID] = conn.Epoch
 	return adapter, nil
 }
 
@@ -69,8 +71,9 @@ func (s *Service) startOIDC(ctx context.Context, t tenant.Tenant, conn connectio
 		return "", err
 	}
 	req, err := NewAuthRequest(NewAuthRequestParams{TenantID: t.ID,
-		ConnectionID: conn.ID, Protocol: connection.ConnectionTypeOIDC,
-		State: state, AppState: appState, Nonce: nonce,
+		ConnectionID: conn.ID, ConnectionEpoch: conn.Epoch,
+		Protocol: connection.ConnectionTypeOIDC,
+		State:    state, AppState: appState, Nonce: nonce,
 		RedirectURI: redirectURI, Now: s.now()})
 	if err != nil {
 		return "", err
@@ -95,8 +98,9 @@ func (s *Service) startSAML(ctx context.Context, t tenant.Tenant, conn connectio
 		return "", fmt.Errorf("flow: start login: %w", err)
 	}
 	req, err := NewAuthRequest(NewAuthRequestParams{TenantID: t.ID,
-		ConnectionID: conn.ID, Protocol: connection.ConnectionTypeSAML,
-		State: relay, AppState: appState, SAMLRequestID: challenge.RequestID,
+		ConnectionID: conn.ID, ConnectionEpoch: conn.Epoch,
+		Protocol: connection.ConnectionTypeSAML,
+		State:    relay, AppState: appState, SAMLRequestID: challenge.RequestID,
 		RedirectURI: redirectURI, Now: s.now()})
 	if err != nil {
 		return "", err

@@ -33,6 +33,15 @@ type AuthRequest struct {
 	TenantID     string
 	ConnectionID string
 
+	// ConnectionEpoch is the connection's lifecycle generation at the moment
+	// this login started. A later status change advances the connection's
+	// epoch, so comparing this value against the persisted row at finish
+	// time tells us whether the connection was touched at all while the
+	// login was in flight — not merely whether it is active right now. That
+	// is what stops a disable followed by a re-enable from laundering a
+	// pre-disable login into a fresh, redeemable one.
+	ConnectionEpoch int64
+
 	// Protocol selects which replay-protection fields apply: saml or oidc.
 	Protocol connection.ConnectionType
 
@@ -68,15 +77,16 @@ type AuthRequest struct {
 // replay protection while compiling cleanly. Named fields make the call
 // site self-checking.
 type NewAuthRequestParams struct {
-	TenantID      string
-	ConnectionID  string
-	Protocol      connection.ConnectionType
-	State         string
-	AppState      string
-	Nonce         string
-	SAMLRequestID string
-	RedirectURI   string
-	Now           time.Time
+	TenantID        string
+	ConnectionID    string
+	ConnectionEpoch int64
+	Protocol        connection.ConnectionType
+	State           string
+	AppState        string
+	Nonce           string
+	SAMLRequestID   string
+	RedirectURI     string
+	Now             time.Time
 }
 
 // NewAuthRequest builds a validated pending login: the ID is generated, the
@@ -103,16 +113,17 @@ func NewAuthRequest(p NewAuthRequestParams) (AuthRequest, error) {
 		return AuthRequest{}, fmt.Errorf("flow: new auth request: %w", err)
 	}
 	return AuthRequest{
-		ID:            hex.EncodeToString(id),
-		TenantID:      p.TenantID,
-		ConnectionID:  p.ConnectionID,
-		Protocol:      p.Protocol,
-		State:         p.State,
-		AppState:      p.AppState,
-		Nonce:         p.Nonce,
-		SAMLRequestID: p.SAMLRequestID,
-		RedirectURI:   p.RedirectURI,
-		ExpiresAt:     p.Now.Add(RequestTTL),
-		CreatedAt:     p.Now,
+		ID:              hex.EncodeToString(id),
+		TenantID:        p.TenantID,
+		ConnectionID:    p.ConnectionID,
+		ConnectionEpoch: p.ConnectionEpoch,
+		Protocol:        p.Protocol,
+		State:           p.State,
+		AppState:        p.AppState,
+		Nonce:           p.Nonce,
+		SAMLRequestID:   p.SAMLRequestID,
+		RedirectURI:     p.RedirectURI,
+		ExpiresAt:       p.Now.Add(RequestTTL),
+		CreatedAt:       p.Now,
 	}, nil
 }

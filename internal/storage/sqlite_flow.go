@@ -12,11 +12,13 @@ import (
 
 // SaveAuthRequest records one pending login started by /authorize.
 func (s *SQLiteStore) SaveAuthRequest(ctx context.Context, r flow.AuthRequest) error {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
 	_, err := s.db.ExecContext(ctx,
-		`INSERT INTO auth_requests(id, tenant_id, connection_id, protocol, state,
+		`INSERT INTO auth_requests(id, tenant_id, connection_id, connection_epoch, protocol, state,
 		 app_state, nonce, saml_request_id, redirect_uri, expires_at, created_at)
-		 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		r.ID, r.TenantID, r.ConnectionID, string(r.Protocol), r.State,
+		 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		r.ID, r.TenantID, r.ConnectionID, r.ConnectionEpoch, string(r.Protocol), r.State,
 		r.AppState, r.Nonce, r.SAMLRequestID, r.RedirectURI,
 		r.ExpiresAt.Unix(), r.CreatedAt.Unix())
 	if err != nil {
@@ -25,54 +27,56 @@ func (s *SQLiteStore) SaveAuthRequest(ctx context.Context, r flow.AuthRequest) e
 	return nil
 }
 
-// GetAuthRequest fetches one pending login by ID.
-func (s *SQLiteStore) GetAuthRequest(ctx context.Context, id string) (flow.AuthRequest, error) {
+// authRequestColumns is the single column list every auth-request read
+// shares, so GetAuthRequest and GetAuthRequestByState can never drift apart.
+const authRequestColumns = `id, tenant_id, connection_id, connection_epoch, protocol,
+	state, app_state, nonce, saml_request_id, redirect_uri, expires_at, created_at`
+
+func scanAuthRequest(row rowScanner) (flow.AuthRequest, error) {
 	var r flow.AuthRequest
 	var protocol string
 	var expires, created int64
-	err := s.db.QueryRowContext(ctx,
-		`SELECT id, tenant_id, connection_id, protocol, state, app_state, nonce,
-		 saml_request_id, redirect_uri, expires_at, created_at
-		 FROM auth_requests WHERE id = ?`, id).
-		Scan(&r.ID, &r.TenantID, &r.ConnectionID, &protocol, &r.State,
-			&r.AppState, &r.Nonce, &r.SAMLRequestID, &r.RedirectURI, &expires, &created)
+	err := row.Scan(&r.ID, &r.TenantID, &r.ConnectionID, &r.ConnectionEpoch, &protocol,
+		&r.State, &r.AppState, &r.Nonce, &r.SAMLRequestID, &r.RedirectURI, &expires, &created)
+	if err != nil {
+		return flow.AuthRequest{}, err
+	}
+	r.Protocol = connection.ConnectionType(protocol)
+	r.ExpiresAt = time.Unix(expires, 0).UTC()
+	r.CreatedAt = time.Unix(created, 0).UTC()
+	return r, nil
+}
+
+// GetAuthRequest fetches one pending login by ID.
+func (s *SQLiteStore) GetAuthRequest(ctx context.Context, id string) (flow.AuthRequest, error) {
+	r, err := scanAuthRequest(s.db.QueryRowContext(ctx,
+		`SELECT `+authRequestColumns+` FROM auth_requests WHERE id = ?`, id))
 	if err == sql.ErrNoRows {
 		return flow.AuthRequest{}, flow.ErrNotFound
 	}
 	if err != nil {
 		return flow.AuthRequest{}, fmt.Errorf("storage: get auth request %q: %w", id, err)
 	}
-	r.Protocol = connection.ConnectionType(protocol)
-	r.ExpiresAt = time.Unix(expires, 0).UTC()
-	r.CreatedAt = time.Unix(created, 0).UTC()
 	return r, nil
 }
 
 // GetAuthRequestByState fetches one pending login by its opaque state value.
 func (s *SQLiteStore) GetAuthRequestByState(ctx context.Context, state string) (flow.AuthRequest, error) {
-	var r flow.AuthRequest
-	var protocol string
-	var expires, created int64
-	err := s.db.QueryRowContext(ctx,
-		`SELECT id, tenant_id, connection_id, protocol, state, app_state, nonce,
-		 saml_request_id, redirect_uri, expires_at, created_at
-		 FROM auth_requests WHERE state = ?`, state).
-		Scan(&r.ID, &r.TenantID, &r.ConnectionID, &protocol, &r.State,
-			&r.AppState, &r.Nonce, &r.SAMLRequestID, &r.RedirectURI, &expires, &created)
+	r, err := scanAuthRequest(s.db.QueryRowContext(ctx,
+		`SELECT `+authRequestColumns+` FROM auth_requests WHERE state = ?`, state))
 	if err == sql.ErrNoRows {
 		return flow.AuthRequest{}, flow.ErrNotFound
 	}
 	if err != nil {
 		return flow.AuthRequest{}, fmt.Errorf("storage: get auth request: %w", err)
 	}
-	r.Protocol = connection.ConnectionType(protocol)
-	r.ExpiresAt = time.Unix(expires, 0).UTC()
-	r.CreatedAt = time.Unix(created, 0).UTC()
 	return r, nil
 }
 
 // DeleteAuthRequest discards one pending login.
 func (s *SQLiteStore) DeleteAuthRequest(ctx context.Context, id string) error {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
 	result, err := s.db.ExecContext(ctx, `DELETE FROM auth_requests WHERE id = ?`, id)
 	if err != nil {
 		return fmt.Errorf("storage: delete auth request %q: %w", id, err)
@@ -90,6 +94,8 @@ func (s *SQLiteStore) DeleteAuthRequest(ctx context.Context, id string) error {
 // DeleteExpired removes pending logins and codes past their expiry,
 // reporting how many records were removed.
 func (s *SQLiteStore) DeleteExpired(ctx context.Context, nowUnix int64) (int64, error) {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
 	requests, err := s.db.ExecContext(ctx, `DELETE FROM auth_requests WHERE expires_at <= ?`, nowUnix)
 	if err != nil {
 		return 0, fmt.Errorf("storage: delete expired: %w", err)

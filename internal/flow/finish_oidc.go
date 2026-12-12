@@ -16,12 +16,10 @@ func (s *Service) FinishOIDC(ctx context.Context, connectionID, code, state stri
 	if err != nil {
 		return FinishResult{}, err
 	}
-	conn, err := s.store.GetConnection(ctx, req.ConnectionID)
+	conn, err := s.requireActiveConnection(ctx, req.ConnectionID, req.ConnectionEpoch)
 	if err != nil {
+		_ = s.store.DeleteAuthRequest(ctx, req.ID)
 		return FinishResult{}, fmt.Errorf("flow: finish login: %w", err)
-	}
-	if conn.Status != connection.ConnectionStatusActive {
-		return FinishResult{}, fmt.Errorf("flow: finish login: connection %q is no longer active", conn.ID)
 	}
 	if conn.OIDC == nil {
 		return FinishResult{}, fmt.Errorf("flow: finish login: connection %q has no OIDC config", conn.ID)

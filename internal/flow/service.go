@@ -53,6 +53,14 @@ type Service struct {
 	mu    sync.Mutex
 	oidc  map[string]*oidc.Adapter
 	samls map[string]*saml.Adapter
+	// oidcEpoch and samlEpoch record the connection lifecycle epoch each
+	// cached adapter was built under. A cache hit is valid only when the
+	// freshly-read connection still reports that epoch, so a status change —
+	// through this Service, the admin API, the CLI, or a direct storage call
+	// — makes the stale adapter unreachable without relying on an explicit
+	// invalidation hook firing in the right process at the right moment.
+	oidcEpoch map[string]int64
+	samlEpoch map[string]int64
 }
 
 // NewService builds the orchestrator. A nil store, blank base URL, or
@@ -72,17 +80,22 @@ func NewService(store Storage, cfg Config) (*Service, error) {
 		store: store, baseURL: cfg.BaseURL, spEntityID: cfg.SPEntityID,
 		spKey: cfg.SPKey, spCert: cfg.SPCert, now: time.Now,
 		oidc: make(map[string]*oidc.Adapter), samls: make(map[string]*saml.Adapter),
+		oidcEpoch: make(map[string]int64), samlEpoch: make(map[string]int64),
 	}, nil
 }
 
 // Invalidate drops cached adapters for one connection after its config
 // changes, so the next login rediscovers instead of trusting stale trust
-// material.
+// material. Adapter caches are additionally epoch-fenced, so invalidation is
+// a fast path, not the only thing standing between a disabled connection
+// and a served login.
 func (s *Service) Invalidate(connectionID string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	delete(s.oidc, connectionID)
 	delete(s.samls, connectionID)
+	delete(s.oidcEpoch, connectionID)
+	delete(s.samlEpoch, connectionID)
 }
 
 func (s *Service) oidcCallbackURL(connectionID string) string {
@@ -96,7 +109,9 @@ func (s *Service) samlCallbackURL(connectionID string) string {
 // resolveConnection picks the login's connection: explicit ?connection= or,
 // when blank, the tenant's single active connection. Zero or many active
 // without an explicit choice is a loud rejection, never a silent first-row
-// pick.
+// pick. Every candidate is read fresh from storage, so the persisted status
+// drives the decision rather than any cached view; a non-active connection
+// is refused with ErrConnectionNotActive so callers get one stable signal.
 func (s *Service) resolveConnection(ctx context.Context, t tenant.Tenant, connectionID string) (connection.Connection, error) {
 	if connectionID != "" {
 		conn, err := s.store.GetConnection(ctx, connectionID)
@@ -107,7 +122,8 @@ func (s *Service) resolveConnection(ctx context.Context, t tenant.Tenant, connec
 			return connection.Connection{}, fmt.Errorf("flow: resolve connection: connection %q belongs to another tenant", connectionID)
 		}
 		if conn.Status != connection.ConnectionStatusActive {
-			return connection.Connection{}, fmt.Errorf("flow: resolve connection: connection %q is %q, not active", connectionID, conn.Status)
+			return connection.Connection{}, fmt.Errorf("flow: resolve connection: connection %q is %q: %w",
+				connectionID, conn.Status, ErrConnectionNotActive)
 		}
 		return conn, nil
 	}
@@ -125,6 +141,30 @@ func (s *Service) resolveConnection(ctx context.Context, t tenant.Tenant, connec
 		return connection.Connection{}, fmt.Errorf("flow: resolve connection: tenant %q has %d active connections, specify one", t.ID, len(active))
 	}
 	return active[0], nil
+}
+
+// requireActiveConnection re-reads one connection at a login step and
+// enforces that it is still the active generation this login started under.
+// Both the current status and the recorded epoch must agree: status alone
+// would let a disable-then-re-enable window reopen, and epoch alone would
+// accept a config whose current status is disabled. A mismatch reports
+// ErrConnectionNotActive.
+//
+// WHY a fresh read every time: the persisted row is the single arbiter for
+// every step, so no in-memory copy may stand in for it. A local SQLite read
+// is a primary-key lookup and comfortably inside the login latency budget.
+func (s *Service) requireActiveConnection(ctx context.Context, connectionID string, startedEpoch int64) (connection.Connection, error) {
+	conn, err := s.store.GetConnection(ctx, connectionID)
+	if err != nil {
+		return connection.Connection{}, fmt.Errorf("flow: load connection: %w", err)
+	}
+	if conn.Status != connection.ConnectionStatusActive {
+		return connection.Connection{}, fmt.Errorf("flow: connection %q is %q: %w", conn.ID, conn.Status, ErrConnectionNotActive)
+	}
+	if conn.Epoch != startedEpoch {
+		return connection.Connection{}, fmt.Errorf("flow: connection %q changed status after this login started: %w", conn.ID, ErrConnectionNotActive)
+	}
+	return conn, nil
 }
 
 // StartLogin begins one login: it validates the tenant and redirect,

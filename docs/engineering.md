@@ -201,12 +201,14 @@ Step 1 ── GET /authorize  (internal/api/authorize.go + flow/service.go:133-1
   App: "tenant=acme, redirect_uri=app/callback, state=app-123"
   Keyway:
     1. Tenant exists? Is redirect_uri EXACTLY in allowlist? No → 400.
-    2. Resolve connection (explicit or exactly-1-active).
+    2. Resolve connection (explicit or exactly-1-active) — read FRESH from
+       storage. Not active → 400 (ErrConnectionNotActive). The resolved
+       record's lifecycle epoch is recorded on the pending login.
     3a. OIDC: mint state=hex(16B), nonce=hex(16B) [crypto/rand]
-        Save AuthRequest{id, tenant, conn, protocol=oidc, state, nonce, redirect, expires=now+10m}
+        Save AuthRequest{id, tenant, conn, conn_epoch, protocol=oidc, state, nonce, redirect, expires=now+10m}
         Return AuthCodeURL(state, nonce, baseURL/callback/oidc/conn-1)
     3b. SAML: mint relay=hex(16B), adapter.StartLogin(relay) → {RequestID, signed-AuthnRequest-URL}
-        Save AuthRequest{state=relay, SAMLRequestID=RequestID, protocol=saml, ...}
+        Save AuthRequest{state=relay, SAMLRequestID=RequestID, conn_epoch, protocol=saml, ...}
         Return IdP redirect URL
   Browser: 302 → IdP login page
 
@@ -215,7 +217,10 @@ Step 2 ── Callback  (internal/api/callback.go + flow/finish_oidc.go + finish
   SAML: IdP → POST /callback/saml/conn-1 {SAMLResponse, RelayState}
   Keyway:
     1. lookupRequest(state) — protocol + connection + expiry (see 3d).
-    2. Re-fetch connection — still active? Flipped mid-login → reject.
+    2. Re-fetch connection FRESH; require status active AND epoch == the epoch
+       recorded at start (requireActiveConnection). A disable (even followed by
+       a re-enable, which moves the epoch past the recorded one) → reject and
+       retire the pending login.
     3. VERIFY (the only place untrusted bytes become trusted):
        OIDC: ExchangeCode(code) → raw ID token → VerifyToken(raw, expectedNonce)
              checks: signature (JWKS) + iss + aud + exp + nonce == stored nonce (strict!)
@@ -226,8 +231,12 @@ Step 2 ── Callback  (internal/api/callback.go + flow/finish_oidc.go + finish
              InResponseTo == stored RequestID, Destination == ACSURL,
              time window NotBefore/NotOnOrAfter ± skew (saml/login.go:126-139),
              then attributes by map. Panics converted to rejections.
-    4. finishIdentity: mint AuthCode{32 random bytes → hex, tenant, Identity, redirect, expires=now+60s}
-       IssueCode (INSERT) + DeleteAuthRequest (one login → one code, never two)
+    4. finishIdentity: mint AuthCode{32 random bytes → hex, tenant, conn, conn_epoch, Identity, redirect, expires=now+60s}
+       IssueCode — a single INSERT ... SELECT guarded by
+         EXISTS(SELECT 1 FROM connections WHERE id=? AND status='active' AND status_epoch=?),
+       so a disable landing anywhere before the write wins the race and no code
+       is issued (ErrConnectionNotActive, pending login retired).
+       + DeleteAuthRequest (one login → one code, never two)
   Browser: 302 → app/callback?code=<one-time>&state=app-123 (verbatim round-trip for app CSRF)
 
 Step 3 ── POST /token  (internal/api/token.go + flow/finish.go:66-78)
@@ -237,7 +246,17 @@ Step 3 ── POST /token  (internal/api/token.go + flow/finish.go:66-78)
       (one SQL statement = exactly-once even with many connections — sqlite_codes.go:38-42)
     Not found → 400 invalid_grant (same for unknown/expired/used).
     Found but redirect mismatch → reject (code already burned by the DELETE).
+    Found + connection-bound: re-read the connection FRESH; require active AND
+      epoch == the epoch recorded at issuance (requireActiveConnection). A
+      disable after the callback but before redemption → 400, fail-closed.
     Found + match → {"email","name","groups"} — RawClaims NEVER cross this line.
+
+  Lifecycle fence in one line: every login step (start, finish, redeem) reads
+  the persisted connection and requires status=active AND the epoch it saw when
+  the step's record was created. Status changes bump the epoch atomically with
+  the status write, so a disable — even reversed by a re-enable — permanently
+  retires every login and code minted before it. Adapter caches are keyed by
+  the same epoch, so a disabled connection's cached adapter is unreachable.
 ```
 
 Timings to memorize:

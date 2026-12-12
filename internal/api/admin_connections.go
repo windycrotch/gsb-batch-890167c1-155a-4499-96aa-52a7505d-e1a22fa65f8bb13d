@@ -2,10 +2,12 @@ package api
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"time"
 
 	"keyway/internal/connection"
+	"keyway/internal/flow"
 )
 
 // AttributeMapRequest declares which IdP claims feed normalized fields.
@@ -66,7 +68,8 @@ func (s *Server) handleAdminCreateConnection(w http.ResponseWriter, r *http.Requ
 	}
 	id, err := genID()
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "internal", err.Error())
+		s.log.Info("admin", "op", "create-connection", "result", "error", "err", err)
+		writeError(w, http.StatusInternalServerError, "internal", "could not allocate a connection ID")
 		return
 	}
 	conn := connection.Connection{ID: "conn-" + id, TenantID: tenantID,
@@ -87,7 +90,11 @@ func (s *Server) handleAdminCreateConnection(w http.ResponseWriter, r *http.Requ
 	}
 	if err := s.store.CreateConnection(r.Context(), conn); err != nil {
 		s.log.Info("admin", "op", "create-connection", "result", "error", "err", err)
-		writeError(w, conflictOrBadRequest(err), "connection_exists", err.Error())
+		code, errCode := conflictOrBadRequest(err), "invalid_request"
+		if code == http.StatusConflict {
+			errCode = "connection_exists"
+		}
+		writeError(w, code, errCode, "connection could not be created")
 		return
 	}
 	s.log.Info("admin", "op", "create-connection", "result", "ok", "tenant", tenantID)
@@ -105,7 +112,8 @@ func (s *Server) handleAdminListConnections(w http.ResponseWriter, r *http.Reque
 	}
 	conns, err := s.store.ListConnectionsByTenant(r.Context(), tenantID)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "storage_error", err.Error())
+		s.log.Info("admin", "op", "list-connections", "result", "error", "err", err)
+		writeError(w, http.StatusInternalServerError, "storage_error", "could not list connections")
 		return
 	}
 	out := make([]ConnectionResponse, 0, len(conns))
@@ -121,7 +129,12 @@ func (s *Server) handleAdminListConnections(w http.ResponseWriter, r *http.Reque
 func (s *Server) handleAdminDeleteConnection(w http.ResponseWriter, r *http.Request) {
 	connectionID := r.PathValue("connectionID")
 	if err := s.store.DeleteConnection(r.Context(), connectionID); err != nil {
-		writeError(w, http.StatusNotFound, "unknown_connection", "no such connection")
+		if errors.Is(err, flow.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "unknown_connection", "no such connection")
+			return
+		}
+		s.log.Info("admin", "op", "delete-connection", "result", "error", "err", err)
+		writeError(w, http.StatusInternalServerError, "storage_error", "could not delete connection")
 		return
 	}
 	s.flow.Invalidate(connectionID)
@@ -163,24 +176,23 @@ func (s *Server) handleAdminDisableConnection(w http.ResponseWriter, r *http.Req
 func (s *Server) changeConnectionStatus(w http.ResponseWriter, r *http.Request, op string,
 	transition func(connection.Connection) (connection.Connection, error)) {
 	connectionID := r.PathValue("connectionID")
-	conn, err := s.store.GetConnection(r.Context(), connectionID)
+	next, err := s.store.TransitionConnectionStatus(r.Context(), connectionID, transition)
 	if err != nil {
-		writeError(w, http.StatusNotFound, "unknown_connection", "no such connection")
-		return
-	}
-	next, err := transition(conn)
-	if err != nil {
-		writeError(w, http.StatusBadRequest, "invalid_request", err.Error())
-		return
-	}
-	if next.Status != conn.Status {
-		if err := s.store.UpdateConnectionStatus(r.Context(), connectionID, next.Status); err != nil {
+		switch {
+		case errors.Is(err, flow.ErrNotFound):
+			writeError(w, http.StatusNotFound, "unknown_connection", "no such connection")
+		case errors.Is(err, connection.ErrInvalidTransition):
+			writeError(w, http.StatusBadRequest, "invalid_transition", err.Error())
+		default:
 			s.log.Info("admin", "op", op+"-connection", "result", "error", "err", err)
-			writeError(w, http.StatusInternalServerError, "storage_error", err.Error())
-			return
+			writeError(w, http.StatusInternalServerError, "storage_error", "connection status update failed")
 		}
-		s.flow.Invalidate(connectionID)
+		return
 	}
+	// Drop any cached adapter unconditionally after a completed operation: a
+	// cached adapter must never outlive a disable. Invalidation is a no-op
+	// when nothing was cached, so repeating it costs nothing.
+	s.flow.Invalidate(connectionID)
 	s.log.Info("admin", "op", op+"-connection", "result", "ok")
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(toConnectionResponse(next))

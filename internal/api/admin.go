@@ -72,7 +72,8 @@ func (s *Server) handleAdminCreateTenant(w http.ResponseWriter, r *http.Request)
 func (s *Server) handleAdminListTenants(w http.ResponseWriter, r *http.Request) {
 	tenants, err := s.store.ListTenants(r.Context())
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "storage_error", err.Error())
+		s.log.Info("admin", "op", "list-tenants", "result", "error", "err", err)
+		writeError(w, http.StatusInternalServerError, "storage_error", "could not list tenants")
 		return
 	}
 	out := make([]TenantResponse, 0, len(tenants))

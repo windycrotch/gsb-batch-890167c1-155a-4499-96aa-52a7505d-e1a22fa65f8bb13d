@@ -13,6 +13,16 @@ import (
 // cannot be used as an oracle for which codes ever existed.
 var ErrNotFound = errors.New("flow: record not found")
 
+// ErrConnectionNotActive signals that a login step was refused because the
+// connection's persisted status was not active at the moment the step ran.
+//
+// WHY a dedicated sentinel: the persisted status is the single arbiter for
+// every login step, so "the connection stopped serving between two steps"
+// must be distinguishable from "the record never existed" (ErrNotFound) and
+// from storage failures. Callers map it to one stable rejection instead of
+// inspecting error strings.
+var ErrConnectionNotActive = errors.New("flow: connection is not active")
+
 // Storage persists tenants, their IdP connections, and flow records.
 //
 // WHY this interface lives in the consuming package instead of beside its
@@ -58,11 +68,24 @@ type Storage interface {
 	// no longer complete logins through its old callback URL.
 	DeleteConnection(ctx context.Context, id string) error
 
-	// UpdateConnectionStatus flips one connection's lifecycle state (e.g.
-	// untested to active after a dry-run passes). Only active and disabled
-	// are legal targets: there is no path back to untested, so a tested
-	// connection can never silently regress to pre-test state.
+	// UpdateConnectionStatus sets a fixed lifecycle target and advances the
+	// epoch in the same statement, e.g. untested to active after a dry-run
+	// passes. Only active and disabled are legal targets: there is no path
+	// back to untested, so a tested connection can never silently regress to
+	// pre-test state. The status change and the epoch bump land together, so
+	// no reader ever sees a new state with an old fence. Repeating the current
+	// status is a no-op and leaves the epoch unchanged.
 	UpdateConnectionStatus(ctx context.Context, id string, status connection.ConnectionStatus) error
+
+	// TransitionConnectionStatus applies one lifecycle transition atomically
+	// (read, transition, conditional write under the store's write lock) and
+	// returns the persisted record. Two concurrent activate/disable callers
+	// cannot lose an update: the row always reflects the operation that
+	// committed last, and an idempotent request performs no write and no
+	// epoch bump. An unknown ID reports ErrNotFound; a refused transition
+	// reports connection.ErrInvalidTransition.
+	TransitionConnectionStatus(ctx context.Context, id string,
+		transition func(connection.Connection) (connection.Connection, error)) (connection.Connection, error)
 
 	// SaveAuthRequest records one pending login started by /authorize.
 	// Lookup by State at callback time is how the response is bound to the

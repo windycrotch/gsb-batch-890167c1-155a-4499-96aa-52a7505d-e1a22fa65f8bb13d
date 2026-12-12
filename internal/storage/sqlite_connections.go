@@ -42,12 +42,14 @@ func (s *SQLiteStore) CreateConnection(ctx context.Context, c connection.Connect
 			}
 		}
 	}
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
 	_, err := s.db.ExecContext(ctx,
-		`INSERT INTO connections(id, tenant_id, type, status, saml_metadata,
+		`INSERT INTO connections(id, tenant_id, type, status, status_epoch, saml_metadata,
 		 oidc_issuer, oidc_client_id, oidc_secret_sealed,
 		 attr_email, attr_name, attr_groups, created_at)
-		 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		c.ID, c.TenantID, string(c.Type), string(c.Status), samlMetadata,
+		 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		c.ID, c.TenantID, string(c.Type), string(c.Status), c.Epoch, samlMetadata,
 		oidcIssuer, oidcClientID, sealed,
 		c.AttributeMap.EmailClaim, c.AttributeMap.NameClaim, c.AttributeMap.GroupsClaim,
 		c.CreatedAt.Unix())
@@ -66,7 +68,7 @@ func (s *SQLiteStore) connectionFromRow(row rowScanner) (connection.Connection, 
 	var samlMetadata, oidcIssuer, oidcClientID string
 	var sealed []byte
 	var created int64
-	err := row.Scan(&c.ID, &c.TenantID, &connType, &status, &samlMetadata,
+	err := row.Scan(&c.ID, &c.TenantID, &connType, &status, &c.Epoch, &samlMetadata,
 		&oidcIssuer, &oidcClientID, &sealed, &c.AttributeMap.EmailClaim,
 		&c.AttributeMap.NameClaim, &c.AttributeMap.GroupsClaim, &created)
 	if err != nil {
@@ -94,7 +96,7 @@ func (s *SQLiteStore) connectionFromRow(row rowScanner) (connection.Connection, 
 	return c, nil
 }
 
-const connectionColumns = `id, tenant_id, type, status, saml_metadata, oidc_issuer,
+const connectionColumns = `id, tenant_id, type, status, status_epoch, saml_metadata, oidc_issuer,
 	oidc_client_id, oidc_secret_sealed, attr_email, attr_name, attr_groups, created_at`
 
 // GetConnection fetches one IdP config by ID.
@@ -134,6 +136,8 @@ func (s *SQLiteStore) ListConnectionsByTenant(ctx context.Context, tenantID stri
 
 // DeleteConnection removes one IdP config.
 func (s *SQLiteStore) DeleteConnection(ctx context.Context, id string) error {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
 	result, err := s.db.ExecContext(ctx, `DELETE FROM connections WHERE id = ?`, id)
 	if err != nil {
 		return fmt.Errorf("storage: delete connection %q: %w", id, err)
@@ -148,9 +152,17 @@ func (s *SQLiteStore) DeleteConnection(ctx context.Context, id string) error {
 	return nil
 }
 
-// UpdateConnectionStatus flips one connection's lifecycle state. Only active
-// and disabled are legal targets: untested is the creation state and must
-// never be re-entered, so a tested connection cannot silently regress.
+// UpdateConnectionStatus sets one connection's status to a fixed target and
+// advances its epoch in the same statement. It is the unconditional form used
+// by callers that have already decided the target (the CLI's own read-modify-
+// write, and tests); the admin API uses TransitionConnectionStatus so a
+// concurrent pair of callers cannot lose an update. Only active and disabled
+// are legal targets: untested is the creation state and must never be
+// re-entered.
+//
+// WHY the epoch bump rides the same UPDATE: a concurrent reader must never
+// observe the new status with the old epoch. A no-op (target equals current)
+// writes nothing, so repeated calls leave no side effect.
 func (s *SQLiteStore) UpdateConnectionStatus(ctx context.Context, id string, status connection.ConnectionStatus) error {
 	switch status {
 	case connection.ConnectionStatusActive, connection.ConnectionStatusDisabled:
@@ -158,7 +170,12 @@ func (s *SQLiteStore) UpdateConnectionStatus(ctx context.Context, id string, sta
 		return fmt.Errorf("storage: update connection %q status: status must be %q or %q",
 			id, connection.ConnectionStatusActive, connection.ConnectionStatusDisabled)
 	}
-	result, err := s.db.ExecContext(ctx, `UPDATE connections SET status = ? WHERE id = ?`, string(status), id)
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	result, err := s.db.ExecContext(ctx,
+		`UPDATE connections SET status = ?, status_epoch = status_epoch + 1
+		 WHERE id = ? AND status <> ?`,
+		string(status), id, string(status))
 	if err != nil {
 		return fmt.Errorf("storage: update connection %q status: %w", id, err)
 	}
@@ -166,8 +183,75 @@ func (s *SQLiteStore) UpdateConnectionStatus(ctx context.Context, id string, sta
 	if err != nil {
 		return fmt.Errorf("storage: update connection %q status: %w", id, err)
 	}
-	if affected == 0 {
-		return flow.ErrNotFound
+	if affected > 0 {
+		return nil
+	}
+	// No row changed: either the connection does not exist, or it is already
+	// in the requested status. One read distinguishes the two; reporting a
+	// missing connection as success would be a lie.
+	if _, err := s.GetConnection(ctx, id); err != nil {
+		return err
 	}
 	return nil
+}
+
+// TransitionConnectionStatus applies one lifecycle transition atomically and
+// returns the persisted result.
+//
+// WHY a serialized read-modify-write instead of read-then-update: activate and
+// disable may be invoked concurrently and repeatedly, and the stored status
+// must always equal the outcome of the operation that actually committed last
+// — never a lost update. Holding the store's write lock across the read, the
+// domain transition, and the write means two callers cannot both decide their
+// move from the same stale status and then clobber each other. An idempotent
+// request (target equals current) performs no write and no epoch bump, so
+// repeating a call has no side effect beyond dropping the cached adapter.
+//
+// The status write and the epoch bump stay in one statement (see
+// UpdateConnectionStatus) so a concurrent reader never sees a new status with
+// an old fence.
+func (s *SQLiteStore) TransitionConnectionStatus(ctx context.Context, id string,
+	transition func(connection.Connection) (connection.Connection, error)) (connection.Connection, error) {
+	if transition == nil {
+		return connection.Connection{}, fmt.Errorf("storage: transition connection %q: nil transition", id)
+	}
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return connection.Connection{}, fmt.Errorf("storage: transition connection %q: %w", id, err)
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_ = tx.Rollback()
+		}
+	}()
+
+	conn, err := s.connectionFromRow(tx.QueryRowContext(ctx,
+		`SELECT `+connectionColumns+` FROM connections WHERE id = ?`, id))
+	if err == sql.ErrNoRows {
+		return connection.Connection{}, flow.ErrNotFound
+	}
+	if err != nil {
+		return connection.Connection{}, fmt.Errorf("storage: transition connection %q: %w", id, err)
+	}
+	next, err := transition(conn)
+	if err != nil {
+		return connection.Connection{}, err
+	}
+	if next.Status != conn.Status {
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE connections SET status = ?, status_epoch = status_epoch + 1 WHERE id = ?`,
+			string(next.Status), id); err != nil {
+			return connection.Connection{}, fmt.Errorf("storage: transition connection %q: %w", id, err)
+		}
+		next.Epoch = conn.Epoch + 1
+	}
+	if err := tx.Commit(); err != nil {
+		return connection.Connection{}, fmt.Errorf("storage: transition connection %q: %w", id, err)
+	}
+	committed = true
+	return next, nil
 }
