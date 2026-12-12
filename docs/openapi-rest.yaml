@@ -344,7 +344,16 @@ paths:
             type: string
       responses:
         "200":
-          description: License revoked
+          description: >
+            License revoked. Repeated revocations are idempotent and return the
+            same terminal result.
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "503":
+          description: >
+            The external status service could not be reached within the 2s
+            budget; the revocation was not applied and the license remains
+            usable.
   /api/v1/admin/audit:
     get:
       summary: List recent audit activity for the admin dashboard
@@ -496,6 +505,8 @@ paths:
                 $ref: "#/components/schemas/License"
         "401":
           $ref: "#/components/responses/Unauthorized"
+        "403":
+          description: License is revoked or expired and cannot be downloaded
         "404":
           $ref: "#/components/responses/NotFound"
   /publications/{publicationId}/content:
@@ -925,6 +936,15 @@ components:
           format: date-time
         status:
           type: string
+          description: >
+            Stored lifecycle status ("ready" or "revoked"). Terminal revocation
+            is never cleared by an end-date change.
+        effectiveStatus:
+          type: string
+          description: >
+            Status observed at request time: "ready", "expired" (end date in the
+            past, not revoked) or "revoked". Revocation always takes precedence.
+          enum: [ready, expired, revoked]
         createdAt:
           type: string
           format: date-time
@@ -964,6 +984,52 @@ components:
           type: array
           items:
             $ref: "#/components/schemas/AuditEntry"
+    LicenseStatusDocumentResponse:
+      type: object
+      properties:
+        id:
+          type: string
+        status:
+          type: string
+          description: >
+            Readium LSP status. "ready" while usable; "expired" once the end
+            date has passed; "cancelled" when the license has been revoked.
+          enum: [ready, expired, cancelled, revoked]
+        message:
+          type: string
+        updated:
+          type: object
+          properties:
+            license:
+              type: string
+            status:
+              type: string
+        links:
+          type: array
+          description: >
+            The "license" link is present only while the license is usable;
+            revoked or expired licenses omit it so readers cannot re-import.
+          items:
+            type: object
+            properties:
+              rel:
+                type: string
+              href:
+                type: string
+              type:
+                type: string
+        events:
+          type: array
+          items:
+            type: object
+            properties:
+              type:
+                type: string
+              name:
+                type: string
+              timestamp:
+                type: string
+                format: date-time
     LicenseUserData:
       type: object
       properties:

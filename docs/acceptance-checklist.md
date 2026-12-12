@@ -14,6 +14,8 @@ Local automation:
 | `/api/v1/admin/metrics` rejects non-admin users with 403 | Enforced by E2E Readiness |
 | Admin metrics require `X-2FA-Code` when configured | Enforced by E2E Readiness |
 | License issuance registers in LSD, supports extension, and maps revocation to LSD `cancelled` status | Enforced by E2E Readiness |
+| Revoked/expired licenses return 403 on `.lcpl` download and omit the `license` link in the status document | Enforced by Certification Packet |
+| Duplicate and concurrent revocations converge to one terminal write and one audit entry | Enforced by Go race tests |
 | PostgreSQL migrations apply successfully | Evidenced by E2E Readiness artifacts |
 | Docker backend image builds | Enforced by E2E Readiness |
 | Docker frontend image builds | Enforced by E2E Readiness |

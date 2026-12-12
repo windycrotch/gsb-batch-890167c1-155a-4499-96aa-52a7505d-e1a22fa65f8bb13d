@@ -91,6 +91,7 @@ type License = {
   startDate?: string | null;
   endDate?: string | null;
   status?: string;
+  effectiveStatus?: string;
   createdAt?: string;
 };
 
@@ -1352,14 +1353,22 @@ function App() {
 }
 
 function getLicenseDisplayStatus(license: License) {
+  // The server is the source of truth for the derived revoked/expired/ready
+  // state, so the admin list and the reader-facing status document agree.
+  if (license.effectiveStatus === "revoked") {
+    return "revoked";
+  }
   if (license.status === "revoked") {
     return "revoked";
+  }
+  if (license.effectiveStatus === "expired") {
+    return "expired";
   }
   if (!license.endDate) {
     return "open-ended";
   }
   const endDate = new Date(license.endDate);
-  if (!Number.isNaN(endDate.getTime()) && endDate.getTime() < Date.now()) {
+  if (!Number.isNaN(endDate.getTime()) && endDate.getTime() <= Date.now()) {
     return "expired";
   }
   return license.status || "ready";

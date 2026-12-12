@@ -189,7 +189,7 @@ func (s *Service) RevokeLicense(ctx context.Context, id string) error {
 
 	resp, err := s.httpClient.Do(req)
 	if err != nil {
-		return err
+		return fmt.Errorf("status service unreachable: %w", err)
 	}
 	defer func() {
 		if err := resp.Body.Close(); err != nil {

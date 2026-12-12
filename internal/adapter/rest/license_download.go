@@ -4,7 +4,9 @@ import (
 	"context"
 	"net/http"
 	"strings"
+	"time"
 
+	"github.com/amirhdev/ebook-lcp-server/internal/domain/lcp"
 	usecaseLicense "github.com/amirhdev/ebook-lcp-server/internal/usecase/lcp/license"
 )
 
@@ -46,6 +48,23 @@ func (h *LicenseDownloadHandler) ServeHTTP(w http.ResponseWriter, r *http.Reques
 	}
 	if lic == nil {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "license not found"})
+		return
+	}
+
+	// A revoked or expired license must not be downloadable: serving the LCPL
+	// would let a reader re-import and keep reading protected content.
+	switch lic.EffectiveStatus(time.Now()) {
+	case lcp.StatusRevoked, lcp.StatusRevoking:
+		writeJSON(w, http.StatusForbidden, map[string]string{
+			"error":  "license revoked",
+			"status": lcp.StatusRevoked,
+		})
+		return
+	case lcp.StatusExpired:
+		writeJSON(w, http.StatusForbidden, map[string]string{
+			"error":  "license expired",
+			"status": lcp.StatusExpired,
+		})
 		return
 	}
 

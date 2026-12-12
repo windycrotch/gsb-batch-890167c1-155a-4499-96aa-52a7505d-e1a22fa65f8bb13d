@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"log"
 	"strconv"
 	"time"
@@ -160,6 +161,7 @@ func EnsurePostgresSchema(ctx context.Context, db *sql.DB) error {
 		`ALTER TABLE licenses ADD COLUMN IF NOT EXISTS lcpl TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE licenses ADD COLUMN IF NOT EXISTS tenant_id TEXT NOT NULL DEFAULT 'default'`,
 		`ALTER TABLE licenses ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'ready'`,
+		`ALTER TABLE licenses ADD COLUMN IF NOT EXISTS status_updated_at TIMESTAMP`,
 		`ALTER TABLE licenses DROP CONSTRAINT IF EXISTS licenses_publication_id_fkey`,
 		`ALTER TABLE licenses DROP CONSTRAINT IF EXISTS licenses_user_id_fkey`,
 	}
@@ -315,9 +317,9 @@ func (r *postgresLicenseRepository) Save(ctx context.Context, license *domain.Li
 	_, err := r.db.ExecContext(ctx, `
 		INSERT INTO licenses (
 			id, tenant_id, publication_id, user_id, passphrase, hint, publication_url,
-			right_print, right_copy, start_date, end_date, status, created_at, lcpl
+			right_print, right_copy, start_date, end_date, status, status_updated_at, created_at, lcpl
 		)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
 		ON CONFLICT (id) DO UPDATE SET
 			passphrase = EXCLUDED.passphrase,
 			tenant_id = EXCLUDED.tenant_id,
@@ -328,17 +330,18 @@ func (r *postgresLicenseRepository) Save(ctx context.Context, license *domain.Li
 			start_date = EXCLUDED.start_date,
 			end_date = EXCLUDED.end_date,
 			status = EXCLUDED.status,
+			status_updated_at = EXCLUDED.status_updated_at,
 			lcpl = EXCLUDED.lcpl
 	`, license.ID, license.TenantID, license.PublicationID, license.UserID, license.Passphrase, license.Hint,
 		license.PublicationURL, license.RightPrint, license.RightCopy, license.StartDate,
-		license.EndDate, normalizeLicenseStatus(license.Status), license.CreatedAt, license.LCPL)
+		license.EndDate, normalizeLicenseStatus(license.Status), license.StatusUpdatedAt, license.CreatedAt, license.LCPL)
 	return err
 }
 
 func (r *postgresLicenseRepository) FindByID(ctx context.Context, id string) (*domain.License, error) {
 	row := r.db.QueryRowContext(ctx, `
 		SELECT id, tenant_id, publication_id, user_id, passphrase, hint, publication_url,
-			right_print, right_copy, start_date, end_date, status, created_at, lcpl
+			right_print, right_copy, start_date, end_date, status, status_updated_at, created_at, lcpl
 		FROM licenses
 		WHERE id = $1
 	`, id)
@@ -352,7 +355,7 @@ func (r *postgresLicenseRepository) FindByID(ctx context.Context, id string) (*d
 func (r *postgresLicenseRepository) FindByPublication(ctx context.Context, publicationID *string) ([]*domain.License, error) {
 	query := `
 		SELECT id, tenant_id, publication_id, user_id, passphrase, hint, publication_url,
-			right_print, right_copy, start_date, end_date, status, created_at, lcpl
+			right_print, right_copy, start_date, end_date, status, status_updated_at, created_at, lcpl
 		FROM licenses
 	`
 	args := []interface{}{}
@@ -386,6 +389,77 @@ func (r *postgresLicenseRepository) FindByPublication(ctx context.Context, publi
 func (r *postgresLicenseRepository) Delete(ctx context.Context, id string) error {
 	_, err := r.db.ExecContext(ctx, "DELETE FROM licenses WHERE id = $1", id)
 	return err
+}
+
+// UpdateAtomic loads the row under a transaction-scoped exclusive lock, applies
+// mutate, and writes the result back inside the same transaction. Because the
+// row is locked for the duration, two concurrent revocations or a revocation
+// racing an end-date update serialize instead of each overwriting the other.
+func (r *postgresLicenseRepository) UpdateAtomic(ctx context.Context, id string, mutate func(*domain.License) (bool, error)) (*domain.License, bool, error) {
+	if mutate == nil {
+		return nil, false, fmt.Errorf("mutate function is required")
+	}
+
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, false, err
+	}
+	defer func() {
+		_ = tx.Rollback()
+	}()
+
+	row := tx.QueryRowContext(ctx, `
+		SELECT id, tenant_id, publication_id, user_id, passphrase, hint, publication_url,
+			right_print, right_copy, start_date, end_date, status, status_updated_at, created_at, lcpl
+		FROM licenses
+		WHERE id = $1
+		FOR UPDATE
+	`, id)
+	license, err := scanLicense(row)
+	if err == sql.ErrNoRows {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, err
+	}
+
+	changed, err := mutate(license)
+	if err != nil {
+		return license, false, err
+	}
+	if !changed {
+		if err := tx.Commit(); err != nil {
+			return nil, false, err
+		}
+		return license, false, nil
+	}
+	if license.Status == "" {
+		license.Status = "ready"
+	}
+
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE licenses SET
+			passphrase = $2,
+			tenant_id = $3,
+			hint = $4,
+			publication_url = $5,
+			right_print = $6,
+			right_copy = $7,
+			start_date = $8,
+			end_date = $9,
+			status = $10,
+			status_updated_at = $11,
+			lcpl = $12
+		WHERE id = $1
+	`, license.ID, license.Passphrase, license.TenantID, license.Hint, license.PublicationURL,
+		license.RightPrint, license.RightCopy, license.StartDate, license.EndDate,
+		normalizeLicenseStatus(license.Status), license.StatusUpdatedAt, license.LCPL); err != nil {
+		return nil, false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, false, err
+	}
+	return license, true, nil
 }
 
 func (r *postgresUserRepository) Ensure(ctx context.Context, user *userdomain.User) error {
@@ -448,7 +522,7 @@ func scanLicense(row rowScanner) (*domain.License, error) {
 	var rightPrint, rightCopy sql.NullInt64
 	err := row.Scan(&license.ID, &license.TenantID, &license.PublicationID, &license.UserID, &license.Passphrase,
 		&license.Hint, &license.PublicationURL, &rightPrint, &rightCopy,
-		&license.StartDate, &license.EndDate, &license.Status, &license.CreatedAt, &license.LCPL)
+		&license.StartDate, &license.EndDate, &license.Status, &license.StatusUpdatedAt, &license.CreatedAt, &license.LCPL)
 	license.RightPrint = nullIntPtr(rightPrint)
 	license.RightCopy = nullIntPtr(rightCopy)
 	license.Status = normalizeLicenseStatus(license.Status)

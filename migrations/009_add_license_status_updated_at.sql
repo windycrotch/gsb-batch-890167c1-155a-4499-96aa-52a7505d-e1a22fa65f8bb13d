@@ -1,0 +1,2 @@
+ALTER TABLE licenses
+ADD COLUMN IF NOT EXISTS status_updated_at TIMESTAMP;

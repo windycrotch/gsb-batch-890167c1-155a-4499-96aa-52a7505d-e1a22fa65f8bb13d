@@ -2,6 +2,7 @@ package rest
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strings"
 	"time"
@@ -30,7 +31,10 @@ type adminLicenseResponse struct {
 	StartDate      *time.Time `json:"startDate,omitempty"`
 	EndDate        *time.Time `json:"endDate,omitempty"`
 	Status         string     `json:"status"`
-	CreatedAt      time.Time  `json:"createdAt"`
+	// EffectiveStatus distinguishes "revoked", "expired" and "ready" for the
+	// admin list, including the derived expiry state that is not stored.
+	EffectiveStatus string    `json:"effectiveStatus"`
+	CreatedAt       time.Time `json:"createdAt"`
 }
 
 func NewAdminLicensesHandler(licenses usecaseLicense.LicenseUsecase) *AdminLicensesHandler {
@@ -67,9 +71,10 @@ func (h *AdminLicensesHandler) list(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
+	now := time.Now()
 	items := make([]adminLicenseResponse, 0, len(licenses))
 	for _, lic := range licenses {
-		items = append(items, toAdminLicenseResponse(lic))
+		items = append(items, toAdminLicenseResponse(lic, now))
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"licenses": items})
 }
@@ -95,14 +100,10 @@ func (h *AdminLicensesHandler) update(w http.ResponseWriter, r *http.Request, id
 	}
 	lic, err := h.licenses.UpdateEndDate(r.Context(), id, endDate)
 	if err != nil {
-		if err.Error() == "license not found" {
-			writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
-			return
-		}
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		writeLicenseError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, toAdminLicenseResponse(lic))
+	writeJSON(w, http.StatusOK, toAdminLicenseResponse(lic, time.Now()))
 }
 
 func (h *AdminLicensesHandler) revoke(w http.ResponseWriter, r *http.Request, id string) {
@@ -111,33 +112,40 @@ func (h *AdminLicensesHandler) revoke(w http.ResponseWriter, r *http.Request, id
 		return
 	}
 	if err := h.licenses.Revoke(r.Context(), id); err != nil {
-		if err.Error() == "license not found" {
-			writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
-			return
-		}
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		writeLicenseError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]string{"status": "revoked"})
+	writeJSON(w, http.StatusOK, map[string]string{"status": lcp.StatusRevoked})
 }
 
-func toAdminLicenseResponse(lic *lcp.License) adminLicenseResponse {
-	status := lic.Status
-	if status == "" {
-		status = "ready"
+// writeLicenseError maps usecase errors onto HTTP status codes while preserving
+// the original message so callers can tell "not found" from "the external
+// authority could not be reached".
+func writeLicenseError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, usecaseLicense.ErrLicenseNotFound):
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
+	case errors.Is(err, usecaseLicense.ErrRevocationFailed):
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": err.Error()})
+	default:
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 	}
+}
+
+func toAdminLicenseResponse(lic *lcp.License, now time.Time) adminLicenseResponse {
 	return adminLicenseResponse{
-		ID:             lic.ID,
-		PublicationID:  lic.PublicationID,
-		UserID:         lic.UserID,
-		Passphrase:     lic.Passphrase,
-		Hint:           lic.Hint,
-		PublicationURL: lic.PublicationURL,
-		RightPrint:     lic.RightPrint,
-		RightCopy:      lic.RightCopy,
-		StartDate:      lic.StartDate,
-		EndDate:        lic.EndDate,
-		Status:         status,
-		CreatedAt:      lic.CreatedAt,
+		ID:              lic.ID,
+		PublicationID:   lic.PublicationID,
+		UserID:          lic.UserID,
+		Passphrase:      lic.Passphrase,
+		Hint:            lic.Hint,
+		PublicationURL:  lic.PublicationURL,
+		RightPrint:      lic.RightPrint,
+		RightCopy:       lic.RightCopy,
+		StartDate:       lic.StartDate,
+		EndDate:         lic.EndDate,
+		Status:          lic.NormalizedStatus(),
+		EffectiveStatus: lic.EffectiveStatus(now),
+		CreatedAt:       lic.CreatedAt,
 	}
 }

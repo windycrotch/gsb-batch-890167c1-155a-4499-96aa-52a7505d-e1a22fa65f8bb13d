@@ -74,6 +74,20 @@ curl -fsS -X POST "$base_url/api/v1/admin/licenses/$license_id/revoke" \
 jq -e '.status == "revoked"' "$out_dir/responses/license-revocation.json" >/dev/null
 curl -fsS "$status_url" > "$out_dir/responses/license-status-revoked.json"
 jq -e '.status == "cancelled" and any(.events[]?; .type == "cancel")' "$out_dir/responses/license-status-revoked.json" >/dev/null
+jq -e 'all(.links[]?; .rel != "license")' "$out_dir/responses/license-status-revoked.json" >/dev/null
+
+# A revoked license must not be downloadable, and a duplicate revoke must be an
+# idempotent success (not a second, conflicting transition).
+revoked_download_code="$(curl -s -o /dev/null -w '%{http_code}' "$license_url")"
+if [ "$revoked_download_code" != "403" ]; then
+  echo "expected revoked LCPL download to return 403, got $revoked_download_code" >&2
+  exit 1
+fi
+curl -fsS -X POST "$base_url/api/v1/admin/licenses/$license_id/revoke" \
+  -H "Authorization: Bearer $admin_token" \
+  -H "X-2FA-Code: $admin_2fa" \
+  > "$out_dir/responses/license-revocation-repeat.json"
+jq -e '.status == "revoked"' "$out_dir/responses/license-revocation-repeat.json" >/dev/null
 sh scripts/certification-smoke.sh "$out_dir/certification-report.json" >/dev/null
 
 cert_subject=""
@@ -139,6 +153,7 @@ jq -n \
       licenseStatusRevoked: "responses/license-status-revoked.json",
       licenseExtension: "responses/license-extension.json",
       licenseRevocation: "responses/license-revocation.json",
+      licenseRevocationRepeat: "responses/license-revocation-repeat.json",
       encryptedPublication: "responses/publication-content.bin"
     }
   }' > "$out_dir/manifest.json"
