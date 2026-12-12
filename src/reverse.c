@@ -82,6 +82,12 @@ int reverse_server(int tunnel_fd, const char *rev_host, const char *rev_port) {
 
     for (;;) {
         int client_fd = net_accept(listen_fd);
+        if (client_fd < 0) {
+            /* Transient accept failure: keep the reverse listener alive and
+             * wait for the next connection instead of using a bad descriptor. */
+            log_msg(0, "reverse: accept failed, retrying");
+            continue;
+        }
         log_msg(1, "reverse: incoming connection on :%s, signaling tunnel client", rev_port);
 
         /* Signal the tunnel client */

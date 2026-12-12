@@ -192,6 +192,8 @@ extern void test_iplimit_keys(void);
 extern void test_iplimit_concurrency(void);
 extern void test_iplimit_auth_lockout(void);
 extern void test_iplimit_eviction_keeps_blocks(void);
+extern void test_iplimit_rollback_frees_slot(void);
+extern void test_iplimit_finished_matches_rollback_accounting(void);
 
 /* test_pad.c */
 extern void test_pad_record_sizes(void);
@@ -418,6 +420,8 @@ int main(void) {
     test_iplimit_concurrency();
     test_iplimit_auth_lockout();
     test_iplimit_eviction_keeps_blocks();
+    test_iplimit_rollback_frees_slot();
+    test_iplimit_finished_matches_rollback_accounting();
 
     /* --pad record padding */
     test_pad_record_sizes();

@@ -123,6 +123,12 @@ test: $(TEST_OBJS) $(TEST_SRC) $(TESTDIR)/test.h
 	$(CC) $(CFLAGS) $(WARN) $(XFLAGS) -I. -I$(TESTDIR) -o test_clawsec $(TEST_SRC) $(TEST_OBJS) $(XLIBS)
 	./test_clawsec
 
+# Standalone model of the -K accept-loop admission/rate-limit/reclamation
+# closed loop. Links only the pure-logic iplimit.o (no crypto needed).
+sim-admission: iplimit.o
+	$(CC) $(CFLAGS) $(WARN) $(XFLAGS) -I. -I$(TESTDIR) -o sim_admission $(TESTDIR)/sim_admission.c iplimit.o
+	./sim_admission
+
 test-macos:
 	BREW=$$(brew --prefix 2>/dev/null || echo /opt/homebrew); \
 	$(MAKE) -e test \
@@ -169,4 +175,4 @@ e2e-vpn:
 	bash $(TESTDIR)/e2e_vpn.sh ./clawsec
 
 clean:
-	rm -f clawsec test_clawsec fuzz_frame fuzz_parsers fuzz_spake2 *.o
+	rm -f clawsec test_clawsec sim_admission fuzz_frame fuzz_parsers fuzz_spake2 *.o

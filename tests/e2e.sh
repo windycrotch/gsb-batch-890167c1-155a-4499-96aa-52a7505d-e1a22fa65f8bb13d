@@ -671,6 +671,33 @@ else
     echo "  [E2E] --config rejects unknown keys with file:line ... PASS"; PASS=$((PASS + 1))
 fi
 
+# ── --control count reclamation: online count must track live handlers and
+#    return to zero after they exit (normal, error and auth-failure exits) ──
+P=$(free_port); CTL="$WORK/reclaim.sock"; mkdir -p "$WORK/rx-reclaim"
+"$BIN" -l -p "$P" -k "$KEY" -K --max-clients 8 --auth-fail-limit 0 \
+    --control "$CTL" --recv "$WORK/rx-reclaim" >/dev/null 2>/dev/null & PIDS+=($!)
+wait_port "$P"
+status_count() { sed -n 's/^ClawSec .*, \([0-9]*\) of [0-9]* sessions$/\1/p' "$WORK/reclaim-status.txt"; }
+# A short-lived successful session, then poll until the count falls back to 0.
+CLAWSEC_PASSWORD="$KEY" timeout 10 "$BIN" --send "$WORK/src/data.bin" 127.0.0.1 "$P" >/dev/null 2>&1
+ZERO=0
+for _ in $(seq 1, 20); do                    # up to ~2 s: requirement is within 1 s
+    "$BIN" --status "$CTL" > "$WORK/reclaim-status.txt" 2>/dev/null
+    [ "$(status_count)" = "0" ] && { ZERO=1; break; }
+    sleep 0.1
+done
+if [ "$ZERO" = 1 ]; then
+    echo "  [E2E] --control online count returns to 0 after a handler exits ... PASS"; PASS=$((PASS + 1))
+else
+    echo "  [E2E] --control count reclamation ... FAIL (count='$(status_count)')"; FAIL=$((FAIL + 1))
+fi
+# The status socket keeps answering (not blocked by accept-loop load).
+if "$BIN" --status "$CTL" 2>/dev/null | grep -q '^ClawSec .*sessions'; then
+    echo "  [E2E] --control stays responsive ... PASS"; PASS=$((PASS + 1))
+else
+    echo "  [E2E] --control stays responsive ... FAIL"; FAIL=$((FAIL + 1))
+fi
+
 # ── --persistent: stop on a wrong password, reconnect after a drop ─────
 P=$(free_port)
 "$BIN" -l -p "$P" -k "$KEY" -K >/dev/null 2>&1 & PIDS+=($!)

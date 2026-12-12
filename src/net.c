@@ -279,7 +279,12 @@ int net_accept_peer(int listen_fd, struct sockaddr_storage *peer, socklen_t *pee
     struct sockaddr_storage ss;
     socklen_t slen = sizeof(ss);
     int fd = accept(listen_fd, (struct sockaddr *)&ss, &slen);
-    if (fd < 0) fatal("accept failed");
+    if (fd < 0) {
+        /* Recoverable: the caller (the -K accept loop) logs and keeps the
+         * listener alive. A fatal exit would drop every connected client for
+         * one bad connection. */
+        return -1;
+    }
 
     char host[128], serv[32];
     if (getnameinfo((struct sockaddr *)&ss, slen,

@@ -799,14 +799,17 @@ password_done:;
                             g_opt.max_clients);
                 was_full = !room;
 
-                /* a full server stops accepting; SIGCHLD (EINTR) or the
-                 * 1 s timeout re-checks */
+                /* Bound every wait so a handler exit is reflected in the
+                 * counters within ~1 s even on platforms where SA_RESTART
+                 * would resume poll() instead of failing with EINTR. On Linux
+                 * SIGCHLD already interrupts poll, so the usual latency is
+                 * sub-millisecond; the timeout is only the worst-case bound. */
                 struct pollfd pfd[3] = {
                     { room ? listen_fd : -1, POLLIN, 0 },
                     { control_fd, POLLIN, 0 },
                     { children_reports_fd(), POLLIN, 0 },
                 };
-                if (poll(pfd, 3, room ? -1 : 1000) < 0 && errno != EINTR) {
+                if (poll(pfd, 3, 1000) < 0 && errno != EINTR) {
                     perror("poll");
                     exit_status = 1;
                     break;
@@ -824,10 +827,16 @@ password_done:;
                 if (pid > 0) {
                     g_active_children++;
                     if (have_key) iplimit_started(ipkey, pid, time(NULL));
+                    /* Track while SIGCHLD is blocked: a handler that exits in
+                     * this window cannot be reaped (and untracked) before the
+                     * registry entry exists, which would leak the session and
+                     * make --status over-count forever. */
                     children_track(pid, have_key ? ipkey : NULL);
                 }
                 sigprocmask(SIG_SETMASK, &prev, NULL);
                 if (pid < 0) {
+                    /* fork failed before any slot was reserved: just drop the
+                     * accepted connection. Nothing to roll back. */
                     perror("fork");
                     close(client_fd);
                     continue;
@@ -856,6 +865,11 @@ password_done:;
                 sockfd = net_udp_accept(listen_fd);
             } else {
                 sockfd = net_accept(listen_fd);
+                if (sockfd < 0) {
+                    fprintf(stderr, "ERROR: accept failed: %s\n", strerror(errno));
+                    close(listen_fd);
+                    return 1;
+                }
                 close(listen_fd);
             }
 

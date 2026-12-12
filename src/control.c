@@ -3,6 +3,8 @@
  */
 #ifdef __APPLE__
 #define _DARWIN_C_SOURCE           /* O_NOFOLLOW */
+#elif defined(__linux__)
+#define _GNU_SOURCE                /* SO_PEERCRED / struct ucred */
 #endif
 #define _POSIX_C_SOURCE 200809L
 #include <errno.h>
@@ -14,6 +16,10 @@
 #include <sys/time.h>
 #include <sys/un.h>
 #include <unistd.h>
+#if defined(__APPLE__) || defined(__FreeBSD__) || defined(__NetBSD__) || defined(__OpenBSD__)
+#include <sys/param.h>
+#include <sys/ucred.h>
+#endif
 
 #include "control.h"
 
@@ -32,7 +38,13 @@ static int bind_listen(int fd, const struct sockaddr_un *a) {
     mode_t old = umask(0177);               /* created as 0600 */
     int rc = bind(fd, (const struct sockaddr *)a, sizeof(*a));
     umask(old);
-    return rc == 0 ? listen(fd, 8) : -1;
+    if (rc != 0) return -1;
+    /* Defense in depth: force the node to owner-only even if the surrounding
+     * umask was permissive. A Unix-domain socket is reachable only from the
+     * local host, and 0600 means only the server's own uid (plus root) can
+     * connect — the "local same-user only" guarantee for the status port. */
+    (void)chmod(a->sun_path, 0600);
+    return listen(fd, 8);
 }
 
 int control_listen(const char *path) {
@@ -71,17 +83,52 @@ int control_listen(const char *path) {
     return -1;
 }
 
+/* Reject any status reader that is not the server's own user. The 0600 node
+ * already enforces this; the peer-credential check is belt-and-suspenders that
+ * holds even if the file mode is later loosened by an outside actor. */
+static int peer_is_same_user(int c) {
+#if defined(SO_PEERCRED)
+    /* Linux: SOL_SOCKET/SO_PEERCRED fills struct ucred. */
+    struct ucred cred;
+    socklen_t len = sizeof(cred);
+    if (getsockopt(c, SOL_SOCKET, SO_PEERCRED, &cred, &len) == 0)
+        return cred.uid == geteuid();
+    return 0;
+#elif defined(LOCAL_PEERCRED)
+    /* Darwin/BSD: LOCAL_PEERCRED on the local socket fills struct xucred. */
+    struct xucred cred;
+    socklen_t len = sizeof(cred);
+    if (getsockopt(c, SOL_SOCKET, LOCAL_PEERCRED, &cred, &len) == 0)
+        return cred.cr_uid == geteuid();
+    return 0;
+#else
+    (void)c;
+    return 1;                  /* platform without a peer-cred API: rely on 0600 */
+#endif
+}
+
 void control_serve(int listen_fd, void (*dump)(FILE *out, void *ctx), void *ctx) {
     int c = accept(listen_fd, NULL, NULL);
     if (c < 0) return;
+    if (!peer_is_same_user(c)) {
+        close(c);
+        return;
+    }
+    /* The status socket is 0600 on a local path, so only the server's own
+     * user (and root) can reach it. Bound every wait so a reader that stops
+     * draining cannot stall the accept loop: the reply is a small snapshot and
+     * the whole exchange is given a short, fixed budget. */
     struct timeval tv = { 1, 0 };
     setsockopt(c, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     FILE *out = fdopen(c, "w");
     if (!out) {
         close(c);
         return;
     }
     dump(out, ctx);
+    /* fclose flushes; with SO_SNDTIMEO a blocked reader fails instead of
+     * hanging the server indefinitely. */
     fclose(out);
 }
 

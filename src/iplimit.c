@@ -106,6 +106,18 @@ void iplimit_started(const char *key, pid_t pid, time_t now) {
     table[i].active--;                               /* cannot happen with max-clients <= PID_SLOTS */
 }
 
+int iplimit_rollback(pid_t pid, time_t now) {
+    for (int s = 0; s < PID_SLOTS; s++) {
+        if (pids[s].pid != pid) continue;
+        struct entry *e = &table[pids[s].idx];
+        pids[s].pid = 0;
+        if (e->active > 0) e->active--;
+        e->last_seen = now;
+        return e->active;
+    }
+    return 0;
+}
+
 int iplimit_finished(pid_t pid, int auth_failed, time_t now, char key_out[IPLIMIT_KEY_LEN]) {
     for (int s = 0; s < PID_SLOTS; s++) {
         if (pids[s].pid != pid) continue;

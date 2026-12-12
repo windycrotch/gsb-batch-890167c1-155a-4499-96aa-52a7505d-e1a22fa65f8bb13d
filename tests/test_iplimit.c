@@ -101,3 +101,37 @@ void test_iplimit_eviction_keeps_blocks(void) {
         ASSERT(iplimit_tracked() <= 8192, "table stays bounded");
     } TEST_END;
 }
+
+void test_iplimit_rollback_frees_slot(void) {
+    TEST_BEGIN("iplimit: rollback of a handler that never ran frees its slot") {
+        iplimit_configure(1, 0, 600, 600);
+        time_t t = 7000;
+        iplimit_started("10.1.1.1", 601, t);
+        ASSERT_EQ(iplimit_admit("10.1.1.1", t, NULL), IPLIMIT_TOO_MANY, "cap reached");
+        /* fork failed after iplimit_started: roll back the reservation */
+        ASSERT_EQ(iplimit_rollback(601, t), 0, "no active handlers remain for the address");
+        ASSERT_EQ(iplimit_admit("10.1.1.1", t, NULL), IPLIMIT_OK, "slot is usable again");
+        /* rolling back an unknown pid is a harmless no-op */
+        ASSERT_EQ(iplimit_rollback(999999, t), 0, "unknown pid rollback is safe");
+        /* rollback must not be mistaken for an authentication failure */
+        iplimit_started("10.1.1.2", 602, t);
+        iplimit_rollback(602, t);
+        ASSERT_EQ(iplimit_admit("10.1.1.2", t, NULL), IPLIMIT_OK, "rollback never blocks the address");
+    } TEST_END;
+}
+
+void test_iplimit_finished_matches_rollback_accounting(void) {
+    TEST_BEGIN("iplimit: normal/error/auth exits all release the per-IP slot") {
+        iplimit_configure(2, 0, 600, 600);
+        time_t t = 8000;
+        iplimit_started("172.16.0.1", 701, t);
+        iplimit_started("172.16.0.1", 702, t);
+        ASSERT_EQ(iplimit_admit("172.16.0.1", t, NULL), IPLIMIT_TOO_MANY, "both slots held");
+        iplimit_finished(701, 0, t, NULL);                 /* normal exit */
+        ASSERT_EQ(iplimit_admit("172.16.0.1", t, NULL), IPLIMIT_OK, "normal exit frees a slot");
+        iplimit_started("172.16.0.1", 703, t);
+        iplimit_finished(702, 0, t, NULL);                 /* error exit (non-auth) */
+        iplimit_finished(703, 0, t, NULL);
+        ASSERT_EQ(iplimit_admit("172.16.0.1", t, NULL), IPLIMIT_OK, "all exits reclaim slots");
+    } TEST_END;
+}

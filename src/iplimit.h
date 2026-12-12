@@ -37,6 +37,13 @@ int iplimit_admit(const char *key, time_t now, int *retry_after);
 
 /* A handler process for `key` was started / has finished. */
 void iplimit_started(const char *key, pid_t pid, time_t now);
+
+/* Release a per-address slot reserved by iplimit_started() without recording
+ * an authentication failure (the normal/error/auth exit bookkeeping lives in
+ * iplimit_finished()). Use it when a reservation must be undone even though no
+ * handler process will run to completion. Returns the key's remaining active
+ * count; an unknown pid is a harmless no-op. */
+int iplimit_rollback(pid_t pid, time_t now);
 /* Returns the key's failure count after this event (0 if auth_failed == 0).
  * key_out (may be NULL) receives the address the pid belonged to. */
 int iplimit_finished(pid_t pid, int auth_failed, time_t now, char key_out[IPLIMIT_KEY_LEN]);

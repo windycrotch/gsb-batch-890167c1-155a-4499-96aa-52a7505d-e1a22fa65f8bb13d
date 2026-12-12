@@ -533,6 +533,11 @@ int run_vpn_hub(int listen_fd, const char *password) {
                 if (pid > 0) {
                     g_active_children++;
                     if (have_key) iplimit_started(ipkey, pid, time(NULL));
+                    /* Track while SIGCHLD stays blocked so a handler that exits
+                     * immediately is never reaped before its registry entry and
+                     * hub slot exist (otherwise --status over-counts and the
+                     * slot leaks). */
+                    children_track(pid, have_key ? ipkey : NULL);
                 }
                 sigprocmask(SIG_SETMASK, &prev, NULL);
                 if (pid == 0) {
@@ -561,7 +566,6 @@ int run_vpn_hub(int listen_fd, const char *password) {
                     memset(&cl[k], 0, sizeof(cl[k]));
                     cl[k].fd = sv[0];
                     cl[k].pid = pid;
-                    children_track(pid, have_key ? ipkey : NULL);
                 }
             }
         }

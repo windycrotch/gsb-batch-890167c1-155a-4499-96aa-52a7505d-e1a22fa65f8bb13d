@@ -48,9 +48,16 @@ static void sigchld_handler(int sig) {
     int status;
     while ((pid = waitpid(-1, &status, WNOHANG)) > 0) {
         if (g_active_children > 0) g_active_children--;
-        s_exit_pid[s_exit_head % EXIT_RING] = pid;
-        s_exit_status[s_exit_head % EXIT_RING] = status;
+        /* If the ring is full the oldest entry is overwritten; the accept
+         * loop's ring is sized for the hard maximum (4096 handlers), so this
+         * only happens under extreme churn. Keep head/tail consistent rather
+         * than letting the consumer block on a never-again-matching index. */
+        int slot = s_exit_head % EXIT_RING;
+        s_exit_pid[slot] = pid;
+        s_exit_status[slot] = status;
         s_exit_head++;
+        if (s_exit_head - s_exit_tail > EXIT_RING)
+            s_exit_tail = s_exit_head - EXIT_RING;
     }
     errno = saved_errno;
 }
@@ -86,6 +93,15 @@ int accept_admitted(int listen_fd, char ipkey[IPLIMIT_KEY_LEN], int *have_key) {
     struct sockaddr_storage peer;
     socklen_t peer_len = sizeof(peer);
     int client_fd = net_accept_peer(listen_fd, &peer, &peer_len);
+    if (client_fd < 0) {
+        /* A transient accept error (EMFILE/ENFILE, ECONNABORTED, EINTR already
+         * handled by SA_RESTART) must not take the whole server down: the
+         * listener stays open and the loop retries on the next connection. */
+        if (errno != EAGAIN && errno != EWOULDBLOCK && errno != ECONNABORTED &&
+            errno != EMFILE && errno != ENFILE && errno != ENOBUFS && errno != ENOMEM)
+            log_msg(0, "accept failed: %s", strerror(errno));
+        return -1;
+    }
     *have_key = iplimit_key((struct sockaddr *)&peer, peer_len, ipkey) == 0;
 
     sigset_t chld, prev;
@@ -219,17 +235,27 @@ static void fmt_age(char *out, size_t len, long secs) {
 
 void children_status(FILE *out, void *ctx) {
     (void)ctx;
+    /* The reported online count must equal the live handler processes. Reap
+     * first so a handler that exited in the current poll iteration (normal,
+     * error or auth-failure exit) is already gone from the registry. Block
+     * SIGCHLD around the snapshot so the two cannot diverge mid-write. */
+    sigset_t chld, prev;
+    sigemptyset(&chld);
+    sigaddset(&chld, SIGCHLD);
+    sigprocmask(SIG_BLOCK, &chld, &prev);
+    reap_handler_exits();
     char age[32];
     time_t now = time(NULL);
     children_reports_read();
     fmt_age(age, sizeof(age), (long)(now - s_started));
     fprintf(out, "ClawSec %s, pid %d, up %s, %d of %d sessions\n", CLAWSEC_VERSION,
             (int)getpid(), age, s_ninfo, g_opt.max_clients);
-    if (!s_ninfo) return;
+    if (!s_ninfo) { sigprocmask(SIG_SETMASK, &prev, NULL); return; }
     fprintf(out, "%-8s %-40s %-16s %s\n", "PID", "PEER", "USER", "AGE");
     for (int i = 0; i < s_ninfo; i++) {
         fmt_age(age, sizeof(age), (long)(now - s_info[i].since));
         fprintf(out, "%-8d %-40s %-16s %s\n", (int)s_info[i].pid, s_info[i].peer,
                 s_info[i].user[0] ? s_info[i].user : "-", age);
     }
+    sigprocmask(SIG_SETMASK, &prev, NULL);
 }
