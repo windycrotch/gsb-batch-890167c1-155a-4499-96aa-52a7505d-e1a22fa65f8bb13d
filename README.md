@@ -110,6 +110,21 @@ Encoding... 34.68% 3.37x @ 80.77 fps
 ## WebSocket Demo
 See [demo](demo/) for a websocket client example.
 
+## Sessions and cancellation
+Each websocket connection submits jobs under a session. Progress and terminal
+states are sent only to that session, so two open pages never see or affect
+each other's work. A page that reconnects with its session id gets the state
+of everything it submitted, including a job that kept running while it was
+away. See the [demo README](demo/README.md#sessions) for the message format.
+
+Jobs run one at a time in submission order, with up to 100 waiting. When a
+session's last connection closes, its queued jobs are dropped; a running job
+finishes and keeps its result for the reconnect.
+
+`ffmpegd` exits cleanly on `SIGINT`/`SIGTERM`: it stops taking jobs, finishes
+the one in progress (stopping it if it takes longer than a few seconds) and
+removes its temporary files.
+
 ## Develop
 Requires Go 1.26 or newer and `ffmpeg`/`ffprobe` on your `$PATH`.
 ```

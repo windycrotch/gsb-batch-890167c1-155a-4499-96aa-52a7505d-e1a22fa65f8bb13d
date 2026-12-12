@@ -8,6 +8,10 @@
           margin: 5px 0;
           width: 400px;
       }
+      #jobs div {
+          font-family: monospace;
+          margin: 2px 0;
+      }
   </style>
   <body>
     <h1>WebSocket Test Client</h1>
@@ -22,7 +26,11 @@
         <label for="payload">Payload</label>
         <textarea id="payload" rows="6"></textarea>
         <button id="submit">Submit</button>
+        <button id="cancel">Cancel my jobs</button>
     </div>
+
+    <h4>Jobs</h4>
+    <div id="jobs"></div>
 
     <h4>Log</h4>
     <div id="log"></div>
@@ -30,6 +38,10 @@
     <script language="javascript" type="text/javascript">
         var wsUri = "ws://localhost:8080/ws";
         var log;
+        var jobs = {};
+        // Per-tab, so two open pages do not share (and affect) one session.
+        var session = sessionStorage.getItem("ffmpegd-session") || "";
+
         var payload = {
             "format": {
                 "container": "mp4",
@@ -80,12 +92,16 @@
         function init() {
             document.getElementById("payload").textContent = JSON.stringify(payload, null, 2);
             document.getElementById("submit").addEventListener('click', onSubmit);
+            document.getElementById("cancel").addEventListener('click', onCancel);
             log = document.getElementById("log");
             startWebSocket();
         }
 
+        // A reloaded page rejoins its session, so it keeps receiving the
+        // progress of the job it submitted and can read how it ended.
         function startWebSocket() {
-            websocket = new WebSocket(wsUri);
+            var uri = wsUri + (session ? "?session=" + encodeURIComponent(session) : "");
+            websocket = new WebSocket(uri);
             websocket.onopen = function(evt) { onOpen(evt) };
             websocket.onclose = function(evt) { onClose(evt) };
             websocket.onmessage = function(evt) { onMessage(evt) };
@@ -101,7 +117,40 @@
         }
 
         function onMessage(evt) {
+            var msg = JSON.parse(evt.data);
+            if (msg.type === "hello") {
+                session = msg.session;
+                sessionStorage.setItem("ffmpegd-session", session);
+                (msg.jobs || []).forEach(renderJob);
+                return;
+            }
+            if (msg.type === "cancel-result") {
+                writeToScreen('<span style="color: purple;">CANCEL: ' + evt.data + '</span>');
+                return;
+            }
+            if (msg.id) {
+                renderJob(msg);
+            }
             writeToScreen('<span style="color: blue;">RESPONSE: ' + evt.data + '</span>');
+        }
+
+        function renderJob(job) {
+            jobs[job.id] = job;
+            var el = document.getElementById("job-" + job.id);
+            if (!el) {
+                el = document.createElement("div");
+                el.id = "job-" + job.id;
+                document.getElementById("jobs").appendChild(el);
+            }
+            var text = job.id.slice(0, 8) + " " + job.state;
+            if (job.state === "queued") {
+                text += " #" + job.position;
+            } else if (job.state === "running") {
+                text += " " + job.percent.toFixed(2) + "% " + job.speed;
+            } else if (job.err) {
+                text += " " + job.err;
+            }
+            el.textContent = text;
         }
 
         function onError(evt) {
@@ -113,6 +162,10 @@
             var output = document.getElementById("output").value;
             var payload = document.getElementById("payload").value;
             sendPayload(input, output, payload);
+        }
+
+        function onCancel() {
+            websocket.send(JSON.stringify({ type: 'cancel' }));
         }
 
         function sendPayload(input, output, payload) {

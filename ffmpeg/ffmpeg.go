@@ -123,6 +123,13 @@ func (f *FFmpeg) Progress() Progress {
 	return f.progress
 }
 
+// Cancelled reports whether Cancel has been called.
+func (f *FFmpeg) Cancelled() bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.cancelled
+}
+
 // Version gets the ffmpeg version.
 func (f *FFmpeg) Version() (string, error) {
 	out, err := exec.Command(ffmpegCmd, "-version").Output()
