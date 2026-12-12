@@ -266,8 +266,14 @@ func watchSignalFiles(srv *server.Server, eng *engine.Engine, relayClient *engin
 				cancel()
 			}
 
-			// 3. Signal main goroutine to return (triggers remaining defers)
-			close(stopCh)
+			// 3. Signal main goroutine to return (triggers remaining defers).
+			// Guarded: the OS-signal path may have closed stopCh already, and
+			// a double close panics.
+			select {
+			case <-stopCh: // already closed
+			default:
+				close(stopCh)
+			}
 			return
 		}
 	}

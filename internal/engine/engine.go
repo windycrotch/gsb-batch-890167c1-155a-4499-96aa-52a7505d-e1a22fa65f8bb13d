@@ -140,7 +140,9 @@ func (e *Engine) ExecStore() *execstore.Store {
 
 // WaitForAsync blocks until all background async tasks finish or the timeout
 // elapses, whichever comes first. Used by graceful shutdown so in-flight
-// tasks get a grace period before the process exits.
+// tasks get a grace period before the process exits. Tasks still running
+// when the window closes will never report an outcome, so their execution
+// records are finalized as failed here — nothing may stay "running" forever.
 func (e *Engine) WaitForAsync(timeout time.Duration) {
 	done := make(chan struct{})
 	go func() {
@@ -153,6 +155,9 @@ func (e *Engine) WaitForAsync(timeout time.Duration) {
 	case <-done:
 	case <-timer.C:
 		e.logger.Warn("Shutdown: async tasks still running after %v, forcing exit", timeout)
+		if n := e.execStore.FailRunning("process shut down before the task finished"); n > 0 {
+			e.logger.Warn("Shutdown: marked %d unfinished execution record(s) as failed", n)
+		}
 	}
 }
 
@@ -324,21 +329,23 @@ func (e *Engine) processConfig(cfg *config.RuleConfig, req *RequestData) []Respo
 
 		// Step 3: Atomically check execution policy and mark the task running.
 		// Check-and-set happens under a single lock so concurrent requests
-		// cannot both pass the policy check.
+		// cannot both pass the policy check. release undoes the acquisition
+		// (including the lastRun stamp) if the request is rejected afterwards.
 		taskKey := cfg.Name + "/" + rule.Name
 		policy := e.resolvePolicy(cfg.Execution, rule.Execution)
 
-		if blocked := e.tryAcquire(taskKey, policy); blocked != nil {
+		blocked, release := e.tryAcquire(taskKey, policy)
+		if blocked != nil {
 			blocked.Config = cfg.Name
 			blocked.Rule = rule.Name
-			log.Info("Task '%s' blocked: %s", taskKey, blocked.Message)
+			logger.InfoAsync(log, "Task '%s' blocked: %s", taskKey, blocked.Message)
 			return []Response{*blocked}
 		}
 
 		// Step 4: Execute actions (synchronously, or dispatch to background
 		// when the config opts into async mode)
 		if cfg.Async {
-			return e.dispatchAsync(cfg, rule, taskKey, req, log)
+			return e.dispatchAsync(cfg, rule, taskKey, req, log, release)
 		}
 		log.Info("Rule '%s' matched, executing %d actions", taskKey, len(rule.Actions))
 		actionCount, failed := e.executeActions(taskKey, rule.Actions, req, log)
@@ -375,20 +382,32 @@ func (e *Engine) processConfig(cfg *config.RuleConfig, req *RequestData) []Respo
 
 // dispatchAsync accepts a matched rule for background execution and returns
 // 202 immediately. The policy check has already passed via tryAcquire, so the
-// task stays marked running until the background goroutine finishes.
-func (e *Engine) dispatchAsync(cfg *config.RuleConfig, rule config.Rule, taskKey string, req *RequestData, log logger.LogWriter) []Response {
-	// Backpressure: reject synchronously when the async task limit is reached
+// task stays marked running until the background goroutine finishes. release
+// is tryAcquire's rollback: if the async queue is full, the rejection must
+// not consume the rule's availability (running flag, cooldown window).
+func (e *Engine) dispatchAsync(cfg *config.RuleConfig, rule config.Rule, taskKey string, req *RequestData, log logger.LogWriter, release func()) []Response {
+	// Backpressure: reject synchronously when the async task limit is reached.
+	// The rejection is retryable (429) and leaves no trace: release restores
+	// the rule's pre-acquire state so it can accept again the moment capacity
+	// frees up — a rejected request must not trip the block/cooldown policy.
 	select {
 	case e.asyncSem <- struct{}{}:
 	default:
-		e.markDone(taskKey)
-		log.Warn("Async task limit reached, rejecting request for task '%s'", taskKey)
+		release()
+		logger.WarnAsync(log, "Async task limit reached, rejecting request for task '%s'", taskKey)
 		return []Response{{
 			Code:    429,
 			Message: "Async task limit reached, please try again later",
 			Config:  cfg.Name,
 			Rule:    rule.Name,
 		}}
+	}
+
+	// Every accepted request gets its own queryable record, keyed by a unique
+	// request ID. The ID normally comes from ParseRequest (or the relay), but
+	// never trust it to be present — a missing ID would make records alias.
+	if req.RequestID == "" {
+		req.RequestID = generateRequestID()
 	}
 
 	e.execStore.Add(execstore.Record{
@@ -399,7 +418,7 @@ func (e *Engine) dispatchAsync(cfg *config.RuleConfig, rule config.Rule, taskKey
 		StartedAt: time.Now(),
 	})
 
-	log.Info("Rule '%s' matched (async), request %s accepted", taskKey, req.RequestID)
+	logger.InfoAsync(log, "Rule '%s' matched (async), request %s accepted", taskKey, req.RequestID)
 
 	e.asyncWG.Add(1)
 	go func() {
@@ -408,21 +427,21 @@ func (e *Engine) dispatchAsync(cfg *config.RuleConfig, rule config.Rule, taskKey
 		defer e.markDone(taskKey)
 		defer func() {
 			if r := recover(); r != nil {
-				log.Error("[async] Task '%s' panicked: %v", taskKey, r)
+				logger.ErrorAsync(log, "[async] Task '%s' panicked: %v", taskKey, r)
 				e.execStore.Complete(req.RequestID, execstore.StatusFailed, -1, fmt.Sprintf("panic: %v", r))
 			}
 		}()
 
 		completed, failed := e.executeActions(taskKey, rule.Actions, req, log)
 		if failed == nil {
-			log.Info("[async] Task '%s' completed (%d actions, request %s)", taskKey, completed, req.RequestID)
+			logger.InfoAsync(log, "[async] Task '%s' completed (%d actions, request %s)", taskKey, completed, req.RequestID)
 			e.execStore.Complete(req.RequestID, execstore.StatusSucceeded, 0, "")
 		} else {
 			errMsg := ""
 			if failed.Error != nil {
 				errMsg = failed.Error.Error()
 			}
-			log.Error("[async] Task '%s' failed (request %s, exit=%d): %s", taskKey, req.RequestID, failed.ExitCode, errMsg)
+			logger.ErrorAsync(log, "[async] Task '%s' failed (request %s, exit=%d): %s", taskKey, req.RequestID, failed.ExitCode, errMsg)
 			e.execStore.Complete(req.RequestID, execstore.StatusFailed, failed.ExitCode, errMsg)
 		}
 	}()
@@ -687,10 +706,16 @@ func (e *Engine) resolvePolicy(fileLevel, ruleLevel *config.ExecutionConfig) con
 }
 
 // tryAcquire atomically checks the execution policy and, when allowed,
-// marks the task as running. Returns nil if execution may proceed, or a
-// Response describing why the task is blocked. Holding a single lock across
-// check-and-set prevents concurrent requests from racing past the policy.
-func (e *Engine) tryAcquire(taskKey string, policy config.ExecutionConfig) *Response {
+// marks the task as running. Holding a single lock across check-and-set
+// prevents concurrent requests from racing past the policy.
+//
+// On success it returns nil plus a release function that fully undoes the
+// acquisition — clearing the running flag AND restoring the previous
+// lastRun stamp. Use release when the request is rejected after acquiring
+// (e.g. async capacity exhausted) so the rejection leaves the rule's
+// availability untouched; use markDone for normal completion, which keeps
+// lastRun so the cooldown policy measures from the last real start.
+func (e *Engine) tryAcquire(taskKey string, policy config.ExecutionConfig) (*Response, func()) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
@@ -702,7 +727,7 @@ func (e *Engine) tryAcquire(taskKey string, policy config.ExecutionConfig) *Resp
 			return &Response{
 				Code:    409,
 				Message: fmt.Sprintf("Task '%s' is running, please try again later", taskKey),
-			}
+			}, nil
 		}
 	case "cooldown":
 		// Block when the last start is within the cooldown window, whether
@@ -714,14 +739,25 @@ func (e *Engine) tryAcquire(taskKey string, policy config.ExecutionConfig) *Resp
 				return &Response{
 					Code:    429,
 					Message: fmt.Sprintf("Task '%s' is in cooldown, retry in %d seconds", taskKey, int(remaining.Seconds())+1),
-				}
+				}, nil
 			}
 		}
 	}
 
+	prevLastRun, hadLastRun := e.lastRun[taskKey]
 	e.running[taskKey] = true
 	e.lastRun[taskKey] = time.Now()
-	return nil
+
+	return nil, func() {
+		e.mu.Lock()
+		defer e.mu.Unlock()
+		e.running[taskKey] = false
+		if hadLastRun {
+			e.lastRun[taskKey] = prevLastRun
+		} else {
+			delete(e.lastRun, taskKey)
+		}
+	}
 }
 
 // markDone marks a task as no longer running.

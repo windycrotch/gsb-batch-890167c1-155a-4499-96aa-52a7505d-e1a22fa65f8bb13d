@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -50,6 +51,17 @@ func ParseLevel(s string) Level {
 	}
 }
 
+// asyncQueueSize bounds the background writer's backlog. Full means the disk
+// can't keep up; excess lines are dropped (and counted) rather than blocking
+// request handling on file I/O.
+const asyncQueueSize = 4096
+
+// queuedLine is a formatted log line waiting for the background writer.
+type queuedLine struct {
+	level Level
+	line  string
+}
+
 // Logger provides structured file-based logging with daily rotation or single-file mode.
 type Logger struct {
 	mu            sync.Mutex
@@ -58,10 +70,18 @@ type Logger struct {
 	logDir        string
 	retentionDays int
 	maxSizeMB     int64 // bytes, 0 = unlimited (only for single mode)
-	minLevel      Level
+	minLevel      atomic.Int32
 	currentDate   string
 	file          *os.File
 	console       bool // also print to stdout/stderr
+	// Background writer for the Async variants: request hot paths enqueue
+	// formatted lines instead of blocking on file I/O. quit is closed by
+	// Close; the writer drains the queue before signalling writerDone.
+	queue      chan queuedLine
+	quit       chan struct{}
+	writerDone chan struct{}
+	closeOnce  sync.Once
+	dropped    atomic.Uint64 // lines dropped because the queue was full
 }
 
 // Options holds configuration for creating a new Logger.
@@ -93,9 +113,13 @@ func New(opts Options) *Logger {
 		logDir:        opts.Path,
 		retentionDays: opts.RetentionDays,
 		maxSizeMB:     int64(opts.MaxSizeMB) * 1024 * 1024,
-		minLevel:      opts.MinLevel,
 		console:       opts.Console,
+		queue:         make(chan queuedLine, asyncQueueSize),
+		quit:          make(chan struct{}),
+		writerDone:    make(chan struct{}),
 	}
+	l.minLevel.Store(int32(opts.MinLevel))
+	go l.writerLoop()
 
 	// Ensure log directory exists
 	_ = os.MkdirAll(opts.Path, 0755)
@@ -128,9 +152,7 @@ func NewRuleLogger(logPath string, mode string, retentionDays int, maxSizeMB int
 
 // SetLevel sets the minimum log level.
 func (l *Logger) SetLevel(level Level) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	l.minLevel = level
+	l.minLevel.Store(int32(level))
 }
 
 // SetConsole enables or disables console output.
@@ -165,12 +187,16 @@ func (l *Logger) log(level Level, format string, args ...interface{}) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
-	if level < l.minLevel {
+	if int32(level) < l.minLevel.Load() {
 		return
 	}
 
+	l.writeLineLocked(level, fmt.Sprintf(format, args...))
+}
+
+// writeLineLocked formats and writes one entry. Caller must hold l.mu.
+func (l *Logger) writeLineLocked(level Level, msg string) {
 	now := time.Now()
-	msg := fmt.Sprintf(format, args...)
 	line := fmt.Sprintf("[%s] [%s] %s\n", now.Format("2006-01-02 15:04:05"), level.String(), msg)
 
 	// Console output
@@ -188,6 +214,85 @@ func (l *Logger) log(level Level, format string, args ...interface{}) {
 	if l.file != nil {
 		_, _ = l.file.WriteString(line)
 	}
+}
+
+// --- Asynchronous logging (request hot paths) ---
+//
+// The Async variants queue the entry for a background writer instead of
+// doing file I/O on the caller's goroutine. Webhook accept paths (202/429
+// responses) must stay within a tight latency budget even when many
+// requests arrive concurrently; serialized disk writes on a loaded machine
+// would otherwise dominate the response time. Ordering is preserved (single
+// writer goroutine), Close drains the queue, and if the queue is full the
+// entry is dropped (counted in Dropped) rather than blocking the request.
+
+// DebugAsync queues a DEBUG entry for asynchronous writing.
+func (l *Logger) DebugAsync(format string, args ...interface{}) {
+	l.logAsync(LevelDebug, format, args...)
+}
+
+// InfoAsync queues an INFO entry for asynchronous writing.
+func (l *Logger) InfoAsync(format string, args ...interface{}) {
+	l.logAsync(LevelInfo, format, args...)
+}
+
+// WarnAsync queues a WARN entry for asynchronous writing.
+func (l *Logger) WarnAsync(format string, args ...interface{}) {
+	l.logAsync(LevelWarn, format, args...)
+}
+
+// ErrorAsync queues an ERROR entry for asynchronous writing.
+func (l *Logger) ErrorAsync(format string, args ...interface{}) {
+	l.logAsync(LevelError, format, args...)
+}
+
+func (l *Logger) logAsync(level Level, format string, args ...interface{}) {
+	if int32(level) < l.minLevel.Load() {
+		return
+	}
+	entry := queuedLine{level: level, line: fmt.Sprintf(format, args...)}
+	select {
+	case <-l.quit:
+		// Logger is closing/closed: drop silently instead of risking a
+		// send-after-close panic or writing to a closed file.
+	case l.queue <- entry:
+	default:
+		l.dropped.Add(1)
+	}
+}
+
+// Dropped returns how many async entries were discarded because the queue
+// was full. Exposed for tests and diagnostics.
+func (l *Logger) Dropped() uint64 {
+	return l.dropped.Load()
+}
+
+// writerLoop is the single background writer for async entries. On quit it
+// drains everything still queued before returning, so Close never loses
+// accepted entries.
+func (l *Logger) writerLoop() {
+	defer close(l.writerDone)
+	for {
+		select {
+		case entry := <-l.queue:
+			l.writeQueued(entry)
+		case <-l.quit:
+			for {
+				select {
+				case entry := <-l.queue:
+					l.writeQueued(entry)
+				default:
+					return
+				}
+			}
+		}
+	}
+}
+
+func (l *Logger) writeQueued(entry queuedLine) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.writeLineLocked(entry.level, entry.line)
 }
 
 // ensureFile opens or rotates the log file as needed.
@@ -308,8 +413,13 @@ func (l *Logger) Cleanup() {
 	}
 }
 
-// Close closes the current log file.
+// Close stops the background writer (draining queued entries) and closes
+// the current log file. Safe to call multiple times.
 func (l *Logger) Close() {
+	l.closeOnce.Do(func() {
+		close(l.quit)
+		<-l.writerDone
+	})
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.file != nil {

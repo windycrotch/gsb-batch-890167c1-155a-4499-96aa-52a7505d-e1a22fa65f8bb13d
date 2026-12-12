@@ -170,7 +170,7 @@ func (s *Server) handleWebhook(w http.ResponseWriter, r *http.Request) {
 		target = strings.TrimSuffix(target, "/") // remove trailing slash
 	}
 
-	s.logger.Info("Webhook request from %s (target: %s)", r.RemoteAddr, targetOrAll(target))
+	s.logger.InfoAsync("Webhook request from %s (target: %s)", r.RemoteAddr, targetOrAll(target))
 
 	// Apply request body size limit (with a hard cap even when "unlimited")
 	limitMB := maxBodyHardLimitMB
@@ -228,9 +228,9 @@ func (s *Server) handleWebhook(w http.ResponseWriter, r *http.Request) {
 		responses = s.engine.Process(reqData) // first match wins
 	}
 
-	// Log results
+	// Log results (async: keep the response path free of file I/O)
 	for _, resp := range responses {
-		s.logger.Info("Response [%d] config=%s rule=%s: %s", resp.Code, resp.Config, resp.Rule, resp.Message)
+		s.logger.InfoAsync("Response [%d] config=%s rule=%s: %s", resp.Code, resp.Config, resp.Rule, resp.Message)
 	}
 
 	// Determine overall HTTP status: error codes (>= 400) take precedence;
@@ -376,12 +376,29 @@ func isLoopbackAddr(remoteAddr string) bool {
 }
 
 // handleExecutions lists recent async execution records, newest first.
+// ?request_id=<id> returns the single record for an accepted request (the ID
+// handed out in the 202 response); ?limit=<n> caps the list size.
 // No authentication: consistent with /health and /api/relay/status.
 func (s *Server) handleExecutions(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		writeJSON(w, http.StatusMethodNotAllowed, engine.Response{
 			Code:    405,
 			Message: "Method not allowed",
+		})
+		return
+	}
+
+	if id := r.URL.Query().Get("request_id"); id != "" {
+		rec, ok := s.engine.ExecStore().Get(id)
+		if !ok {
+			writeJSON(w, http.StatusNotFound, engine.Response{
+				Code:    404,
+				Message: fmt.Sprintf("Execution '%s' not found", id),
+			})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]interface{}{
+			"execution": rec,
 		})
 		return
 	}
