@@ -41,6 +41,7 @@ type Channel struct {
 	subs       Subs
 	maxPackets uint
 	closed     chan struct{}
+	isClosed   bool
 
 	// statistics
 	clients atomic.Value
@@ -57,8 +58,10 @@ type Stats struct {
 	created time.Time
 }
 
-// Remove single subscriber
-func (subs Subs) Remove(sub chan *Buffer) Subs {
+// Remove single subscriber. The returned bool reports whether the
+// subscriber was actually removed; it is false if the subscriber had
+// already been removed (e.g. dropped on overflow or torn down).
+func (subs Subs) Remove(sub chan *Buffer) (Subs, bool) {
 	idx := -1
 	for i := range subs {
 		if subs[i].ch == sub {
@@ -69,7 +72,7 @@ func (subs Subs) Remove(sub chan *Buffer) Subs {
 
 	// subscriber was already removed
 	if idx < 0 {
-		return subs
+		return subs, false
 	}
 
 	for {
@@ -80,7 +83,7 @@ func (subs Subs) Remove(sub chan *Buffer) Subs {
 			}
 		default:
 			close(sub)
-			return slices.Delete(subs, idx, idx+1)
+			return slices.Delete(subs, idx, idx+1), true
 		}
 	}
 }
@@ -97,7 +100,7 @@ func NewChannel(name string, maxPackets uint) *Channel {
 	}
 	ch.clients.Store(0)
 	ch.createdTimestamp = channelCreatedTimestamp.WithLabelValues(name)
-	ch.createdTimestamp.Set(float64(ch.created.UnixNano()) / 1000000.0)
+	ch.createdTimestamp.Set(float64(ch.created.UnixNano()) / 1e9)
 	return ch
 }
 
@@ -109,6 +112,14 @@ func (ch *Channel) Sub() (*Subscriber, UnsubscribeFunc) {
 		ch:         make(chan *Buffer, ch.maxPackets),
 		chanClosed: ch.closed,
 	}
+
+	// Channel already closed, return an already-closed subscriber
+	// without touching statistics or metrics.
+	if ch.isClosed {
+		close(sub.ch)
+		return sub, func() {}
+	}
+
 	ch.subs = append(ch.subs, sub)
 	ch.clients.Store(len(ch.subs))
 	ch.activeClients.Inc()
@@ -122,7 +133,13 @@ func (ch *Channel) Sub() (*Subscriber, UnsubscribeFunc) {
 			return
 		}
 
-		ch.subs = ch.subs.Remove(sub.ch)
+		var removed bool
+		ch.subs, removed = ch.subs.Remove(sub.ch)
+		if !removed {
+			// Subscriber was already removed (e.g. dropped on
+			// overflow), don't decrement statistics twice.
+			return
+		}
 		ch.clients.Store(len(ch.subs))
 		ch.activeClients.Dec()
 	}
@@ -149,21 +166,29 @@ func (ch *Channel) Pub(b *Buffer) {
 		}
 	}
 	for _, sub := range toRemove {
-		ch.subs = ch.subs.Remove(sub.ch)
-		ch.activeClients.Dec()
+		var removed bool
+		ch.subs, removed = ch.subs.Remove(sub.ch)
+		if removed {
+			ch.activeClients.Dec()
+		}
 	}
 	ch.clients.Store(len(ch.subs))
 	b.Release()
 }
 
-// Close closes a channel
+// Close closes a channel. It is idempotent: closing an already closed
+// channel is a no-op.
 func (ch *Channel) Close() {
 	ch.mutex.Lock()
 	defer ch.mutex.Unlock()
+	if ch.isClosed {
+		return
+	}
+	ch.isClosed = true
 	close(ch.closed)
 	// Remove subscribers explicitly to return queued buffers to the pool.
 	for len(ch.subs) > 0 {
-		ch.subs = ch.subs.Remove(ch.subs[0].ch)
+		ch.subs, _ = ch.subs.Remove(ch.subs[0].ch)
 	}
 	ch.subs = nil
 	ch.clients.Store(0)

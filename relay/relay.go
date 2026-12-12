@@ -69,12 +69,17 @@ func (s *Relay) Publish(name string) (chan<- *Buffer, error) {
 		for {
 			buf, ok := <-ch
 
-			// Channel closed, Teardown pubsub
+			// Channel closed, teardown pubsub
 			if !ok {
-				// Need a lock on the map first to stop new subscribers
+				// Hold the relay mutex for the whole teardown so that
+				// no new subscribers or publishers can attach to the
+				// dying channel. The channel stays registered until
+				// teardown completed, rejecting same-name publishes
+				// with ErrStreamAlreadyExists; once this critical
+				// section is left, the name can be published again.
 				s.mutex.Lock()
-				delete(s.channels, name)
 				channel.Close()
+				delete(s.channels, name)
 				s.mutex.Unlock()
 				return
 			}
@@ -97,6 +102,15 @@ var (
 )
 
 func (s *Subscriber) Read() (*Buffer, error) {
+	// Prioritize the closed signal: once teardown has begun, no stale
+	// buffers from the old channel may be delivered and blocked readers
+	// must wake up immediately.
+	select {
+	case <-s.chanClosed:
+		return nil, errUpstreamClosed
+	default:
+	}
+
 	select {
 	case <-s.chanClosed:
 		return nil, errUpstreamClosed
