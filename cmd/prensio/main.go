@@ -1,8 +1,10 @@
 package main
 
 import (
-	"fmt"
+	"context"
 	"os"
+	"os/signal"
+	"syscall"
 
 	"github.com/siddontang/go-log/log"
 	"github.com/urfave/cli/v2"
@@ -10,7 +12,6 @@ import (
 )
 
 func main() {
-
 	app := &cli.App{
 		Name:        "prensio",
 		HelpName:    "prensio",
@@ -30,53 +31,40 @@ func main() {
 					},
 				},
 				Action: func(cCtx *cli.Context) error {
-					fmt.Println("conf:", cCtx.String("conf}"))
-					run(cCtx.String("conf"))
-					return cli.Exit("", 0)
+					return run(cCtx.String("conf"))
 				},
 			},
 		},
 	}
 
-	app.Run(os.Args)
+	if err := app.Run(os.Args); err != nil {
+		log.Errorf("%v", err)
+		os.Exit(1)
+	}
 }
 
-func run(cfgPath string) {
+func run(cfgPath string) error {
 	initLogger()
+	log.Infof("conf: %s", cfgPath)
 
 	pm, err := pipeline.NewPipelineManager(cfgPath)
 	if err != nil {
-		panic(err)
+		return err
 	}
 
-	pm.Start()
+	// SIGINT/SIGTERM trigger a graceful shutdown: stop pulling new changes,
+	// drain in-flight ones within the pipeline's grace budget, then close
+	// resources.
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
 
-	/*
-
-		//filepath.WalkDir(root string, fn WalkFunc)
-		conf, err := config.NewCDCConfig(cfgPath)
-		if err != nil {
-			panic(err)
-		}
-
-			myPipeline := pipeline.NewCDCPipeline("first-pipeline", &conf)
-			log.Infof("[%s] created.", "first-pipeline")
-
-			err = myPipeline.Init()
-			if err != nil {
-				panic(err)
-			}
-
-			ctx := context.Background()
-			myPipeline.Run(ctx)
-	*/
+	return pm.Start(ctx)
 }
 
 func initLogger() {
 	logLevel, ok := os.LookupEnv("LOG_LEVEL")
 	if !ok {
-		logLevel = "debug"
+		logLevel = "info"
 	}
-
 	log.SetLevelByName(logLevel)
 }

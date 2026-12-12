@@ -131,6 +131,64 @@ If js sandbox is not enough for your need, you can add custom helpers to fetch d
 - highly dynamic event distribution to different kafka clusters and topics
 
 
+## Delivery reliability and local acceptance
+
+The `read -> transform -> deliver -> commit position` chain is implemented by
+the framework-independent engine in [`pipeline/engine`](pipeline/engine).
+MySQL and Kafka are adapter implementations of the engine's `Source`,
+`Sink` and `StateStore` interfaces; the engine itself has no dependency on
+either service.
+
+Deterministic outcomes:
+
+- A position advances **only after** the change was delivered successfully, or
+  was dropped by the transformer (`ACTION_DROP`). Failed delivery, transform or
+  commit never advances the position; commit errors are returned, never
+  swallowed.
+- Restart resumes strictly after the last committed position. The window
+  between a successful delivery and its commit can replay a change (at-least-once,
+  duplicates allowed), but can never skip one.
+- Delivery/commit failures converge inside a bounded retry budget
+  (`engine.RetryPolicy`): transient outages recover and continue in order;
+  exhausted budgets put the pipeline into the observable terminal `Failed`
+  state (`Engine.Status()`) and stop pulling.
+- On `SIGINT`/`SIGTERM` the engine stops pulling first, drains changes already
+  read within the 5s `ShutdownGrace`, completes them or counts them in
+  `Status.Incomplete` without advancing the position, then closes all
+  resources.
+- Each pipeline owns its engine, source, sink and state store; pipelines share
+  nothing, so one pipeline's terminal failure cannot stop another from
+  advancing.
+- For MySQL, a transaction's GTID is committed only at the `XID` boundary
+  (row events carry no position; the source emits a payload-free commit marker),
+  so a crash mid-transaction replays the whole transaction.
+
+All six acceptance situations run locally with in-process doubles — no MySQL,
+Kafka, Docker or credentials:
+
+```console
+# The exact post-run acceptance probes:
+go test ./pipeline/... -run TestPipelineDelivery -count=1 -v
+go test ./pipeline/... -run TestPipelineFailureRecovery -count=1 -v
+go test ./pipeline/... -run TestPipelineLatencyBudget -count=3 -v
+
+# Every engine contract test plus the probes:
+make test-local
+
+# Standalone scenario report (add -perf for P95/P99 and memory budgets):
+make acceptance
+make acceptance-perf
+```
+
+The latency probe processes 2000 changes per round through a real JavaScript
+transform and asserts P95 <= 50ms, P99 <= 120ms and <= 20% P95 spread across
+three warm rounds; the memory probe asserts <= 64MB heap growth. The
+Docker/MySQL/Kafka integration suite remains available with
+`go test -tags integration ./pipeline/...` (requires the test environment from
+`docker-compose-testenv.yaml`). See
+[`docs/delivery-semantics.md`](docs/delivery-semantics.md) for the full
+semantics.
+
 ## How to Use
 [TBD]
 

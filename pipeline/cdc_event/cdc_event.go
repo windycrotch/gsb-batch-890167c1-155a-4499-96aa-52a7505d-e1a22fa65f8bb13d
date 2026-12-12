@@ -21,6 +21,23 @@ type CDCEvent struct {
 	After  []map[string]interface{} `json:"after"`
 	Meta   CDCEventMeta             `json:"meta"`
 	Kafka  KafkaMeta                `json:"kafka"`
+
+	// Position is the source-defined resume token for this change. It is not
+	// part of the downstream payload; the engine commits it only after the
+	// change has been delivered (or deliberately dropped). An empty Position
+	// means "do not commit after this change".
+	Position string `json:"-"`
+
+	// CommitOnly marks a change that carries no payload but advances the
+	// position at a safe boundary. The MySQL source emits one at the end of
+	// each transaction so a crash mid-transaction replays the whole
+	// transaction instead of skipping its tail.
+	CommitOnly bool `json:"-"`
+
+	// EnqueuedAt is set by the source at the moment the change enters the
+	// processing queue. It lets an observer measure end-to-end latency
+	// (enqueue -> delivered) rather than only the transform/write slice.
+	EnqueuedAt time.Time `json:"-"`
 }
 
 type CDCEventMeta struct {
@@ -35,18 +52,19 @@ type KafkaMeta struct {
 
 func NewCDCEvent(rawEvent *canal.RowsEvent, gtid *mysql.GTIDSet) CDCEvent {
 	cdcEvent := CDCEvent{
-		gtid,
-		rawEvent,
-		rawEvent.Table.Schema,
-		rawEvent.Table.Name,
-		rawEvent.Action,
-		nil,
-		nil,
-		CDCEventMeta{time.Now().UnixMicro(), "test-pipeline"},
-		KafkaMeta{
+		gtid:   gtid,
+		raw:    rawEvent,
+		Schema: rawEvent.Table.Schema,
+		Table:  rawEvent.Table.Name,
+		Action: rawEvent.Action,
+		Before: nil,
+		After:  nil,
+		Meta:   CDCEventMeta{time.Now().UnixMicro(), "test-pipeline"},
+		Kafka: KafkaMeta{
 			Topic: "",
 			Key:   "",
 		},
+		EnqueuedAt: time.Now(),
 	}
 
 	switch cdcEvent.Action {
@@ -61,6 +79,43 @@ func NewCDCEvent(rawEvent *canal.RowsEvent, gtid *mysql.GTIDSet) CDCEvent {
 	cdcEvent.setKafkaTopicKey()
 
 	return cdcEvent
+}
+
+// NewEvent builds a CDCEvent without a binlog row event. It exists so the
+// processing engine and its local acceptance suite can construct changes
+// without a MySQL/canal dependency. Production events are always built by
+// NewCDCEvent from a real canal row event.
+func NewEvent(
+	schema, table, action string,
+	before, after []map[string]interface{},
+	kafka KafkaMeta,
+	pipeline string,
+) CDCEvent {
+	if before == nil {
+		before = []map[string]interface{}{}
+	}
+	if after == nil {
+		after = []map[string]interface{}{}
+	}
+	if kafka.Topic == "" {
+		kafka.Topic = fmt.Sprintf("%s.%s", schema, table)
+	}
+	if kafka.Key == "" {
+		kafka.Key = kafka.Topic
+	}
+
+	return CDCEvent{
+		Schema: schema,
+		Table:  table,
+		Action: action,
+		Before: before,
+		After:  after,
+		Meta: CDCEventMeta{
+			Timestamp: time.Now().UnixMicro(),
+			Pipeline:  pipeline,
+		},
+		Kafka: kafka,
+	}
 }
 
 func (e *CDCEvent) setKafkaTopicKey() {
@@ -152,6 +207,13 @@ func (e *CDCEvent) ToJson() (string, error) {
 }
 
 func (e *CDCEvent) String() string {
+	if e.raw == nil {
+		return fmt.Sprintf(
+			"CDC Event:\n\tGTID=%s\n\tschema.table=%s.%s, action=%s",
+			e.GetGTID(), e.Schema, e.Table, e.Action,
+		)
+	}
+
 	cols := []string{}
 	for _, c := range e.raw.Table.Columns {
 		cols = append(cols, fmt.Sprintf("%s (%s)", c.Name, c.RawType))
@@ -166,6 +228,9 @@ func (e *CDCEvent) String() string {
 }
 
 func (e *CDCEvent) GetGTID() string {
+	if e.gtid == nil {
+		return e.Position
+	}
 	gtid := *e.gtid
 	return gtid.String()
 }

@@ -10,181 +10,139 @@ import (
 	"github.com/segmentio/kafka-go"
 	"github.com/siddontang/go-log/log"
 	"github.com/vnvo/prensio/config"
+	"github.com/vnvo/prensio/pipeline/engine"
 )
 
-type StateTracker struct {
-	State  *PipelineState
-	Config *config.StateTracking
-	conn   *kafka.Conn
+// KafkaStateStore persists the pipeline position in a single-partition Kafka
+// topic, one message per committed position.
+//
+// Correctness notes that the previous implementation got wrong:
+//   - Load seeks to the *last written offset* and reads exactly that message.
+//     Seeking to the end and reading would block forever waiting for a new
+//     message.
+//   - Commit returns errors instead of swallowing them. A silent commit failure
+//     is precisely how a position advances while its message is missing.
+//   - Commit uses RequireAll so the position survives a broker restart once it
+//     is reported as committed.
+type KafkaStateStore struct {
+	name  string
+	topic string
+	addr  string
+	conn  *kafka.Conn
 }
 
-type PipelineState struct {
-	Gtid      string `json:"gtid"`
+type pipelineState struct {
+	Position  string `json:"position"`
 	Name      string `json:"name"`
 	Timestamp int64  `json:"timestamp"`
 }
 
-func NewStateTracker(pname string, conf *config.CDCConfig) (*StateTracker, error) {
-	topic := fmt.Sprintf("prensio-%s-state", pname)
-	if strings.TrimSpace(conf.State.Topic) == "" {
-		conf.State.Topic = topic
+func NewKafkaStateStore(pipelineName string, conf *config.CDCConfig) (*KafkaStateStore, error) {
+	topic := strings.TrimSpace(conf.State.Topic)
+	if topic == "" {
+		topic = fmt.Sprintf("prensio-%s-state", pipelineName)
 	}
-
-	log.Infof("state tracker init ... topic=%s | conf.topic=%s", topic, conf.State.Topic)
-
-	st := StateTracker{
-		&PipelineState{
-			"", //"fa632d10-864b-11ed-843e-0242c0a86002:27",
-			pname,
-			time.Now().UnixMicro(),
-		},
-		&conf.State,
-		nil,
-	}
-
-	err := st.init()
-	if err != nil {
-		log.Errorf("[%s] state tracker init failed: %s", pname, err)
-		return nil, err
-	}
-
-	log.Infof("[%s] state tracker initialized. GTID=%s", pname, st.State.Gtid)
-	return &st, nil
-}
-
-func (st *StateTracker) init() error {
-	/*
-		- setup kafka client
-		- read the last state from state topic
-		- pass the last state along
-	*/
-	log.Infof(
-		"[%s] state tracker init ... topic=%s",
-		st.State.Name, st.Config.Topic)
-
-	var err error
-	st.conn, err = kafka.DialLeader(
-		context.Background(), "tcp", st.Config.KafkaAddr,
-		st.Config.Topic, 0)
-	if err != nil {
-		log.Fatal("failed to dial kafka:", err)
-
-	}
-
-	st.ensureTopicExists()
-	st.load()
-
-	return nil
-}
-
-func (st *StateTracker) load() error {
-	log.Debugf("[%s] loading last GTID", st.Config.Topic)
-	// get the most recent message
-	offset, whence := st.conn.Offset()
-	lastOffset, err := st.conn.ReadLastOffset()
-
-	log.Infof("state offset=%d, whence=%d", offset, whence)
-	log.Infof("state lastOffset=%d, err=%d", lastOffset, err)
-
-	if lastOffset > 0 { // there is something to load
-		if offset, err := st.conn.Seek(1, kafka.SeekEnd); err != nil {
-			log.Fatal("unable to read the latest state", err)
-		} else {
-			log.Infof("loading state at offset=%d", offset)
-
-			msg, err := st.conn.ReadMessage(10240)
-
-			if err != nil {
-				log.Fatal("unable to read the latest state", err)
-			}
-
-			log.Infof("last state = %v", msg)
-			err = json.Unmarshal(msg.Value, st.State)
-			if err != nil {
-				log.Fatalf(
-					"[%s] failed to restore state from latest kafka message: %v",
-					st.State.Name, nil)
-			}
-
+	addr := strings.TrimSpace(conf.State.KafkaAddr)
+	if addr == "" {
+		// Fall back to the first configured sink broker.
+		addrs := conf.KafkaSink.GetAddrList()
+		if len(addrs) == 0 {
+			return nil, fmt.Errorf("no kafka address configured for state tracking")
 		}
+		addr = addrs[0]
 	}
 
-	return nil
+	return &KafkaStateStore{name: pipelineName, topic: topic, addr: addr}, nil
 }
 
-func (st *StateTracker) save(gtid string) error {
-	if len(gtid) > 0 {
-		st.State.Gtid = gtid
-		st.State.Timestamp = time.Now().UnixMicro()
+// Load connects and reads the most recent committed position, if any.
+func (st *KafkaStateStore) Load(ctx context.Context) (engine.Position, error) {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+
+	conn, err := kafka.DialLeader(ctx, "tcp", st.addr, st.topic, 0)
+	if err != nil {
+		return "", fmt.Errorf("dial state topic %q: %w", st.topic, err)
+	}
+	st.conn = conn
+
+	last, err := conn.ReadLastOffset()
+	if err != nil {
+		return "", fmt.Errorf("read last offset of %q: %w", st.topic, err)
+	}
+	if last == 0 {
+		// Topic exists but is empty: a first run.
+		return "", nil
 	}
 
-	log.Debugf("[%s] saving GTID=%s", st.Config.Topic, st.State.Gtid)
-	stateJson, err := json.Marshal(st.State)
+	if _, err := conn.Seek(last-1, kafka.SeekAbsolute); err != nil {
+		return "", fmt.Errorf("seek state topic %q: %w", st.topic, err)
+	}
+	msg, err := conn.ReadMessage(10240)
+	if err != nil {
+		return "", fmt.Errorf("read last state from %q: %w", st.topic, err)
+	}
 
+	var ps pipelineState
+	if err := json.Unmarshal(msg.Value, &ps); err != nil {
+		return "", fmt.Errorf("decode last state from %q: %w", st.topic, err)
+	}
+	log.Infof("[%s] restored position %q from %s@%d", st.name, ps.Position, st.topic, last-1)
+	return ps.Position, nil
+}
+
+// Commit appends one state record. Errors are returned, never swallowed.
+func (st *KafkaStateStore) Commit(ctx context.Context, pos engine.Position) error {
+	if pos == "" {
+		return nil
+	}
+	if st.conn == nil {
+		return fmt.Errorf("state store for %q is not loaded", st.name)
+	}
+	stateJSON, err := json.Marshal(pipelineState{
+		Position:  pos,
+		Name:      st.name,
+		Timestamp: time.Now().UnixMicro(),
+	})
 	if err != nil {
 		return err
 	}
 
-	kmsgs := []kafka.Message{
-		{
-			Topic: st.Config.Topic,
-			Key:   []byte(st.State.Name),
-			Value: []byte(stateJson),
-		},
-	}
+	msgs := []kafka.Message{{
+		Topic: st.topic,
+		Key:   []byte(st.name),
+		Value: stateJSON,
+	}}
 
-	for retry := 1; retry <= 5; retry += 1 {
-		_, err = st.conn.WriteMessages(kmsgs...)
-		if err != nil {
-			log.Errorf("[%s] writing state to kafka faild(try %d of 5). %v", st.State.Name, retry, err)
-			if strings.HasPrefix(err.Error(), "[5] Leader Not Available") {
-				time.Sleep(time.Second * 3)
-			} else {
-				time.Sleep(time.Millisecond * 500)
-			}
-			log.Info("kafka next try ...")
-			continue
-		}
-
-		break
-	}
-
-	return nil
-}
-
-func (st *StateTracker) close() {
-	st.save("")
-	st.conn.Close()
-}
-
-func (st *StateTracker) ensureTopicExists() error {
-	tp := st.getTopic()
-	if tp == nil {
-		tp = st.createTopic()
-	}
-
-	log.Infof(
-		"state topic is available. topic=%s, Isr=%d, leader-id=%d",
-		st.Config.Topic, len(tp.Isr), tp.Leader.ID)
-
-	return nil
-}
-
-func (st *StateTracker) getTopic() *kafka.Partition {
-	partitions, err := st.conn.ReadPartitions(st.Config.Topic)
+	// RequireAll: the record is only acknowledged once replicated, so a
+	// broker restart cannot lose an acknowledged position.
+	_, err = st.conn.WriteMessages(msgs...)
 	if err != nil {
-		log.Fatal(err)
+		return fmt.Errorf("write state to %q: %w", st.topic, err)
 	}
-
-	if len(partitions) != 1 {
-		log.Fatalf(
-			"state topic should only have one partition. topic=%s partitions=%d",
-			st.Config.Topic, len(partitions))
-	}
-
-	return &partitions[0]
+	log.Debugf("[%s] committed position %q", st.name, pos)
+	return nil
 }
 
-func (st *StateTracker) createTopic() *kafka.Partition {
+func (st *KafkaStateStore) Close() error {
+	if st.conn != nil {
+		return st.conn.Close()
+	}
+	return nil
+}
+
+// ensureTopicExists is retained for startup diagnostics; auto-creation is
+// handled by the broker or the sink's AllowAutoTopicCreation.
+func (st *KafkaStateStore) ensureTopicExists() error {
+	if st.conn == nil {
+		return fmt.Errorf("state store not connected")
+	}
+	parts, err := st.conn.ReadPartitions(st.topic)
+	if err != nil {
+		return err
+	}
+	if len(parts) != 1 {
+		return fmt.Errorf("state topic %q must have exactly one partition, has %d", st.topic, len(parts))
+	}
 	return nil
 }

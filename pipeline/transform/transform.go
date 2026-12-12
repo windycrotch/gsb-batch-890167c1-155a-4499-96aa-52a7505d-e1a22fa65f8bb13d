@@ -44,25 +44,30 @@ func NewTransform(conf *config.CDCConfig) (*Transform, error) {
 			return nil, err
 		}
 
+		vm, err := getTransformRuntime(rconf.Name, rconf.TransformFunc)
+		if err != nil {
+			return nil, fmt.Errorf("transform rule %q: %w", rconf.Name, err)
+		}
+
 		tRule := rule{
-			rconf.Name,
-			ms,
-			mt,
-			rconf.TransformFunc,
-			getTransformRuntime(rconf.Name, rconf.TransformFunc),
+			name:    rconf.Name,
+			schemaP: ms,
+			tableP:  mt,
+			tFunc:   rconf.TransformFunc,
+			runtime: vm,
 		}
 
 		rules = append(rules, tRule)
 	}
 
-	return &Transform{&rules}, nil
+	return &Transform{rules: &rules}, nil
 }
 
-func getTransformRuntime(ruleName string, transformFunc string) *goja.Runtime {
+func getTransformRuntime(ruleName string, transformFunc string) (*goja.Runtime, error) {
 	log.Infof("creating transformer runtime for: %s, %v", ruleName, transformFunc)
 	if len(strings.TrimSpace(transformFunc)) == 0 {
 		log.Info("no transform func is provided, skipping ...")
-		return nil
+		return nil, nil
 	}
 
 	vm := goja.New()
@@ -70,24 +75,27 @@ func getTransformRuntime(ruleName string, transformFunc string) *goja.Runtime {
 	vm.SetFieldNameMapper(goja.TagFieldNameMapper("json", true))
 	vm.Set("ACTION_DROP", ACTION_DROP)
 	vm.Set("ACTION_CONT", ACTION_CONT)
-	registerTransformers(vm)
-
-	goja.MustCompile("", transformFunc, false)
-
-	_, err := vm.RunString(transformFunc)
-	if err != nil {
-		log.Error(err)
-		panic(err)
+	if err := registerTransformers(vm); err != nil {
+		return nil, err
 	}
 
-	_, ok := goja.AssertFunction(vm.Get("transform"))
-	if !ok {
-		log.Errorf("no 'transform' function found in the script")
-		log.Error(transformFunc)
-		panic(ok)
+	// Compile explicitly instead of goja.MustCompile so a syntax error is
+	// returned to the pipeline constructor. A broken transform configuration
+	// must fail that one pipeline (the manager logs and skips it), never panic
+	// the whole process and take the other pipelines down with it.
+	if _, err := goja.Compile("", transformFunc, false); err != nil {
+		return nil, fmt.Errorf("compile script: %w", err)
 	}
 
-	return vm
+	if _, err := vm.RunString(transformFunc); err != nil {
+		return nil, fmt.Errorf("load script: %w", err)
+	}
+
+	if _, ok := goja.AssertFunction(vm.Get("transform")); !ok {
+		return nil, fmt.Errorf("script must define a callable transform(cdc_event) function")
+	}
+
+	return vm, nil
 }
 
 func (t *Transform) Apply(e *cdc_event.CDCEvent) (int, error) {
@@ -140,10 +148,31 @@ func (tr *rule) ApplyRule(e *cdc_event.CDCEvent) (int, error) {
 			return 0, err
 		}
 
-		//verdict = verdict.Export().(int64)
-		return int(verdict.Export().(int64)), nil
+		return exportVerdict(verdict), nil
 	}
 
 	log.Debug("must apply: false")
 	return ACTION_CONT, nil
+}
+
+// exportVerdict converts the script's return value into an action constant.
+// goja returns numbers as int64 (or float64 if the script wrote a literal with
+// a decimal point), so a bare type assertion would panic on a legitimate
+// script. Any unrecognised value is treated as ACTION_CONT, matching the
+// existing "continue unless told to drop" behaviour.
+func exportVerdict(v goja.Value) int {
+	if v == nil {
+		return ACTION_CONT
+	}
+	switch n := v.Export().(type) {
+	case int64:
+		return int(n)
+	case int:
+		return n
+	case float64:
+		return int(n)
+	default:
+		log.Warnf("transform returned a non-numeric verdict %v; treating as ACTION_CONT", v)
+		return ACTION_CONT
+	}
 }

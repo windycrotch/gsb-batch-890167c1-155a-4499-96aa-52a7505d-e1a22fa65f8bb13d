@@ -103,6 +103,16 @@ func getCfgFiles(confPath string) ([]string, error) {
 	err := filepath.WalkDir(
 		confPath,
 		func(p string, d fs.DirEntry, err error) error {
+			// WalkDir reports the root's stat error (e.g. a missing config
+			// path) through the callback with a nil DirEntry. Return it so the
+			// caller gets a plain error instead of a nil-pointer panic.
+			if err != nil {
+				return err
+			}
+			if d == nil {
+				return nil
+			}
+
 			if d.IsDir() {
 				return nil
 			}

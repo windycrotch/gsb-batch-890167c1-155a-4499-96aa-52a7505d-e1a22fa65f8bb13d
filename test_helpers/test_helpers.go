@@ -1,3 +1,9 @@
+//go:build integration
+
+// Package test_helpers provides the Docker-based integration harness. It is
+// gated behind the `integration` build tag so the default `go build ./...` and
+// `go test ./...` runs do not require Docker or the testcontainers/compose
+// dependency tree.
 package test_helpers
 
 import (

@@ -8,132 +8,80 @@ import (
 	"github.com/go-mysql-org/go-mysql/mysql"
 	"github.com/siddontang/go-log/log"
 	"github.com/vnvo/prensio/config"
-	"github.com/vnvo/prensio/pipeline/cdc_event"
+	"github.com/vnvo/prensio/pipeline/engine"
 	"github.com/vnvo/prensio/pipeline/mysql_source"
 	"github.com/vnvo/prensio/pipeline/transform"
 )
 
+// CDCPipeline wires the MySQL source, the transformer, the Kafka sink and the
+// state store into a single engine. Each pipeline owns its own state store and
+// therefore advances an independent position.
 type CDCPipeline struct {
-	name       string
-	config     *config.CDCConfig
-	state      *StateTracker
-	source     mysql_source.MySQLBinlogSource
-	transf     *transform.Transform
-	sink       *CDCKafkaSink
-	rawEventCh chan cdc_event.CDCEvent
-	wg         *sync.WaitGroup
+	name   string
+	conf   *config.CDCConfig
+	engine *engine.Engine
+	source *mysql_source.MySQLBinlogSource
+
+	runOnce sync.Once
+	done    chan struct{}
 }
 
-func NewCDCPipeline(name string, conf *config.CDCConfig, wg *sync.WaitGroup) CDCPipeline {
-
-	st, err := NewStateTracker(name, conf)
+// NewCDCPipeline constructs a pipeline. It performs no network I/O; connections
+// are established when Run starts.
+func NewCDCPipeline(name string, conf *config.CDCConfig) (*CDCPipeline, error) {
+	src, err := mysql_source.NewMySQLBinlogSource(conf)
 	if err != nil {
-		log.Errorf("[%s] unable to track the state ... stopping.", name)
-		panic("state tracking failed")
-	}
-
-	rawEventCh := make(chan cdc_event.CDCEvent)
-
-	mys, err := mysql_source.NewMySQLBinlogSource(conf, rawEventCh)
-	if err != nil {
-		panic(err)
+		return nil, err
 	}
 
 	trn, err := transform.NewTransform(conf)
 	if err != nil {
-		panic(err)
+		return nil, err
 	}
 
-	k := NewCDCKafkaSink(&conf.KafkaSink)
-	//create state manager
-
-	return CDCPipeline{
-		name,
-		conf,
-		st,
-		mys,
-		trn,
-		k,
-		rawEventCh,
-		wg,
-	}
-}
-
-func (cdc *CDCPipeline) Init() error {
-	err := cdc.source.Init(cdc.state.State.Gtid)
+	state, err := NewKafkaStateStore(name, conf)
 	if err != nil {
-		panic(err)
+		return nil, err
 	}
 
-	return nil
+	sink := NewCDCKafkaSink(&conf.KafkaSink)
+
+	opts := engine.Options{
+		Name:          name,
+		Retry:         engine.DefaultRetryPolicy(),
+		AttemptTimeout: 2 * time.Second,
+		ShutdownGrace: 5 * time.Second,
+	}
+
+	eng := engine.New(name, src, sink, state, trn, opts)
+
+	return &CDCPipeline{
+		name:   name,
+		conf:   conf,
+		engine: eng,
+		source: src,
+		done:   make(chan struct{}),
+	}, nil
 }
 
+// Run blocks until the pipeline stops. Cancelling ctx triggers a graceful drain
+// bounded by the engine's shutdown grace period.
 func (cdc *CDCPipeline) Run(ctx context.Context) error {
-	cdc.wg.Add(1)
-	go func() {
-		defer cdc.wg.Done()
-		cdc.source.Run(ctx)
-	}()
-
-	cdc.wg.Add(1)
-	go func() {
-		defer cdc.wg.Done()
-		cdc.readFromHandler(ctx)
-	}()
-
-	cdc.wg.Wait()
-
-	return nil
+	cdc.runOnce.Do(func() { defer close(cdc.done) })
+	log.Infof("[%s] starting pipeline", cdc.name)
+	err := cdc.engine.Run(ctx)
+	log.Infof("[%s] pipeline stopped. status=%+v", cdc.name, cdc.engine.Status())
+	return err
 }
 
-func (cdc *CDCPipeline) Close() {
-	log.Info("closing the pipeline")
-	cdc.source.Close()
-	cdc.sink.Close()
-	cdc.state.close()
-	cdc.wg.Done()
-}
+// Wait blocks until the pipeline's Run has returned.
+func (cdc *CDCPipeline) Wait() { <-cdc.done }
 
-func (cdc *CDCPipeline) readFromHandler(ctx context.Context) {
-	for {
-		select {
-		case e := <-cdc.rawEventCh:
-			tStart := time.Now().UnixMicro()
-			verdict, err := cdc.transf.Apply(&e)
-			log.Debugf("transform duration(us)=%d", time.Now().UnixMicro()-tStart)
-			if err != nil {
-				log.Errorf("transform failed: %v", err)
-				cdc.Close()
-				return
-			}
+// Status reports the pipeline's observable lifecycle state.
+func (cdc *CDCPipeline) Status() engine.Status { return cdc.engine.Status() }
 
-			if verdict == transform.ACTION_CONT {
-				wStart := time.Now().UnixMicro()
-				d, err := e.ToJson()
-				if err != nil {
-					log.Errorf(
-						"unable to convert to json ... stoppping. %s",
-						e.String(),
-					)
-					panic("unable to encode the event")
-				}
-
-				err = cdc.sink.Write([]cdc_event.CDCEvent{e}, ctx)
-				if err != nil {
-					panic("unable to write to kafka")
-				}
-				cdc.state.save(e.GetGTID())
-				log.Debugf("read to sink duration(us)=%d", time.Now().UnixMicro()-wStart)
-				log.Debugf("===\n%s\n\nJSON: %v\n\nError: %v", e.String(), d, err)
-			}
-
-		case <-ctx.Done():
-			return
-		case <-time.After(time.Millisecond * 100):
-		}
-	}
-}
-
+// Query runs an arbitrary statement through the pipeline's MySQL connection,
+// primarily for diagnostics and tests.
 func (cdc *CDCPipeline) Query(query string) (*mysql.Result, error) {
 	return cdc.source.Query(query)
 }

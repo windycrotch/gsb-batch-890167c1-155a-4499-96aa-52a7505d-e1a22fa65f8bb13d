@@ -8,69 +8,52 @@ import (
 	"github.com/vnvo/prensio/config"
 )
 
+// PipelineManager owns a set of independent pipelines. Pipelines share nothing
+// (no channel, no state store, no wait group) so a failure in one cannot stop
+// another from advancing its position.
 type PipelineManager struct {
 	pipelines []*CDCPipeline
 	cdcConfs  []config.CDCConfig
-
-	wg  *sync.WaitGroup
-	ctx context.Context
 }
 
 func NewPipelineManager(confPath string) (*PipelineManager, error) {
-	// iterate over confPath, find any toml file and create a pipeline for each one
 	log.Infof("loading cfg files from '%s'", confPath)
 	cdcConfs, err := config.NewCDCConfigList(confPath)
 	if err != nil {
-		panic(err)
+		return nil, err
 	}
-
-	ctx := context.Background()
-	wg := sync.WaitGroup{}
-
-	pm := PipelineManager{
-		make([]*CDCPipeline, 0),
-		cdcConfs,
-		&wg,
-		ctx,
-	}
-
-	return &pm, nil
+	return &PipelineManager{cdcConfs: cdcConfs}, nil
 }
 
-func (pm *PipelineManager) Start() {
-	var err error
-	for _, conf := range pm.cdcConfs {
-		err = pm.startNewPipeline(conf)
+// Pipelines exposes the constructed pipelines (available after Start).
+func (pm *PipelineManager) Pipelines() []*CDCPipeline { return pm.pipelines }
+
+// Start builds every configured pipeline and runs them until ctx is cancelled
+// or all of them stop. A construction failure for one pipeline is logged and
+// does not prevent the others from running.
+func (pm *PipelineManager) Start(ctx context.Context) error {
+	var wg sync.WaitGroup
+
+	for i := range pm.cdcConfs {
+		conf := pm.cdcConfs[i]
+		p, err := NewCDCPipeline(conf.Mysql.Name, &conf)
 		if err != nil {
-			panic(err)
+			log.Errorf("failed to create pipeline %q: %v", conf.Mysql.Name, err)
+			continue
 		}
+		pm.pipelines = append(pm.pipelines, p)
+
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := p.Run(ctx); err != nil {
+				log.Errorf("[%s] pipeline terminated with error: %v", p.name, err)
+			}
+		}()
 	}
 
-	log.Infof("pipeline(s) creation finished successfully")
-
-	pm.wg.Wait()
-}
-
-func (pm *PipelineManager) startNewPipeline(conf config.CDCConfig) error {
-
-	newPipeline := NewCDCPipeline(conf.Mysql.Name, &conf, pm.wg)
-	//log.Infof("[%s] pipeline created.", conf.Mysql.Name)
-	log.Infof(
-		"creating new pipeline for source=%s, sink=%s",
-		conf.Mysql.Name,
-		conf.KafkaSink.Name)
-
-	err := newPipeline.Init()
-	if err != nil {
-		return err
-	}
-
-	pm.wg.Add(1)
-	go func() {
-		defer pm.wg.Done()
-		newPipeline.Run(pm.ctx)
-	}()
-
-	pm.pipelines = append(pm.pipelines, &newPipeline)
+	log.Infof("%d pipeline(s) started", len(pm.pipelines))
+	wg.Wait()
+	log.Infof("all pipelines stopped")
 	return nil
 }

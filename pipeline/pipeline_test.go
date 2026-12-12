@@ -1,3 +1,5 @@
+//go:build integration
+
 package pipeline_test
 
 import (
@@ -18,8 +20,9 @@ import (
 )
 
 var _ = Describe("Pipeline Simple", Ordered, func() {
-	var p pipeline.CDCPipeline
+	var p *pipeline.CDCPipeline
 	var cfg config.CDCConfig
+	var cancel context.CancelFunc
 
 	BeforeAll(func() {
 		time.Sleep(time.Second)
@@ -31,12 +34,14 @@ var _ = Describe("Pipeline Simple", Ordered, func() {
 
 		cfg.Mysql.Addr = testCtx.GetDBAddr()
 		cfg.KafkaSink.Addr = strings.Join(testCtx.GetAllKafkaBrokers(), ",")
+		cfg.State.KafkaAddr = testCtx.GetAllKafkaBrokers()[0]
 
-		p = pipeline.NewCDCPipeline("simple-test", &cfg)
-		p.Init()
-		ctx := context.Background()
+		p, err = pipeline.NewCDCPipeline("simple-test", &cfg)
+		Expect(err).Should(BeNil())
+		ctx, c := context.WithCancel(context.Background())
+		cancel = c
 		go func() {
-			p.Run(ctx)
+			_ = p.Run(ctx)
 		}()
 
 		time.Sleep(time.Second * 3)
@@ -44,7 +49,10 @@ var _ = Describe("Pipeline Simple", Ordered, func() {
 	})
 
 	AfterAll(func() {
-		p.Close()
+		if cancel != nil {
+			cancel()
+		}
+		p.Wait()
 	})
 
 	Describe("when setup is done", func() {
@@ -137,8 +145,9 @@ var _ = Describe("Pipeline Simple", Ordered, func() {
 })
 
 var _ = Describe("Pipeline Simple Transformation", Ordered, func() {
-	var p pipeline.CDCPipeline
+	var p *pipeline.CDCPipeline
 	var cfg config.CDCConfig
+	var cancel context.CancelFunc
 
 	BeforeAll(func() {
 		time.Sleep(time.Second)
@@ -150,12 +159,14 @@ var _ = Describe("Pipeline Simple Transformation", Ordered, func() {
 
 		cfg.Mysql.Addr = testCtx.GetDBAddr()
 		cfg.KafkaSink.Addr = strings.Join(testCtx.GetAllKafkaBrokers(), ",")
+		cfg.State.KafkaAddr = testCtx.GetAllKafkaBrokers()[0]
 
-		p = pipeline.NewCDCPipeline("simple-test-transform", &cfg)
-		p.Init()
-		ctx := context.Background()
+		p, err = pipeline.NewCDCPipeline("simple-test-transform", &cfg)
+		Expect(err).Should(BeNil())
+		ctx, c := context.WithCancel(context.Background())
+		cancel = c
 		go func() {
-			p.Run(ctx)
+			_ = p.Run(ctx)
 		}()
 
 		time.Sleep(time.Second * 3)
@@ -163,7 +174,10 @@ var _ = Describe("Pipeline Simple Transformation", Ordered, func() {
 	})
 
 	AfterAll(func() {
-		p.Close()
+		if cancel != nil {
+			cancel()
+		}
+		p.Wait()
 	})
 
 	Describe("when setup is done", func() {
