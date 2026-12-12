@@ -32,8 +32,8 @@
 
 
 <div align="center">
-  <img src="docs/readme/demo.gif" alt="Recorded EQUAL end-to-end proof: record, redaction, OpenAPI export, offline replay, fail-closed miss and candidate verification pass in 22 checks" width="100%">
-  <p><sub>Recorded end-to-end proof: <a href="bench/results/windows-amd64-proof.json">22 checks passed</a> · <a href="bench/README.md">Run the proof yourself</a>.</sub></p>
+  <img src="docs/readme/demo.gif" alt="Recorded EQUAL end-to-end proof: record, redaction, OpenAPI export, offline replay, fail-closed miss and candidate verification pass in 27 checks" width="100%">
+  <p><sub>Recorded end-to-end proof: <a href="bench/results/windows-amd64-proof.json">27 checks passed</a> · <a href="bench/README.md">Run the proof yourself</a>.</sub></p>
 </div>
 
 EQUAL lets you keep building when an API is unavailable, rate-limited, paid per call, or unsafe to trigger from CI.
@@ -58,7 +58,7 @@ Your application only needs a configurable HTTP base URL. There is no language p
 EQUAL is a development and testing tool, not a production proxy. It proves only the traffic it recorded.
 
 <div align="center">
-  <img src="docs/readme/architecture.png" alt="EQUAL cassette boundary: one redacted capture feeds replay, OpenAPI export and candidate verification, with 22 of 22 recorded checks passing" width="100%">
+  <img src="docs/readme/architecture.png" alt="EQUAL cassette boundary: one redacted capture feeds replay, OpenAPI export and candidate verification, with 27 of 27 recorded checks passing" width="100%">
   <p><sub>Replay has no upstream option or live passthrough. An unrecorded request fails closed. <a href="docs/ARCHITECTURE.md">Architecture and invariants</a>.</sub></p>
 </div>
 
@@ -173,12 +173,28 @@ equal record --target URL --cassette FILE [options]
 | `--listen ADDR` | `127.0.0.1:8080` | Local reverse-proxy listener |
 | `--redact NAME` | built-in list | Additional header, query, or JSON field name; repeatable |
 | `--no-redact` | false | Disable built-in redaction for controlled local fixtures |
-| `--overwrite` | false | Replace an existing cassette |
+| `--overwrite` | false | Replace an existing cassette instead of resuming it |
 | `--fsync` | false | fsync every recorded interaction |
 | `--max-body BYTES` | `16777216` | Per-message body limit |
 | `--timeout DURATION` | `30s` | Upstream request timeout |
 
-The live caller receives the original response; only the stored copy is redacted. Existing cassettes require explicit `--overwrite`.
+The live caller receives the original response; only the stored copy is redacted. Pointing `record` at an existing cassette resumes it: new interactions continue after the highest stored number, with no reuse and no gaps.
+
+### Resumable capture and interrupted attempts
+
+Three kinds of interruption - an upstream timeout, an upstream error response, or a client that disconnects before the response is written - are stored as **failure records** instead of vanishing:
+
+```jsonl
+{"failure_id":1,"outcome":"failure","request":{"method":"GET","uri":"/v1/slow"},"error":{"kind":"upstream_timeout","detail":"context deadline exceeded"},"duration_ms":30000}
+```
+
+Failure records:
+
+- carry the redacted request, a failure kind (`upstream_timeout`, `upstream_error`, `client_disconnect`), a detail string, and a duration;
+- never carry a fabricated response and never consume an interaction number, so successful interactions stay contiguous (`1, 2, 3, ...`) across a resume;
+- are shown by `inspect` and ignored by replay, verify, and export.
+
+Interrupt with Ctrl+C at any time: every interaction already written is a complete JSONL line and stays readable. Re-run the same `record` command to resume. A final fragment left by a killed process is discarded on resume, and the first new interaction is recorded immediately (well under the 2s readiness budget for a 2,000-interaction cassette).
 
 ### `replay`
 
@@ -186,7 +202,18 @@ The live caller receives the original response; only the stored copy is redacted
 equal replay --cassette FILE [--strict] [--match-header NAME]
 ```
 
-Matching uses method, escaped path, canonical query parameters, and the request body. JSON object key order and whitespace are normalized; array order remains significant. Repeated identical requests consume responses in capture order. `--strict` enforces the global interaction sequence.
+Matching uses method, escaped path, canonical query parameters, and the request body. JSON object key order and whitespace are normalized; array order remains significant.
+
+Repeated identical requests consume their recorded responses in capture order. Consumption is atomic: concurrent callers for the same request key each receive a distinct recorded response, exactly once, with no duplicates and no lost responses.
+
+When a request key matched recorded interactions but all of them were consumed, replay returns a distinguishable terminal state:
+
+| Outcome | Status | Body `error` | Header |
+| --- | --- | --- | --- |
+| No recorded interaction matches the request | `404` | `no_matching_interaction` | - |
+| Matched key, all recorded responses consumed | `429` | `quota_exhausted` | `X-Equal-Replay-Exhausted: 1` |
+
+`--strict` additionally enforces the global interaction sequence. A request that fails the sequence check (out of order or exhausted) returns `409`/`429` and does **not** advance the global sequence, so the next correctly ordered request still succeeds.
 
 Replay has no upstream option and no live passthrough mode.
 
@@ -223,18 +250,18 @@ equal verify --target URL --cassette FILE [options]
 equal inspect --cassette FILE [--json]
 ```
 
-Print capture provenance, interaction count, redaction settings, methods, URIs, and statuses without network access.
+Print capture provenance, interaction and failure counts, redaction settings, methods, URIs, and statuses without network access. Failure records are listed as `!<failure_id> METHOD URI -> kind: detail`.
 
 ## Cassette format
 
-The first line is an `equal/v1` header. Every following line is one interaction:
+The first line is an `equal/v1` header. Every following line is one record: a completed interaction (`id`, `request`, `response`) or a failure record (`failure_id`, `outcome: "failure"`, `request`, `error`).
 
 ```jsonl
 {"format":"equal/v1","created_at":"2026-11-04T12:00:00Z","target":"https://api.example.com","redactions":["authorization","password"]}
 {"id":1,"request":{"method":"GET","uri":"/v1/account","headers":{"Authorization":["[REDACTED]"]}},"response":{"status":200,"headers":{"Content-Type":["application/json"]},"body":"{\"plan\":\"free\"}","body_encoding":"utf8"}}
 ```
 
-UTF-8 remains readable; non-UTF-8 payloads use base64. See [architecture and invariants](docs/ARCHITECTURE.md) and [SECURITY.md](SECURITY.md). Built-in redaction is a safeguard, not a privacy guarantee: inspect every cassette before sharing it.
+Interaction and failure ids are separate sequences; neither is reused within a cassette. UTF-8 remains readable; non-UTF-8 payloads use base64. See [architecture and invariants](docs/ARCHITECTURE.md) and [SECURITY.md](SECURITY.md). Built-in redaction is a safeguard, not a privacy guarantee: inspect every cassette before sharing it.
 
 ## Measured locally
 
@@ -257,7 +284,7 @@ go build -o bin/equal.exe ./cmd/equal
 python bench/proof.py ./bin/equal.exe
 ```
 
-The proof drives the real executable through record → OpenAPI export → upstream shutdown → offline replay → compatible verification → intentional incompatibility. The recorded Windows run passed **22 checks**, including OpenAPI generation, secret redaction, binary fidelity, fail-closed misses, reports, and exit code 3 on drift. It uses synthetic loopback services and needs no credentials or third-party Python packages.
+The proof drives the real executable through record → OpenAPI export → upstream shutdown → offline replay → compatible verification → intentional incompatibility. The recorded Windows run passed **27 checks**, including OpenAPI generation, secret redaction, binary fidelity, fail-closed misses, reports, and exit code 3 on drift. It uses synthetic loopback services and needs no credentials or third-party Python packages.
 
 ## Develop
 

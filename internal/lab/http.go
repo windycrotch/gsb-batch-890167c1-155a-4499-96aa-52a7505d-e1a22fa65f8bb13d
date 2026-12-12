@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -16,6 +17,11 @@ import (
 )
 
 const DefaultMaxBody = int64(16 << 20)
+
+// ErrBodyTooLarge reports a request or response body above the configured
+// limit. It is distinguishable from a transport failure because the request
+// was well formed; only the size was unacceptable.
+var ErrBodyTooLarge = errors.New("body exceeds limit")
 
 func ParseTarget(raw string) (*url.URL, error) {
 	target, err := url.Parse(raw)
@@ -54,7 +60,7 @@ func readBody(body io.ReadCloser, max int64) ([]byte, error) {
 		return nil, err
 	}
 	if int64(len(data)) > max {
-		return nil, fmt.Errorf("body exceeds %d bytes", max)
+		return nil, fmt.Errorf("%w: %d bytes", ErrBodyTooLarge, max)
 	}
 	return data, nil
 }
@@ -101,7 +107,10 @@ func recordedResponse(status int, headers http.Header, body []byte) cassette.Res
 	return cassette.Response{Status: status, Headers: headers.Clone(), Body: text, BodyEncoding: encoding}
 }
 
-func writeResponse(w http.ResponseWriter, response cassette.Response, diagnostic string, value any) {
+// writeResponse sends a recorded response. It reports whether the body reached
+// the client; a write failure means the client went away before the response
+// was delivered.
+func writeResponse(w http.ResponseWriter, response cassette.Response, diagnostic string, value any) error {
 	headers := response.Headers.Clone()
 	removeHop(headers)
 	headers.Del("Content-Length")
@@ -109,11 +118,17 @@ func writeResponse(w http.ResponseWriter, response cassette.Response, diagnostic
 	if diagnostic != "" {
 		w.Header().Set(diagnostic, fmt.Sprint(value))
 	}
-	w.WriteHeader(response.Status)
 	body, _ := response.Bytes()
 	if len(body) > 0 && response.Status != http.StatusNoContent && response.Status != http.StatusNotModified {
-		_, _ = w.Write(body)
+		w.Header().Set("Content-Length", strconv.Itoa(len(body)))
 	}
+	w.WriteHeader(response.Status)
+	if len(body) > 0 && response.Status != http.StatusNoContent && response.Status != http.StatusNotModified {
+		if _, err := w.Write(body); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func writeError(w http.ResponseWriter, status int, code string, err error) {

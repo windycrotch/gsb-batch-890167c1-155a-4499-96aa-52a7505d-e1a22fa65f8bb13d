@@ -9,7 +9,7 @@ go build -o bin/equal.exe ./cmd/equal
 python bench/proof.py ./bin/equal.exe
 ```
 
-On Unix, use `bin/equal`. The proof starts a synthetic upstream, records three interactions through the real CLI, shuts the upstream down, replays offline, verifies a compatible candidate, and verifies an intentionally broken candidate. It checks redaction, binary bytes, query canonicalization, provenance, fail-closed misses, JSON reports, and exit codes.
+On Unix, use `bin/equal`. The proof starts a synthetic upstream, records three interactions plus one upstream error through the real CLI, shuts the upstream down, replays offline, verifies a compatible candidate, and verifies an intentionally broken candidate. It checks redaction, binary bytes, query canonicalization, provenance, fail-closed misses, the distinguishable `quota_exhausted` terminal state, failure-record traceability, JSON reports, and exit codes.
 
 Write to a specific report:
 

@@ -49,7 +49,7 @@ Raw data: [windows-amd64-replay.json](bench/results/windows-amd64-replay.json). 
 
 `bench/proof.py` runs the real EQUAL executable against disposable loopback services. It needs Python 3 and no credentials or third-party packages.
 
-The Windows run passed **22 / 22 checks**:
+The Windows run passed **27 / 27 checks**:
 
 | Layer | Observed behavior |
 | --- | --- |
@@ -60,7 +60,8 @@ The Windows run passed **22 / 22 checks**:
 | Inspection | Three interactions restored from four readable JSONL lines |
 | Offline replay | Canonical query order matched after upstream shutdown; replay provenance was present |
 | Replay fidelity | Response secret was redacted; binary bytes were unchanged |
-| Failure boundary | Unknown request returned 404 with no upstream fallback |
+| Failure boundary | Unknown request returned 404 with no upstream fallback; an exhausted request key returned 429 `quota_exhausted` with `X-Equal-Replay-Exhausted: 1`, distinct from the miss |
+| Interrupted capture | An upstream 5xx was delivered to the caller and stored as an `upstream_error` failure record with no interaction number; replay never served it |
 | Compatible candidate | 3 / 3 interactions passed under explicit volatile-ID ignore rules |
 | Broken candidate | Exit code 3; JSON `body/name` and binary `body` differences were located |
 | Report | Machine-readable totals and per-interaction results were written |
@@ -68,6 +69,18 @@ The Windows run passed **22 / 22 checks**:
 Raw data: [windows-amd64-proof.json](bench/results/windows-amd64-proof.json).
 
 This proves the tested transport and control-flow behavior. It does not prove compatibility with unobserved API operations, arbitrary protocols, or production workloads.
+
+## Resilience budgets
+
+Two Go tests encode the durability budgets rather than treating them as prose:
+
+| Test | Workload | Budget | Observed (local, Windows amd64) |
+| --- | --- | --- | --- |
+| `TestReplayLatencyBudget` | 2,000 interactions, 16 concurrent clients | P95 <= 50 ms, P99 <= 120 ms | P95 1.05 ms, P99 2.04 ms |
+| `TestRecordMemoryBudget` | 500 interactions with 64 KiB request bodies | retained heap growth <= 64 MiB | ~0 MiB growth |
+| `TestResumeServesQuickly` | resume a 2,000-interaction cassette and serve the first new interaction | <= 2 s | ~170–400 ms |
+
+The replay numbers are HTTP loopback measurements from this machine (Python is not in the path; the test uses Go's `net/http` client). They bound the implementation under the stated workload, not a universal ranking. See `internal/lab/perf_test.go` and `internal/lab/resilience_test.go`.
 
 ## Local race-test boundary
 

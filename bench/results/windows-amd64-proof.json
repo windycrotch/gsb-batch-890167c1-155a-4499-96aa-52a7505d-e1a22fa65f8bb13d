@@ -1,12 +1,12 @@
 {
   "suite": "equal-end-to-end-proof-v1",
-  "measured_at_utc": "2026-11-04T19:25:27.806947+00:00",
-  "platform": "Windows-11-10.0.28020-SP0",
+  "measured_at_utc": "2026-12-12T05:34:52.880456+00:00",
+  "platform": "Windows-11-10.0.26300-SP0",
   "machine": "AMD64",
-  "python": "3.12.16",
-  "executable": "F:\\Штука для P2P экономики\\equal\\bin\\equal.exe",
-  "executable_bytes": 7776768,
-  "checks_passed": 22,
+  "python": "3.14.6",
+  "executable": "D:\\userfeedback\\workspace\\2\\82502\\A\\attempt-1\\repo\\bin\\equal.exe",
+  "executable_bytes": 7858176,
+  "checks_passed": 27,
   "checks": [
     {
       "name": "record proxies status",
@@ -34,6 +34,11 @@
       "detail": ""
     },
     {
+      "name": "record passes an upstream error to the caller",
+      "passed": true,
+      "detail": "503"
+    },
+    {
       "name": "cassette excludes live-query-secret",
       "passed": true,
       "detail": ""
@@ -56,12 +61,22 @@
     {
       "name": "cassette is readable JSONL",
       "passed": true,
-      "detail": "4 lines"
+      "detail": "5 lines"
     },
     {
       "name": "inspect sees three interactions",
       "passed": true,
-      "detail": ""
+      "detail": "format:       equal/v1\ncreated_at:   2026-12-12T05:34:48Z\ntarget:       http://127.0.0.1:52473\ninteractions: 3\nfailures:     1\nredactions:   access_token, api_key, apikey, authorization, cookie, id_token, key, passwd, password, proxy-authorization, refresh_token, secret, session, session_id, set-cookie, sig, signature, token, x-access-token, x-api-key, x-auth-token\n#1 GET /v1/items?b=2&a=1 → 200\n#2 POST /v1/items?access_token=%5BREDACTED%5D → 201\n#3 GET /v1/binary → 200\n!1 GET /v1/broken → upstream_error: upstream returned status 503"
+    },
+    {
+      "name": "inspect sees one failure record",
+      "passed": true,
+      "detail": "format:       equal/v1\ncreated_at:   2026-12-12T05:34:48Z\ntarget:       http://127.0.0.1:52473\ninteractions: 3\nfailures:     1\nredactions:   access_token, api_key, apikey, authorization, cookie, id_token, key, passwd, password, proxy-authorization, refresh_token, secret, session, session_id, set-cookie, sig, signature, token, x-access-token, x-api-key, x-auth-token\n#1 GET /v1/items?b=2&a=1 → 200\n#2 POST /v1/items?access_token=%5BREDACTED%5D → 201\n#3 GET /v1/binary → 200\n!1 GET /v1/broken → upstream_error: upstream returned status 503"
+    },
+    {
+      "name": "failure record keeps the request and error kind",
+      "passed": true,
+      "detail": "[{'failure_id': 1, 'outcome': 'failure', 'request': {'method': 'GET', 'uri': '/v1/broken', 'headers': {'Accept-Encoding': ['identity']}}, 'error': {'kind': 'upstream_error', 'detail': 'upstream returned status 503'}, 'duration_ms': 1}]"
     },
     {
       "name": "export writes valid OpenAPI 3.1",
@@ -81,7 +96,7 @@
     {
       "name": "replay exposes provenance",
       "passed": true,
-      "detail": "{'Content-Type': 'application/json', 'Date': 'Wed, 04 Nov 2026 19:25:25 GMT', 'Server': 'BaseHTTP/0.6 Python/3.12.16', 'X-Equal-Replay': '1', 'Content-Length': '68'}"
+      "detail": "{'Content-Length': '68', 'Content-Type': 'application/json', 'Date': 'Sat, 12 Dec 2026 05:34:50 GMT', 'Server': 'BaseHTTP/0.6 Python/3.14.6', 'X-Equal-Replay': '1'}"
     },
     {
       "name": "offline replay redacts response secret",
@@ -95,6 +110,16 @@
     },
     {
       "name": "replay miss fails closed",
+      "passed": true,
+      "detail": "404"
+    },
+    {
+      "name": "replay exhaustion is distinguishable from a miss",
+      "passed": true,
+      "detail": "429 {'Content-Type': 'application/json; charset=utf-8', 'X-Equal-Replay-Exhausted': '1', 'Date': 'Sat, 12 Dec 2026 05:34:51 GMT', 'Content-Length': '117'} b'{\"detail\":\"all 1 recorded responses for GET /v1/items?a=1\\\\u0026b=2 were already replayed\",\"error\":\"quota_exhausted\"}\\n'"
+    },
+    {
+      "name": "replay never serves a failure record",
       "passed": true,
       "detail": "404"
     },
@@ -116,7 +141,7 @@
     {
       "name": "verify locates JSON and binary drift",
       "passed": true,
-      "detail": "{'body/name', 'body'}"
+      "detail": "{'body', 'body/name'}"
     }
   ]
 }

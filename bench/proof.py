@@ -38,7 +38,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.wfile.write(body)
 
     def do_GET(self):
-        if self.path.startswith("/v1/items"):
+        if self.path == "/v1/broken":
+            self.send(503, '{"error":"upstream unavailable"}')
+        elif self.path.startswith("/v1/items"):
             self.send(200, '{"request_id":"candidate","items":[{"name":"one","id":"candidate"}]}')
         elif self.path == "/v1/binary":
             self.send(200, BINARY if not self.broken else b"broken", "application/octet-stream")
@@ -155,6 +157,8 @@ def main():
             check("record does not redact caller response", b"candidate-secret" in body)
             status, _, body = call(record_port, "GET", "/v1/binary")
             check("record preserves binary", status == 200 and body == BINARY)
+            status, _, body = call(record_port, "GET", "/v1/broken")
+            check("record passes an upstream error to the caller", status == 503, str(status))
             stop_process(record)
             processes.remove(record)
             upstream.shutdown()
@@ -164,9 +168,15 @@ def main():
             captured = cassette.read_text(encoding="utf-8")
             for secret in ["live-query-secret", "live-body-secret", "live-header-secret", "candidate-secret"]:
                 check(f"cassette excludes {secret}", secret not in captured)
-            check("cassette is readable JSONL", len(captured.splitlines()) == 4, f"{len(captured.splitlines())} lines")
+            check("cassette is readable JSONL", len(captured.splitlines()) == 5, f"{len(captured.splitlines())} lines")
             inspected = run([str(executable), "inspect", "--cassette", str(cassette)])
-            check("inspect sees three interactions", "interactions: 3" in inspected)
+            check("inspect sees three interactions", "interactions: 3" in inspected, inspected)
+            check("inspect sees one failure record", "failures:     1" in inspected and "upstream_error" in inspected, inspected)
+            failure_lines = [json.loads(line) for line in captured.splitlines()[1:] if '"outcome":"failure"' in line]
+            check("failure record keeps the request and error kind",
+                  len(failure_lines) == 1 and failure_lines[0]["request"]["uri"] == "/v1/broken"
+                  and failure_lines[0]["error"]["kind"] == "upstream_error"
+                  and "response" not in failure_lines[0], str(failure_lines))
             openapi_path = root / "openapi.json"
             run([str(executable), "export", "--cassette", str(cassette), "--out", str(openapi_path), "--title", "Proof API"])
             openapi = json.loads(openapi_path.read_text(encoding="utf-8"))
@@ -188,6 +198,12 @@ def main():
             check("offline replay preserves binary", status == 200 and body == BINARY)
             status, _, body = call(replay_port, "GET", "/not-recorded")
             check("replay miss fails closed", status == 404 and b"no_matching_interaction" in body, str(status))
+            status, headers, body = call(replay_port, "GET", "/v1/items?a=1&b=2")
+            check("replay exhaustion is distinguishable from a miss", status == 429
+                  and headers.get("X-Equal-Replay-Exhausted") == "1" and b"quota_exhausted" in body,
+                  f"{status} {headers} {body[:120]}")
+            status, _, body = call(replay_port, "GET", "/v1/broken")
+            check("replay never serves a failure record", status == 404 and b"no_matching_interaction" in body, str(status))
             stop_process(replay)
             processes.remove(replay)
 

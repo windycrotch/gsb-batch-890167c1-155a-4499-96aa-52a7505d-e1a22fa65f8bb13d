@@ -135,14 +135,21 @@ func TestReplaySequenceAndStrictOrder(t *testing.T) {
 	}
 	replay := httptest.NewServer(NewReplay(header, entries, false, nil, 0))
 	defer replay.Close()
-	for index, status := range []int{500, 200, 404} {
+	// Two recorded answers, then a distinguishable exhausted terminal state.
+	for index, status := range []int{500, 200, Exhausted} {
 		response, err := http.Get(replay.URL + "/same")
 		if err != nil {
 			t.Fatal(err)
 		}
+		body, _ := io.ReadAll(response.Body)
 		response.Body.Close()
 		if response.StatusCode != status {
 			t.Fatalf("call %d status = %d, want %d", index+1, response.StatusCode, status)
+		}
+		if status == Exhausted {
+			if response.Header.Get("X-Equal-Replay-Exhausted") != "1" || !strings.Contains(string(body), "quota_exhausted") {
+				t.Fatalf("exhaustion was not distinguishable: %s %s", response.Header, body)
+			}
 		}
 	}
 	strict := httptest.NewServer(NewReplay(header, entries, true, nil, 0))
@@ -154,6 +161,17 @@ func TestReplaySequenceAndStrictOrder(t *testing.T) {
 	response.Body.Close()
 	if response.StatusCode != http.StatusConflict {
 		t.Fatalf("out-of-order request returned %d", response.StatusCode)
+	}
+	// Additional failed requests must also leave the global sequence alone.
+	for attempt := 0; attempt < 3; attempt++ {
+		response, err = http.Get(strict.URL + "/other")
+		if err != nil {
+			t.Fatal(err)
+		}
+		response.Body.Close()
+		if response.StatusCode != http.StatusConflict {
+			t.Fatalf("failed request %d advanced the sequence: %d", attempt, response.StatusCode)
+		}
 	}
 	response, err = http.Get(strict.URL + "/same")
 	if err != nil {

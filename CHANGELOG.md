@@ -1,3 +1,26 @@
+## Unreleased
+
+### Resumable, interruption-safe capture
+
+- Upstream timeouts, upstream error responses, and client disconnects before the response is written are now stored as traceable failure records (`upstream_timeout`, `upstream_error`, `client_disconnect`) instead of disappearing.
+- Failure records carry the redacted request, a kind, a detail, and a duration; they never present a response and never consume an interaction number, so successful interactions keep a contiguous `1, 2, 3, ...` sequence.
+- `record` resumes an existing cassette by default: numbering continues after the highest stored interaction and failure id with no reuse and no gaps. `--overwrite` still replaces the file.
+- Failure details are scrubbed of credential-named query parameters, so a failing upstream URL never stores a token in the cassette.
+- Every record is committed as one complete line; interrupting the process leaves readable interactions and no half-line residue. A truncated final fragment is repaired on resume.
+- Resuming a 2,000-interaction cassette and serving the first new interaction stays well inside the 2s readiness budget.
+
+### Replay terminal states and consumption
+
+- A consumed request key now returns `429 quota_exhausted` with `X-Equal-Replay-Exhausted: 1`, distinct from the `404 no_matching_interaction` miss.
+- Concurrent requests for the same key consume each recorded response exactly once; no response is returned twice and none is lost to a race.
+- In `--strict` mode, a failed or out-of-order request no longer advances the global sequence.
+- Failure records are skipped by replay, verify, and export; `inspect` reports them separately.
+
+### Performance
+
+- `TestReplayLatencyBudget` enforces P95 <= 50ms and P99 <= 120ms replaying 2,000 interactions through 16 concurrent clients.
+- `TestRecordMemoryBudget` enforces <= 64MiB retained-heap growth while recording 500 interactions with 64KiB request bodies.
+
 ## 0.2.1 - 2026-11-15
 
 ### Fixed

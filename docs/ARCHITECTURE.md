@@ -22,11 +22,23 @@ The cassette is the product boundary. It is not a hidden cache tied to a process
 
 1. The recorder buffers one request up to the configured limit and forwards the original credentials and body to the upstream.
 2. The upstream response is buffered and returned to the caller without redaction.
-3. Independent request and response copies are redacted before cassette storage.
-4. The cassette writer is mutex-protected. Interaction IDs come from request arrival; loading restores ID order after concurrent completions.
-5. An existing file requires explicit `--overwrite`. Optional `--fsync` requests persistence after every entry.
+3. A completed interaction is committed only after the response reached the caller. Independent request and response copies are redacted before cassette storage.
+4. The cassette writer is mutex-protected. An interaction number is assigned at commit time inside that lock, so numbers are contiguous in commit order: no reuse, no gaps. Failure records have their own independent numbering.
+5. Each record is encoded in memory and written with one `write` call as a complete line ending in `\n`. An interrupted process therefore leaves readable interactions and never a half-written line inside a completed record.
+6. An existing file is resumed by default; `--overwrite` replaces it. Resume streams the file, restores numbering after the highest stored interaction and failure id, and truncates a non-terminated tail left by a killed writer. A malformed complete record fails the resume instead of silently shifting numbering.
+7. Optional `--fsync` requests persistence after every entry.
 
-A cassette write failure produces an explicit server error instead of pretending the interaction was captured.
+### Interrupted attempts
+
+Three interruptions are recorded as failure records instead of being lost:
+
+| Kind | Trigger |
+| --- | --- |
+| `upstream_timeout` | The upstream does not answer before the client timeout or the response body read times out |
+| `upstream_error` | Transport failure, or an upstream 5xx status |
+| `client_disconnect` | The caller's context ends before the response is written, or the response write fails |
+
+A failure record stores the redacted request, the failure kind, a detail string, and the duration. Transport error messages are scrubbed of credential-named query parameters before they are stored, because Go's `*url.Error` text embeds the full upstream URL. It never stores a response, never consumes an interaction number, and is excluded from replay, verify, and export. A cassette write failure on the success path is logged to the operator and produces an explicit error response rather than pretending the interaction was captured.
 
 ## Replay path
 
@@ -40,7 +52,16 @@ The key contains:
 - canonical JSON body when valid, or exact bytes otherwise;
 - explicitly selected headers only.
 
-Common credential values are redacted on both the stored and incoming request before matching. Repeated keys consume their response queue in capture order. Strict mode additionally consumes one global sequence.
+Common credential values are redacted on both the stored and incoming request before matching. Repeated keys consume their response queue in capture order. Consumption happens under one mutex, so concurrent callers for the same key each take a distinct response exactly once: duplicates and lost responses are both impossible. Failure records are not indexed.
+
+Two terminal states are distinguishable:
+
+| State | Status | Error code |
+| --- | --- | --- |
+| No matching interaction | `404` | `no_matching_interaction` |
+| Matching key, all responses consumed | `429` | `quota_exhausted` (plus `X-Equal-Replay-Exhausted: 1`) |
+
+Strict mode additionally consumes one global sequence. A request that is out of order, does not match the expected key, or arrives after exhaustion returns an error and does not advance the sequence, so a failed request never consumes a recorded position.
 
 There is no upstream field or fallback branch in `ReplayHandler`. Misses cannot silently become live network calls.
 
