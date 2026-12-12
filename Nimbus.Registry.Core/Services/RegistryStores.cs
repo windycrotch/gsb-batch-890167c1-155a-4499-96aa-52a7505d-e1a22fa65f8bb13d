@@ -18,4 +18,9 @@ public sealed class RegistryStores
     public required BanStore Bans { get; init; }
     public required WhitelistStore Whitelist { get; init; }
     public required ApiTokenStore Tokens { get; init; }
+
+    // Registry-side drain set. Defaults to a memory-only set so every hand-built bag (tests,
+    // the unhosted embedded path that does not wire a file) keeps working; ProxyRegistryHost
+    // replaces it with the state-file-backed instance in production.
+    public DrainRegistry Drains { get; init; } = new();
 }

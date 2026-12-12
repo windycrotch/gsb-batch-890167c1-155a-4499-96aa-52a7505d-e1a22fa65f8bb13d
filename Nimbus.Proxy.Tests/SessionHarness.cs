@@ -37,6 +37,7 @@ internal sealed class SessionHarness : IDisposable
     public EventBus Events { get; private set; } = null!;
     public StickyRouteTable Stickies { get; private set; } = null!;
     public UdpRouteOverrides UdpOverrides { get; private set; } = null!;
+    public BackendRouter Router { get; private set; } = null!;
     public CancellationToken Token => cts.Token;
 
     /// <summary>Backends by the id they were configured under, in the order they were named.</summary>
@@ -72,7 +73,8 @@ internal sealed class SessionHarness : IDisposable
         var events = new EventBus();
         var stickies = new StickyRouteTable();
         var udpOverrides = new UdpRouteOverrides();
-        var runner = new ClientSessionRunner(new BackendRouter(cfg, registry: null), events,
+        var router = new BackendRouter(cfg, registry: null);
+        var runner = new ClientSessionRunner(router, events,
             new ServerStatusResponder(cfg, registry: null, () => 0, cts.Token), stickies, cfg, cts.Token);
 
         var accepted = front.AcceptTcpClientAsync(cts.Token).AsTask();
@@ -81,7 +83,7 @@ internal sealed class SessionHarness : IDisposable
         var serverSide = await accepted;
 
         var session = new ProxySession(1, cfg, serverSide, cts.Token, stickies, registry: null,
-            udpOverrides: udpOverrides, events: events);
+            udpOverrides: udpOverrides, events: events, router: router);
 
         var harness = new SessionHarness(front, player, session, runner.RunAsync(session, serverSide), cts)
         {
@@ -89,6 +91,7 @@ internal sealed class SessionHarness : IDisposable
             Events = events,
             Stickies = stickies,
             UdpOverrides = udpOverrides,
+            Router = router,
         };
         foreach (var kv in backends) harness.Backends[kv.Key] = kv.Value;
         harness.owned.AddRange(backends.Values);

@@ -20,10 +20,18 @@ public static class RegistryHosting
         // TryAdd, not Add: a host that embeds the registry may register its own clock
         // before calling this, and the last registration would otherwise win and drop it.
         builder.Services.TryAddSingleton(TimeProvider.System);
-        builder.Services.AddSingleton<BackendRegistry>();
-        builder.Services.AddSingleton<ReservationStore>();
+        builder.Services.AddSingleton(sp => new BackendRegistry(cfg, sp.GetRequiredService<TimeProvider>(),
+            sp.GetService<DrainRegistry>()));
+        // Reservations are write-through to their own state file so a registry/proxy restart
+        // restores unexpired tickets and the (player, target) dedup rule keeps working.
+        builder.Services.AddSingleton(sp => new ReservationStore(sp.GetRequiredService<TimeProvider>(),
+            RegistryStateFiles.Reservations(cfg.StateDir, StateLogger(sp))));
         builder.Services.AddSingleton<TransferIntentStore>();
         builder.Services.AddSingleton<NonceCache>();
+        // The operator drain set is registry-wide state: every proxy's mint gate reads it and
+        // the snapshot carries the flag for routers that prefer snapshot health.
+        builder.Services.AddSingleton(sp => new DrainRegistry(
+            RegistryStateFiles.Drains(cfg.StateDir, StateLogger(sp))));
         // The two moderation lists are the only state worth keeping across a restart, and they
         // are built by hand rather than by type so the state directory from config reaches them.
         builder.Services.AddSingleton(sp => new BanStore(sp.GetRequiredService<TimeProvider>(),
@@ -39,7 +47,12 @@ public static class RegistryHosting
         // rate directly, for the tests that pin its arithmetic, and which of the two the container
         // would pick is not a question worth leaving open.
         builder.Services.AddSingleton(sp => new ApiTokenRateLimiter(cfg, sp.GetRequiredService<TimeProvider>()));
-        builder.Services.AddSingleton<ReservationService>();
+        builder.Services.AddSingleton(sp => new ReservationService(
+            sp.GetRequiredService<BackendRegistry>(),
+            sp.GetRequiredService<ReservationStore>(),
+            sp.GetRequiredService<BanStore>(),
+            sp.GetRequiredService<TimeProvider>(),
+            sp.GetRequiredService<DrainRegistry>()));
         builder.Services.AddHostedService<RegistrySweeper>();
         if (withMasterServer) builder.Services.AddHostedService<MasterServerBroadcaster>();
     }

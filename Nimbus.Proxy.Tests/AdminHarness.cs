@@ -107,7 +107,7 @@ internal sealed class AdminHarness : IAsyncDisposable
 
         long id = Interlocked.Increment(ref nextSessionId);
         var session = new ProxySession(id, Cfg, serverSide, cts.Token, Proxy.Stickies, Proxy.Registry,
-            Proxy.UdpOverrides, Proxy.Events, Proxy.Bans, Proxy.Whitelist);
+            Proxy.UdpOverrides, Proxy.Events, Proxy.Bans, Proxy.Whitelist, Proxy.Router);
         Proxy.Sessions[id] = session;
         var running = runner.RunAsync(session, serverSide);
 

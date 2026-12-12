@@ -177,6 +177,13 @@ internal sealed class TransfersConfig
 
     // Re-enables the old live TCP splice experiment. Leave this off for normal servers.
     public bool EnableUnsafeSeamlessSplice { get; set; } = false;
+
+    // How long a redirect transfer keeps the client socket open after writing the redirect
+    // frame, so the client has time to process it before the proxy tears the session down.
+    // The teardown itself runs off the caller's path, so an evacuation walking a hundred
+    // sessions is not serialized on this window. Tests with in-memory fake clients set it to
+    // 0; production keeps the documented 250ms courtesy. Clamped to [0, 5000] at use site.
+    public int RedirectSettleDelayMs { get; set; } = 250;
 }
 
 internal sealed class AdminConfig

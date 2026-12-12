@@ -41,6 +41,32 @@ public static class Endpoints
         // Network snapshot.
         app.MapGet("/api/servers", (BackendRegistry reg) => Results.Ok(reg.Snapshot()));
 
+        // Drain cordon. The proxy's admin `drain` command updates its local router set and then
+        // propagates here so the registry mint gate refuses new tickets for the backend and
+        // every other proxy learns the cordon through /api/servers. Drain never touches the
+        // sessions already on the backend; evacuation is the separate sweep.
+        app.MapPost("/api/drain", async (HttpContext ctx, DrainRegistry drains) =>
+        {
+            DrainServerRequest? req;
+            try { req = await ctx.Request.ReadFromJsonAsync<DrainServerRequest>(); }
+            catch { return Results.BadRequest(new DrainServerResponse { Ok = false, Error = "malformed body" }); }
+
+            if (req is null || string.IsNullOrWhiteSpace(req.ServerId))
+                return Results.BadRequest(new DrainServerResponse { Ok = false, Error = "ServerId required" });
+
+            bool changed = req.Drained ? drains.Drain(req.ServerId) : drains.Undrain(req.ServerId);
+            return Results.Ok(new DrainServerResponse
+            {
+                Ok = true,
+                ServerId = req.ServerId,
+                Drained = req.Drained,
+                Changed = changed,
+            });
+        });
+
+        app.MapGet("/api/drains", (DrainRegistry drains) =>
+            Results.Ok(new DrainListResponse { Ok = true, Drained = drains.List().ToList() }));
+
         // Reservations. The mint rules live in ReservationService because the proxy's embedded
         // mode reaches them without passing through here; this handler is the HTTP dress on
         // them (parse, map the refusal to a status code).
@@ -76,6 +102,9 @@ public static class Endpoints
                 ReservationMintStatus.Banned
                     => Results.Json(new ReservationResponse { Ok = false, Error = "player is banned from the target server" },
                         statusCode: StatusCodes.Status403Forbidden),
+                ReservationMintStatus.Drained
+                    => Results.Json(new ReservationResponse { Ok = false, Error = "target server is drained" },
+                        statusCode: StatusCodes.Status409Conflict),
                 _ => Results.Ok(new ReservationResponse { Ok = true, Reservation = result.Reservation }),
             };
         });

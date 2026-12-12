@@ -273,7 +273,7 @@ public class InProcRegistryClientTests
     }
 
     [Fact]
-    public async Task TwoMintsForTheSamePlayer_GetDistinctIds()
+    public async Task TwoMintsForTheSamePlayerAndTarget_InsideTheTtl_ReturnTheSameTicket()
     {
         var e = Embedded.Create();
         e.Heartbeat("creative");
@@ -281,11 +281,33 @@ public class InProcRegistryClientTests
         var first = await e.Client.MintReservationAsync(Uid, "alice", "creative", null, Ct);
         var second = await e.Client.MintReservationAsync(Uid, "alice", "creative", null, Ct);
 
-        // Ids key the store, so a collision would have the second mint overwrite the first and
-        // leave one of the two players holding a ticket that was already consumed.
-        Assert.NotEqual(first!.Id, second!.Id);
+        // The registry dedups by (player, target) while the ticket is live: a repeat request
+        // is the same admission credential, not a second ticket that could be consumed first
+        // and leave the late landing with an invalid reservation.
+        Assert.Equal(first!.Id, second!.Id);
         Assert.NotNull(e.Reservations.Peek(first.Id));
-        Assert.NotNull(e.Reservations.Peek(second.Id));
+        Assert.Single(e.Reservations.Active());
+
+        // After the ticket is consumed the next request mints a fresh one.
+        Assert.NotNull(e.Reservations.Consume(first.Id, "creative"));
+        var third = await e.Client.MintReservationAsync(Uid, "alice", "creative", null, Ct);
+        Assert.NotEqual(first.Id, third!.Id);
+    }
+
+    [Fact]
+    public async Task AMintForADrainedTarget_IsRefusedAndStoresNothing()
+    {
+        var e = Embedded.Create();
+        e.Heartbeat("creative");
+
+        Assert.True(await e.Client.SetDrainedAsync("creative", true, Ct));
+        Assert.Null(await e.Client.MintReservationAsync(Uid, "alice", "creative", null, Ct));
+        Assert.Null(e.Reservations.ConsumeByUid(Uid, "creative"));
+        Assert.Empty(e.Reservations.Active());
+
+        // Undraining restores issuance.
+        Assert.True(await e.Client.SetDrainedAsync("creative", false, Ct));
+        Assert.NotNull(await e.Client.MintReservationAsync(Uid, "alice", "creative", null, Ct));
     }
 
     // ---- the routing snapshot ----

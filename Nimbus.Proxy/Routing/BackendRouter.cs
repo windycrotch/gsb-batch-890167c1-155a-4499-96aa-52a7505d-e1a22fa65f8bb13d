@@ -86,6 +86,10 @@ internal sealed class BackendRouter
             if (b == null) { lastSkipReason = $"{c.ServerId} not in registry"; continue; }
             if (b.Stale) { lastSkipReason = $"{c.ServerId} stale"; continue; }
             if (b.Maintenance) { lastSkipReason = $"{c.ServerId} in maintenance"; continue; }
+            // The registry-wide drain set reaches this proxy through the snapshot, so a cordon
+            // applied by another proxy/operator is honored here even before the local admin
+            // drain command updated this router's own set.
+            if (b.Drained) { lastSkipReason = $"{c.ServerId} drained"; continue; }
             if (b.MaxPlayers > 0 && b.Players >= b.MaxPlayers) { lastSkipReason = $"{c.ServerId} full ({b.Players}/{b.MaxPlayers})"; continue; }
             viable.Add(c);
         }

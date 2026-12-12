@@ -34,6 +34,7 @@ internal sealed partial class ProxySession : IPlayer
     private readonly FrameSniffer? sniffS2C;
     private readonly StickyRouteTable? stickies;
     private readonly IRegistryClient? registry;
+    private readonly BackendRouter? router;
     private readonly UdpRouteOverrides? udpOverrides;
     private readonly EventBus? events;
 
@@ -87,7 +88,8 @@ internal sealed partial class ProxySession : IPlayer
 
     public ProxySession(long id, ProxyConfig cfg, TcpClient client, CancellationToken stopToken,
         StickyRouteTable? stickies = null, IRegistryClient? registry = null, UdpRouteOverrides? udpOverrides = null,
-        EventBus? events = null, BanCache? bans = null, WhitelistCache? whitelist = null)
+        EventBus? events = null, BanCache? bans = null, WhitelistCache? whitelist = null,
+        BackendRouter? router = null)
     {
         Id = id;
         this.cfg = cfg;
@@ -100,6 +102,7 @@ internal sealed partial class ProxySession : IPlayer
         this.clientRemote = DescribeClient(this.clientAddress);
         this.stickies = stickies;
         this.registry = registry;
+        this.router = router;
         this.udpOverrides = udpOverrides;
         this.events = events;
         this.bans = bans;

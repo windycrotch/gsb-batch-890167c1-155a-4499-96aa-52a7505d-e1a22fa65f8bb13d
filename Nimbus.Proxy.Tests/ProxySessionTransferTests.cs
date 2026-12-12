@@ -1,3 +1,6 @@
+using System.Diagnostics;
+using Nimbus.Registry.Services;
+using Nimbus.Shared.Models;
 using Xunit;
 
 namespace Nimbus.Proxy.Tests;
@@ -647,5 +650,101 @@ public class ProxySessionTransferTests
         // The redirect packet is already on the wire by then. Reporting it as failed would be a
         // lie the operator would act on.
         Assert.Null(fail);
+    }
+
+    // ---- drain gate and the 200-session budget ----
+
+    [Fact]
+    public async Task ARedirectToADrainedBackend_IsRefusedAtTheGate_AndTheSessionStaysUsable()
+    {
+        using var harness = await SessionHarness.StartAsync("hub", "creative");
+        await harness.IdentifyAsync("uid-1", "alice");
+        await SessionHarness.WaitForAsync(() => harness.Backends["hub"].Sent("uid-1"), "the join never reached hub");
+
+        // The operator cordons the destination after the session is live.
+        harness.Router.Drain("creative");
+
+        var fail = await harness.Session.RequestRedirectAsync(harness.Endpoint("creative"),
+            registry: null, reason: "evacuation", failOnRegistryError: false);
+
+        // The gate fires before mint, staging or writing the redirect: the player stays on hub.
+        Assert.Equal("target 'creative' is drained", fail);
+        Assert.Empty(harness.Stickies.Snapshot());
+        Assert.Null(ForgedFrames.Redirect(await harness.ReadFromProxyAsync(500)));
+        Assert.False(harness.Running.IsCompleted, "a drain refusal must leave the working session intact");
+
+        // Once the cordon lifts the same session can transfer again (the closed-session/swap-lock
+        // paths are not involved because the refusal happened before any teardown).
+        harness.Router.Undrain("creative");
+        var second = await harness.Session.RequestRedirectAsync(harness.Endpoint("creative"),
+            registry: null, reason: "evacuation", failOnRegistryError: false);
+        Assert.Null(second);
+        Assert.Single(harness.Stickies.Snapshot());
+        Assert.NotNull(ForgedFrames.Redirect(await harness.ReadFromProxyAsync(2000)));
+    }
+
+    [Fact]
+    public async Task TwoHundredConcurrentEmbeddedMintsAndConsumes_MeetTheLatencyBudget()
+    {
+        // The production embedded adapter over the real registry stores: the same objects the
+        // proxy uses in embedded deployments, no sockets and no mocks between the caller and the
+        // deduping store.
+        var clock = TimeProvider.System;
+        var backends = new BackendRegistry(new Nimbus.Registry.RegistryConfig(), clock);
+        backends.Upsert(new BackendHeartbeat
+        {
+            ServerId = "creative",
+            DisplayName = "creative",
+            PublicHost = "127.0.0.1",
+            PublicPort = 42420,
+            MaxPlayers = 32,
+        });
+        var reservations = new ReservationStore(clock);
+        var stores = new RegistryStores
+        {
+            Backends = backends,
+            Reservations = reservations,
+            Intents = new TransferIntentStore(clock),
+            Bans = new BanStore(clock),
+            Whitelist = new WhitelistStore(clock),
+            Tokens = new ApiTokenStore(clock),
+        };
+        var client = new InProcRegistryClient(stores, new Nimbus.Proxy.RegistryConfig { ProxyId = "perf" }, clock);
+
+        const int sessions = 200;
+        var mintMs = new double[sessions];
+        var landMs = new double[sessions];
+
+        await Task.WhenAll(Enumerable.Range(0, sessions).Select(i =>
+        {
+            string uid = $"session-{i:D3}";
+            return Task.Run(async () =>
+            {
+                var sw = Stopwatch.StartNew();
+                var ticket = await client.MintReservationAsync(uid, "player", "creative", "load", CancellationToken.None);
+                sw.Stop();
+                Assert.NotNull(ticket);
+                mintMs[i] = sw.Elapsed.TotalMilliseconds;
+
+                var sw2 = Stopwatch.StartNew();
+                var landed = reservations.ConsumeByUid(uid, "creative");
+                sw2.Stop();
+                Assert.NotNull(landed);
+                landMs[i] = sw2.Elapsed.TotalMilliseconds;
+            });
+        }));
+
+        Assert.True(Percentile(mintMs, 0.95) <= 50, $"mint P95 {Percentile(mintMs, 0.95):F3}ms");
+        Assert.True(Percentile(mintMs, 0.99) <= 150, $"mint P99 {Percentile(mintMs, 0.99):F3}ms");
+        Assert.True(Percentile(landMs, 0.95) <= 50, $"landing P95 {Percentile(landMs, 0.95):F3}ms");
+        Assert.True(Percentile(landMs, 0.99) <= 150, $"landing P99 {Percentile(landMs, 0.99):F3}ms");
+        Assert.Empty(reservations.Active());
+    }
+
+    private static double Percentile(double[] samples, double percentile)
+    {
+        var sorted = samples.OrderBy(x => x).ToArray();
+        int index = Math.Clamp((int)Math.Ceiling(percentile * sorted.Length) - 1, 0, sorted.Length - 1);
+        return sorted[index];
     }
 }

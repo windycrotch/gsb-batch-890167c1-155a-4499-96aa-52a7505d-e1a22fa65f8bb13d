@@ -94,6 +94,11 @@ internal sealed class EvacuateCommand : IAdminCommand
 
         Log.Info($"evacuate: {source} done, {sweep.Moved} moved, {sweep.Failed} failed, {sweep.Skipped} skipped");
 
+        // `completed` says the sweep walked its whole snapshot inside the budget. The evacuation
+        // itself is only fully done when every matched session actually moved; failed/skipped
+        // players stayed on the source and a second evacuate picks exactly those up.
+        bool evacuationComplete = sweep.Completed && sweep.Failed == 0 && sweep.Skipped == 0;
+
         return new
         {
             ok = true,
@@ -104,12 +109,14 @@ internal sealed class EvacuateCommand : IAdminCommand
             drained,
             warning,
             completed = sweep.Completed,
+            evacuationComplete,
             counts = new
             {
                 matched = onSource.Count,
                 moved = sweep.Moved,
                 failed = sweep.Failed,
                 skipped = sweep.Skipped,
+                remaining = sweep.Failed + sweep.Skipped,
             },
             sessions = sweep.Entries,
         };
@@ -159,9 +166,7 @@ internal sealed class EvacuateCommand : IAdminCommand
             }
             anyAttempted = true;
 
-            var (target, targetRefusal) = fixedTarget != null
-                ? (fixedTarget, null)
-                : await ChooseTargetAsync(ctx, source).ConfigureAwait(false);
+            var (target, targetRefusal, selectionNote) = await SelectSweepTargetAsync(ctx, source, fixedTarget).ConfigureAwait(false);
             if (target == null)
             {
                 failed++;
@@ -181,7 +186,7 @@ internal sealed class EvacuateCommand : IAdminCommand
             if (failReason == null)
             {
                 moved++;
-                entries.Add(Entry(session, "moved", target, modeUsed, null));
+                entries.Add(Entry(session, "moved", target, modeUsed, null, selectionNote));
             }
             else
             {
@@ -191,6 +196,53 @@ internal sealed class EvacuateCommand : IAdminCommand
         }
 
         return new Sweep(moved, failed, skipped, completed, entries);
+    }
+
+    // Chooses the destination for one session of the sweep. A named --to target is re-checked
+    // per player: if it is drained, stale, or put in maintenance while the sweep is walking,
+    // later players are rerouted through the router to another viable backend instead of being
+    // sent at the dying target (which would trigger redirect retries). With no fixed target the
+    // router is asked per session exactly as before, so capacity/health changes mid-sweep move
+    // later players along. Returns a note when a mid-sweep switch happened.
+    private static async Task<(BackendEndpoint? target, string? refusal, string? note)> SelectSweepTargetAsync(
+        AdminContext ctx, string source, BackendEndpoint? fixedTarget)
+    {
+        if (fixedTarget is null)
+        {
+            var (auto, autoRefusal) = await ChooseTargetAsync(ctx, source).ConfigureAwait(false);
+            return (auto, autoRefusal, null);
+        }
+
+        string? fixedProblem = await FixedTargetProblemAsync(ctx, fixedTarget).ConfigureAwait(false);
+        if (fixedProblem is null)
+            return (fixedTarget, null, null);
+
+        Log.Warn($"evacuate: fixed target '{fixedTarget.ServerId}' became unavailable mid-sweep ({fixedProblem}); " +
+                 "rerouting remaining players via the router");
+        var (alternative, alternativeRefusal) = await ChooseTargetAsync(ctx, source).ConfigureAwait(false);
+        if (alternative == null)
+            return (null, $"fixed target '{fixedTarget.ServerId}' is {fixedProblem} and no alternative backend is available: {alternativeRefusal}", null);
+        return (alternative, null, $"named target '{fixedTarget.ServerId}' became {fixedProblem}; rerouted to '{alternative.ServerId}'");
+    }
+
+    // Why the once-valid fixed target must not receive the next player, or null when it still
+    // can. The local drain set is the warm, immediately-updated authority; registry health
+    // (stale/maintenance) comes from the same resolve path the top-of-command check uses.
+    private static async Task<string?> FixedTargetProblemAsync(AdminContext ctx, BackendEndpoint target)
+    {
+        if (!string.IsNullOrEmpty(target.ServerId) && ctx.Proxy.Router.IsDrained(target.ServerId))
+            return "drained";
+
+        if (ctx.Proxy.Registry != null && !string.IsNullOrEmpty(target.ServerId))
+        {
+            using var cts = CancellationTokenSource.CreateLinkedTokenSource(ctx.StopToken);
+            cts.CancelAfter(TimeSpan.FromSeconds(ctx.Proxy.RegistryCfg.HttpTimeoutSeconds + 1));
+            var b = await ctx.Proxy.Registry.ResolveByServerIdAsync(target.ServerId, cts.Token).ConfigureAwait(false);
+            if (b is null) return "unknown in registry";
+            if (b.Stale) return "stale (no recent heartbeat)";
+            if (b.Maintenance) return "in maintenance";
+        }
+        return null;
     }
 
     // The same target checks swap makes, in the same order, so a name that swap would refuse is
@@ -235,7 +287,8 @@ internal sealed class EvacuateCommand : IAdminCommand
             : $"the only healthy backend the router offers is {source} itself");
     }
 
-    private static object Entry(ProxySession session, string outcome, BackendEndpoint? target, string? mode, string? reason)
+    private static object Entry(ProxySession session, string outcome, BackendEndpoint? target, string? mode, string? reason,
+        string? note = null)
         => new
         {
             id = session.Id,
@@ -245,6 +298,8 @@ internal sealed class EvacuateCommand : IAdminCommand
             target = target == null ? null : (string.IsNullOrEmpty(target.ServerId) ? target.ToString() : target.ServerId),
             mode,
             reason,
+            // Non-fatal annotation, e.g. a mid-sweep reroute away from a drained named target.
+            note,
         };
 
     // One probe per distinct address for the whole sweep. Without it a hundred players moving to

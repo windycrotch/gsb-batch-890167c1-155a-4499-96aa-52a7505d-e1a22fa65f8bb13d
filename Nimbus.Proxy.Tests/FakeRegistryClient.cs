@@ -40,6 +40,20 @@ internal sealed class FakeRegistryClient : IRegistryClient
     /// <summary>Backends ResolveByServerIdAsync knows about, keyed by serverId.</summary>
     public Dictionary<string, BackendSnapshot> Backends = new(StringComparer.OrdinalIgnoreCase);
 
+    /// <summary>Drain set the drain command propagated to this registry double.</summary>
+    public HashSet<string> Drained = new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>Every drain propagation call, in order: (serverId, drained).</summary>
+    public readonly List<(string ServerId, bool Drained)> DrainCalls = new();
+
+    public Task<bool> SetDrainedAsync(string serverId, bool drained, CancellationToken ct)
+    {
+        lock (DrainCalls) DrainCalls.Add((serverId, drained));
+        if (drained) Drained.Add(serverId);
+        else Drained.Remove(serverId);
+        return Task.FromResult(true);
+    }
+
     /// <summary>How many times a target has been resolved. Zero after an intent was handled tells
     /// a test the intent was dropped before the dispatcher went looking for a backend.</summary>
     public int Resolves;

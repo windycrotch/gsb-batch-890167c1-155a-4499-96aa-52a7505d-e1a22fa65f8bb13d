@@ -143,6 +143,8 @@ public static class RegistryStateFiles
     public const string BansFileName = "nimbus.bans.json";
     public const string WhitelistFileName = "nimbus.whitelist.json";
     public const string TokensFileName = "nimbus.tokens.json";
+    public const string ReservationsFileName = "nimbus.reservations.json";
+    public const string DrainsFileName = "nimbus.drained-servers.json";
 
     public static RegistryStateFile<NetworkBan> Bans(string? stateDir, ILogger? log = null)
         => new(Path.Combine(Resolve(stateDir), BansFileName), log);
@@ -154,6 +156,16 @@ public static class RegistryStateFiles
     // be able to take the ban list down with it. What it holds is hashes, never secrets.
     public static RegistryStateFile<ApiToken> Tokens(string? stateDir, ILogger? log = null)
         => new(Path.Combine(Resolve(stateDir), TokensFileName), log);
+
+    // Unconsumed tickets. A proxy/registry restart must not invalidate transfers already in
+    // flight, and restoring them keeps the (player, target) dedup rule working across restart.
+    public static RegistryStateFile<TransferReservation> Reservations(string? stateDir, ILogger? log = null)
+        => new(Path.Combine(Resolve(stateDir), ReservationsFileName), log);
+
+    // The operator cordon set. The proxy also keeps its own drain file for routing without the
+    // registry; this one is the registry-side authority the mint gate reads.
+    public static RegistryStateFile<string> Drains(string? stateDir, ILogger? log = null)
+        => new(Path.Combine(Resolve(stateDir), DrainsFileName), log);
 
     // An unset directory means the working directory, which is where nimbus.registry.toml is
     // read from as well.

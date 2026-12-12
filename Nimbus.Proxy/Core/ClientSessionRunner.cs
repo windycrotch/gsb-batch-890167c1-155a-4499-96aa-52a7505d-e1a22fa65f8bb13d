@@ -120,6 +120,14 @@ internal sealed class ClientSessionRunner
                 Log.Warn($"[s{session.Id}] sticky route to {known.Target} dropped: uid {uid} is not whitelisted on it; routing normally instead");
                 return false;
             }
+            if (IsDrained(known.Target))
+            {
+                // The route was staged before the cordon landed. Consuming it would open an
+                // upstream to a backend that must take no new landings, so discard the route and
+                // let SelectOrderedAsync pick a non-drained candidate.
+                Log.Warn($"[s{session.Id}] sticky route to {known.Target} dropped: target is drained; routing normally instead");
+                return false;
+            }
             target = known.Target;
             Log.Trace($"[s{session.Id}] sticky route by uid {uid} -> {known.Target} ({known.Reason})");
             return true;
@@ -140,6 +148,11 @@ internal sealed class ClientSessionRunner
             Log.Warn($"[s{session.Id}] sticky route to {route.Target} dropped: uid {route.Uid} is not whitelisted on it; routing normally instead");
             return false;
         }
+        if (IsDrained(route.Target))
+        {
+            Log.Warn($"[s{session.Id}] address-matched sticky route to {route.Target} dropped: target is drained; routing normally instead");
+            return false;
+        }
         target = route.Target;
         // The player behind this route is a guess until Identification turns up. The session
         // checks it then and puts the route back if we handed it to the wrong person.
@@ -154,6 +167,11 @@ internal sealed class ClientSessionRunner
     // with no ServerId carries no scope a ban could be matched against.
     private bool IsBannedFrom(string uid, BackendEndpoint target)
         => bans != null && !string.IsNullOrEmpty(target.ServerId) && bans.FindBlocking(uid, target.ServerId) != null;
+
+    // A staged route whose target was cordoned after staging must not be consumed: the normal
+    // router selection below filters the same drained set and picks a healthy candidate.
+    private bool IsDrained(BackendEndpoint target)
+        => !string.IsNullOrEmpty(target.ServerId) && router.IsDrained(target.ServerId);
 
     // Same discard for a target that requires a whitelist entry this uid does not hold. The
     // player falls back to normal routing rather than being refused outright, which is what the

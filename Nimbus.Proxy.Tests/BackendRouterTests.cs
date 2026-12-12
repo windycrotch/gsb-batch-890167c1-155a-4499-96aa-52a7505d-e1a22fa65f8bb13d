@@ -124,6 +124,51 @@ public class BackendRouterTests
     }
 
     [Fact]
+    public async Task DrainSet_RestoresFromThePersistentFile_WhenTheProxyRestarts()
+    {
+        var dir = Path.Combine(Path.GetTempPath(), "nimbus-router-drain-" + Guid.NewGuid().ToString("N"));
+        var file = Path.Combine(dir, "nimbus.drain-state.json");
+        try
+        {
+            new PersistentDrainStore(file).Save(new[] { "alpha" });
+
+            // A restart builds a fresh router with a fresh store over the same file; nothing is
+            // carried in memory.
+            var restarted = new BackendRouter(Config("alpha", "beta"), registry: null,
+                new PersistentDrainStore(file));
+
+            Assert.True(restarted.IsDrained("alpha"));
+            Assert.Equal(new[] { "alpha" }, restarted.ListDrained());
+
+            var (ordered, reason) = await restarted.SelectOrderedAsync(CancellationToken.None);
+            Assert.Null(reason);
+            Assert.Equal(new[] { "beta" }, ordered.Select(b => b.ServerId));
+        }
+        finally
+        {
+            try { Directory.Delete(dir, recursive: true); } catch { /* best effort */ }
+        }
+    }
+
+    [Fact]
+    public async Task Snapshot_DrainedFlag_FiltersTheBackendEvenWithoutLocalDrainState()
+    {
+        // Another proxy/operator cordoned alpha and the registry carries the flag in the snapshot.
+        var registry = new FakeRegistryClient
+        {
+            Snapshot = Snapshot(
+                new BackendSnapshot { ServerId = "alpha", Drained = true, MaxPlayers = 32 },
+                Healthy("beta")),
+        };
+        var router = new BackendRouter(Config("alpha", "beta"), registry);
+
+        var (ordered, _) = await router.SelectOrderedAsync(CancellationToken.None);
+
+        Assert.Equal(new[] { "beta" }, ordered.Select(b => b.ServerId));
+        Assert.False(router.IsDrained("alpha"), "the snapshot flag is health filtering, not the local cordon set");
+    }
+
+    [Fact]
     public async Task SelectAsync_ReturnsTheFirstViableCandidate()
     {
         var registry = new FakeRegistryClient

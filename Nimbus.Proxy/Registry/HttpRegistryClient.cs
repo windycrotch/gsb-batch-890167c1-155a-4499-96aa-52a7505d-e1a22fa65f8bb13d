@@ -136,6 +136,36 @@ internal sealed class HttpRegistryClient : IRegistryClient, IDisposable
         return null;
     }
 
+    public async Task<bool> SetDrainedAsync(string serverId, bool drained, CancellationToken ct)
+    {
+        try
+        {
+            var request = new DrainServerRequest { ServerId = serverId, Drained = drained };
+            byte[] body = JsonSerializer.SerializeToUtf8Bytes(request);
+            const string path = "api/drain";
+            using var msg = new HttpRequestMessage(HttpMethod.Post, path) { Content = new ByteArrayContent(body) };
+            msg.Content.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("application/json");
+            Sign(msg, "POST", "/" + path, body);
+
+            using var resp = await http.SendAsync(msg, ct).ConfigureAwait(false);
+            if (!resp.IsSuccessStatusCode)
+            {
+                string detail = await SafeReadAsync(resp).ConfigureAwait(false);
+                Log.Warn($"registry POST /{path} -> {(int)resp.StatusCode} {resp.ReasonPhrase} {detail}");
+                return false;
+            }
+            var parsed = await resp.Content.ReadFromJsonAsync<DrainServerResponse>(cancellationToken: ct).ConfigureAwait(false);
+            return parsed?.Ok ?? false;
+        }
+        catch (Exception ex)
+        {
+            // The proxy-local router set is already updated and persisted, so a failed
+            // propagation only costs the registry-wide mint backstop, not this proxy's routing.
+            Log.Warn($"registry drain propagation failed for '{serverId}' ({drained}): {ex.GetType().Name}: {ex.Message}");
+            return false;
+        }
+    }
+
     // Drain all pending transfer intents from the registry. Each intent is delivered at most
     // once across the network of proxies, so whichever proxy polls first wins. Returns an
     // Empty list on registry error. The dispatcher logs the poll failure.

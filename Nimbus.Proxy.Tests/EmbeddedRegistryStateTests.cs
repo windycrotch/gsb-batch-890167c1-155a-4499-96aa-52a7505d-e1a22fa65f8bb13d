@@ -112,4 +112,72 @@ public sealed class EmbeddedRegistryStateTests : IDisposable
         // working directory still finds yesterday's bans.
         Assert.True(File.Exists(Path.Combine(AppContext.BaseDirectory, relativeDir, RegistryStateFiles.BansFileName)));
     }
+
+    [Fact]
+    public async Task AnUnexpiredTicketAndTheDrainSet_SurviveARestart_AndDedupStillHolds()
+    {
+        const string uid = "uid-recover";
+        string ticketId;
+
+        await using (var host = ProxyRegistryHost.Build(Config(), CancellationToken.None))
+        {
+            Assert.NotNull(host.Stores);
+            host.Stores!.Backends.Upsert(new BackendHeartbeat
+            {
+                ServerId = "creative",
+                DisplayName = "creative",
+                PublicHost = "127.0.0.1",
+                PublicPort = 42420,
+                MaxPlayers = 32,
+            });
+
+            var first = await host.Client!.MintReservationAsync(uid, "alice", "creative", "evacuation", CancellationToken.None);
+            Assert.NotNull(first);
+            ticketId = first!.Id;
+
+            // Dedup before the restart: the repeat request is the same ticket.
+            var repeat = await host.Client.MintReservationAsync(uid, "alice", "creative", "evacuation", CancellationToken.None);
+            Assert.Equal(ticketId, repeat!.Id);
+
+            Assert.True(await host.Client.SetDrainedAsync("creative", true, CancellationToken.None));
+
+            Assert.True(File.Exists(Path.Combine(dir, RegistryStateFiles.ReservationsFileName)));
+            Assert.True(File.Exists(Path.Combine(dir, RegistryStateFiles.DrainsFileName)));
+        }
+
+        // Simulate the proxy coming back up: a fresh embedded host over the same state dir.
+        await using var restarted = ProxyRegistryHost.Build(Config(), CancellationToken.None);
+        Assert.NotNull(restarted.Stores);
+
+        // The cordon set is restored at the registry authority...
+        Assert.True(restarted.Stores!.Drains.IsDrained("creative"));
+        // ...and the unexpired ticket is restored as the single live ticket for its key.
+        var restored = Assert.Single(restarted.Stores.Reservations.Active());
+        Assert.Equal(ticketId, restored.Id);
+
+        // While still drained a repeat mint is refused rather than returning the ticket, because
+        // drain is an admission rule.
+        Assert.Null(await restarted.Client!.MintReservationAsync(uid, "alice", "creative", "evacuation", CancellationToken.None));
+
+        // Operations repair the backend (undrain + re-heartbeat; backends themselves are
+        // rediscovered by heartbeat and are not state). The repeat request then dedups onto the
+        // RESTORED ticket instead of minting a new one.
+        Assert.True(await restarted.Client.SetDrainedAsync("creative", false, CancellationToken.None));
+        restarted.Stores.Backends.Upsert(new BackendHeartbeat
+        {
+            ServerId = "creative",
+            DisplayName = "creative",
+            PublicHost = "127.0.0.1",
+            PublicPort = 42420,
+            MaxPlayers = 32,
+        });
+
+        var afterRestart = await restarted.Client.MintReservationAsync(uid, "alice", "creative", "evacuation", CancellationToken.None);
+        Assert.Equal(ticketId, afterRestart!.Id);
+
+        // The restored ticket is still consumable by the target landing path.
+        var consumed = restarted.Stores.Reservations.ConsumeByUid(uid, "creative");
+        Assert.NotNull(consumed);
+        Assert.Equal(ticketId, consumed!.Id);
+    }
 }

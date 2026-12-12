@@ -95,4 +95,141 @@ public class ReservationStoreTests
         Assert.Null(store.Peek("res-old"));
         Assert.NotNull(store.Peek("res-new"));
     }
+
+    [Fact]
+    public void GetOrAdd_SameKeyWhileLive_ReturnsTheExistingTicketAndDoesNotAddAnother()
+    {
+        var store = NewStore();
+        var first = Make(id: "res-1");
+        var secondCandidate = Make(id: "res-2");
+
+        var (got1, reused1) = store.GetOrAdd(first);
+        var (got2, reused2) = store.GetOrAdd(secondCandidate);
+
+        Assert.Equal("res-1", got1.Id);
+        Assert.False(reused1);
+        Assert.Equal("res-1", got2.Id);
+        Assert.True(reused2);
+        Assert.Null(store.Peek("res-2"));
+        Assert.Single(store.Active());
+    }
+
+    [Fact]
+    public void GetOrAdd_DifferentKeys_KeepsBothTickets()
+    {
+        var store = NewStore();
+
+        var (a, _) = store.GetOrAdd(Make(id: "res-a", uid: "uid-1"));
+        var (b, _) = store.GetOrAdd(Make(id: "res-b", uid: "uid-2"));
+        var (c, _) = store.GetOrAdd(Make(id: "res-c", target: "backend-2"));
+
+        Assert.Equal("res-a", a.Id);
+        Assert.Equal("res-b", b.Id);
+        Assert.Equal("res-c", c.Id);
+        Assert.Equal(3, store.Active().Count);
+    }
+
+    [Fact]
+    public async Task GetOrAdd_ConcurrentSameKey_ProducesExactlyOneConsumableTicket()
+    {
+        var store = NewStore();
+        const int concurrency = 128;
+
+        var tickets = await Task.WhenAll(Enumerable.Range(0, concurrency).Select(i =>
+            Task.Run(() => store.GetOrAdd(Make(id: $"candidate-{i}")))));
+
+        // Every caller gets the one winning ticket, whichever candidate won the per-key gate.
+        var winnerId = tickets[0].Reservation.Id;
+        Assert.All(tickets, t => Assert.Equal(winnerId, t.Reservation.Id));
+        Assert.Contains(winnerId, Enumerable.Range(0, concurrency).Select(i => $"candidate-{i}"));
+        Assert.Equal(1, tickets.Count(t => !t.Reused));
+        Assert.Single(store.Active());
+        Assert.NotNull(store.Peek(winnerId));
+
+        // The losing candidates were never stored under their own ids.
+        foreach (var id in Enumerable.Range(0, concurrency).Select(i => $"candidate-{i}").Where(id => id != winnerId))
+            Assert.Null(store.Peek(id));
+
+        Assert.NotNull(store.ConsumeByUid("uid-1", "backend-1"));
+        Assert.Null(store.ConsumeByUid("uid-1", "backend-1"));
+    }
+
+    [Fact]
+    public void GetOrAdd_AfterConsumeOrExpiry_AllowsAFreshTicket()
+    {
+        var store = NewStore();
+
+        var (first, _) = store.GetOrAdd(Make(id: "res-1"));
+        Assert.NotNull(store.Consume(first.Id, "backend-1"));
+
+        var (afterConsume, reusedAfterConsume) = store.GetOrAdd(Make(id: "res-2"));
+        Assert.Equal("res-2", afterConsume.Id);
+        Assert.False(reusedAfterConsume);
+
+        clock.Advance(TimeSpan.FromSeconds(61));
+        var (afterExpiry, reusedAfterExpiry) = store.GetOrAdd(Make(id: "res-3", expiresAt: Now + 300));
+        Assert.Equal("res-3", afterExpiry.Id);
+        Assert.False(reusedAfterExpiry);
+        Assert.Null(store.Peek("res-2"));
+    }
+
+    [Fact]
+    public void PersistedTickets_RestoreAcrossRestart_AndDedupStillHolds()
+    {
+        var dir = Path.Combine(Path.GetTempPath(), "nimbus-res-store-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var stateFile = RegistryStateFiles.Reservations(dir);
+            var clock1 = new FakeClock();
+            var store1 = new ReservationStore(clock1, stateFile);
+
+            var (ticket, reused) = store1.GetOrAdd(new TransferReservation
+            {
+                Id = "persisted-1",
+                PlayerUid = "uid-1",
+                PlayerName = "alice",
+                SourceServerId = "hub",
+                TargetServerId = "backend-1",
+                ExpiresAtUnix = clock1.NowUnix + 300,
+            });
+            Assert.False(reused);
+            Assert.Equal("persisted-1", ticket.Id);
+
+            // An expired ticket in the file must not be restored as a live dedup hit.
+            store1.Add(new TransferReservation
+            {
+                Id = "persisted-old",
+                PlayerUid = "uid-old",
+                TargetServerId = "backend-1",
+                ExpiresAtUnix = clock1.NowUnix - 1,
+            });
+
+            // Simulate a proxy/registry restart: a brand-new store over the same state file
+            // and the same clock timeline.
+            var clock2 = new FakeClock();
+            var store2 = new ReservationStore(clock2, RegistryStateFiles.Reservations(dir));
+
+            var restored = Assert.Single(store2.Active());
+            Assert.Equal("persisted-1", restored.Id);
+
+            // The dedup rule survives restart: the same key returns the restored ticket.
+            var (again, reusedAgain) = store2.GetOrAdd(new TransferReservation
+            {
+                Id = "new-candidate",
+                PlayerUid = "uid-1",
+                TargetServerId = "backend-1",
+                ExpiresAtUnix = clock2.NowUnix + 300,
+            });
+            Assert.Equal("persisted-1", again.Id);
+            Assert.True(reusedAgain);
+            Assert.Null(store2.Peek("new-candidate"));
+
+            // And the restored ticket is still consumable by the landing path.
+            Assert.NotNull(store2.ConsumeByUid("uid-1", "backend-1"));
+        }
+        finally
+        {
+            try { Directory.Delete(dir, recursive: true); } catch { /* best effort */ }
+        }
+    }
 }

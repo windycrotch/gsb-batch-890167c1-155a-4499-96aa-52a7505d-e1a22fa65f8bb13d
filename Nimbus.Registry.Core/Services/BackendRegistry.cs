@@ -11,11 +11,13 @@ public sealed class BackendRegistry
     private readonly ConcurrentDictionary<string, BackendRecord> _backends = new(StringComparer.OrdinalIgnoreCase);
     private readonly RegistryConfig _cfg;
     private readonly TimeProvider _clock;
+    private readonly DrainRegistry? _drains;
 
-    public BackendRegistry(RegistryConfig cfg, TimeProvider? clock = null)
+    public BackendRegistry(RegistryConfig cfg, TimeProvider? clock = null, DrainRegistry? drains = null)
     {
         _cfg = cfg;
         _clock = clock ?? TimeProvider.System;
+        _drains = drains;
     }
 
     public void Upsert(BackendHeartbeat hb)
@@ -50,6 +52,7 @@ public sealed class BackendRegistry
                 MaxPlayers = hb.MaxPlayers,
                 Tps = hb.Tps,
                 Maintenance = hb.Maintenance,
+                Drained = _drains?.IsDrained(hb.ServerId) ?? false,
                 ReservationRequired = hb.ReservationRequired,
                 LastSeenUnix = rec.LastSeenUnix,
                 Stale = stale,

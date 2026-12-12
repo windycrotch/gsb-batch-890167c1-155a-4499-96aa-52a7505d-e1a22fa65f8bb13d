@@ -19,6 +19,12 @@ internal interface IRegistryClient
 
     Task<BackendSnapshot?> ResolveByServerIdAsync(string serverId, CancellationToken ct);
 
+    // Propagate an operator drain/undrain to the registry's cordon set. The proxy keeps its
+    // own router drain set as the warm routing authority (and persists it locally); this call
+    // makes the registry mint gate refuse tickets for the backend and lets other proxies learn
+    // the cordon via the server snapshot. Best-effort at the call site.
+    Task<bool> SetDrainedAsync(string serverId, bool drained, CancellationToken ct);
+
     Task<List<TransferIntent>> DrainTransferIntentsAsync(CancellationToken ct);
 
     // Network bans. The proxy keeps a local cache of these (BanCache) because the connection

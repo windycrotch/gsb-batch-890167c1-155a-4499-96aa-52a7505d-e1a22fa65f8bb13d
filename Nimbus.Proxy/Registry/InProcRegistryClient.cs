@@ -16,6 +16,7 @@ internal sealed class InProcRegistryClient : IRegistryClient
     private readonly BanStore bans;
     private readonly WhitelistStore whitelist;
     private readonly ApiTokenService tokens;
+    private readonly DrainRegistry drains;
     private readonly RegistryConfig cfg;
     private readonly TimeProvider clock;
 
@@ -25,13 +26,14 @@ internal sealed class InProcRegistryClient : IRegistryClient
         this.intents = stores.Intents;
         this.bans = stores.Bans;
         this.whitelist = stores.Whitelist;
+        this.drains = stores.Drains;
         this.cfg = cfg;
         this.clock = clock ?? TimeProvider.System;
         // Built here rather than resolved: the embedded registry can run with no HTTP listener
         // and therefore no container to resolve from. Both services hold no state of their own,
         // only references to the stores above, so these are the same rules over the same data and
         // not a second source of truth.
-        this.reservations = new ReservationService(stores.Backends, stores.Reservations, stores.Bans, this.clock);
+        this.reservations = new ReservationService(stores.Backends, stores.Reservations, stores.Bans, this.clock, stores.Drains);
         this.tokens = new ApiTokenService(stores.Tokens, this.clock);
     }
 
@@ -65,6 +67,9 @@ internal sealed class InProcRegistryClient : IRegistryClient
             case ReservationMintStatus.Banned:
                 Log.Warn($"in-proc registry: refusing reservation, uid={playerUid} is banned from '{targetServerId}'");
                 break;
+            case ReservationMintStatus.Drained:
+                Log.Warn($"in-proc registry: refusing reservation, target '{targetServerId}' is drained");
+                break;
         }
 
         return Task.FromResult(result.Reservation);
@@ -82,6 +87,9 @@ internal sealed class InProcRegistryClient : IRegistryClient
                 return Task.FromResult<BackendSnapshot?>(b);
         return Task.FromResult<BackendSnapshot?>(null);
     }
+
+    public Task<bool> SetDrainedAsync(string serverId, bool drained, CancellationToken ct)
+        => Task.FromResult(drained ? drains.Drain(serverId) : drains.Undrain(serverId));
 
     public Task<List<TransferIntent>> DrainTransferIntentsAsync(CancellationToken ct)
         => Task.FromResult(intents.Drain());

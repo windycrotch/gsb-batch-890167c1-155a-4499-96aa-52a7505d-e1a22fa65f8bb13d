@@ -45,6 +45,19 @@ internal sealed partial class ProxySession
             return whitelistFail;
         }
 
+        // Warm drain gate against this proxy's router set (the same authority the `drain`
+        // admin command updates and PersistentDrainStore restores). This is the race backstop
+        // for a cordon that lands after the evacuate sweep chose the target: without it the
+        // redirect would stage a route and bounce the player onto a backend that must not take
+        // new landings, which is the redirect-loop failure this whole closure prevents.
+        if (router is not null && !string.IsNullOrEmpty(target.ServerId) && router.IsDrained(target.ServerId))
+        {
+            var drainFail = $"target '{target.ServerId}' is drained";
+            Log.Warn($"[s{Id}] redirect rejected: {drainFail}");
+            ProxyMetrics.RedirectFailed();
+            return drainFail;
+        }
+
         var mintFail = await MintReservationIfPossibleAsync(target, registry, reason ?? "proxy redirect", failOnRegistryError, clientTransferId).ConfigureAwait(false);
         if (mintFail != null) { ProxyMetrics.RedirectFailed(); return mintFail; }
 
@@ -87,22 +100,43 @@ internal sealed partial class ProxySession
             return $"client write failed: {ex.Message}";
         }
 
-        // 250ms is enough for the client to process the in-flight packet and start its own
-        // disconnect before we tear the sockets down.
-        try { await Task.Delay(250, sessionStopToken).ConfigureAwait(false); } catch { /* proxy stopping: the client gets its packet or it does not */ }
-        Close();
         ProxyMetrics.RedirectSucceeded();
         var fromId = currentBackend != null ? (currentBackend.ServerId ?? currentBackend.ToString()) : "?";
         Log.Info($"[s{Id}] {capturedPlayerName ?? "?"}: {fromId} → {target.ServerId ?? target.ToString()} (redirect, {sw.ElapsedMilliseconds}ms)");
         if (events != null)
         {
             var from = currentBackend?.ToServerInfo();
-            // The redirect packet is already on the wire and the session is closed. This is a
-            // notification about something that happened, not a step that can still be undone.
+            // The redirect packet is already on the wire. This is a notification about
+            // something that happened, not a step that can still be undone.
             try { await events.FireAsync(new PlayerTransferredEvent(this, from, target.ToServerInfo(), "redirect")).ConfigureAwait(false); }
             catch { /* the transfer stands whatever the handler thinks of it */ }
         }
+
+        // Give the client a moment to process the in-flight packet and start its own disconnect
+        // before we tear the sockets down. The wait is deliberately NOT awaited by this method:
+        // an evacuation walks many independent sessions in one sweep, and serializing each
+        // player's courtesy window would make a hundred-player sweep take a full window per
+        // player. The teardown still happens on the same schedule for every caller.
+        ScheduleRedirectTeardown();
         return null;
+    }
+
+    // Delayed socket teardown after a redirect frame has been flushed. Extracted so the
+    // courtesy delay never blocks the caller (admin sweep, intent dispatcher, sticky cascade).
+    private void ScheduleRedirectTeardown()
+    {
+        int settleMs = Math.Clamp(cfg.Transfers.RedirectSettleDelayMs, 0, 5000);
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                if (settleMs > 0)
+                    await Task.Delay(settleMs, sessionStopToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) { /* proxy stopping: close now */ }
+            catch { /* a delay failure must not skip the teardown */ }
+            Close();
+        }, sessionStopToken);
     }
 
     // Shared by Redirect and Seamless: pre-mint a Nimbus reservation so the target backend

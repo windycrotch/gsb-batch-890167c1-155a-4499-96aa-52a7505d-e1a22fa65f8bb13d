@@ -20,6 +20,12 @@ public sealed class BackendSnapshot
     public int MaxPlayers { get; set; }
     public double Tps { get; set; }
     public bool Maintenance { get; set; }
+
+    // Operator drain cordon from the registry's DrainRegistry. Distinct from Maintenance
+    // (self-reported by the backend): a drained backend is still heartbeating healthy but must
+    // not receive new landings.
+    public bool Drained { get; set; }
+
     public bool ReservationRequired { get; set; }
     public long LastSeenUnix { get; set; }
     public bool Stale { get; set; }

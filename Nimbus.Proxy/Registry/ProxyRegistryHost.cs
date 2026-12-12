@@ -12,13 +12,19 @@ internal sealed class ProxyRegistryHost : IAsyncDisposable
 {
     private readonly WebApplication? embeddedHost;
 
-    private ProxyRegistryHost(IRegistryClient? client, WebApplication? embeddedHost)
+    private ProxyRegistryHost(IRegistryClient? client, WebApplication? embeddedHost, RegistryStores? stores = null)
     {
         Client = client;
         this.embeddedHost = embeddedHost;
+        Stores = stores;
     }
 
     public IRegistryClient? Client { get; }
+
+    // The real stores behind Client in embedded mode. Tests use this to seed heartbeats and
+    // to assert state that only the stores expose (restored tickets, the drain set). Null in
+    // remote-registry mode, where the host owns only an HTTP client.
+    internal RegistryStores? Stores { get; }
 
     public static ProxyRegistryHost Build(ProxyConfig cfg, CancellationToken stopToken)
     {
@@ -125,17 +131,23 @@ internal sealed class ProxyRegistryHost : IAsyncDisposable
                 Bans = app.Services.GetRequiredService<BanStore>(),
                 Whitelist = app.Services.GetRequiredService<WhitelistStore>(),
                 Tokens = app.Services.GetRequiredService<ApiTokenStore>(),
+                Drains = app.Services.GetRequiredService<DrainRegistry>(),
             };
-            return new ProxyRegistryHost(new InProcRegistryClient(stores, cfg.Registry), app);
+            return new ProxyRegistryHost(new InProcRegistryClient(stores, cfg.Registry), app, stores);
         }
 
         // No listener means no container either, so the stores are built here with the same
         // state files AddNimbusRegistry would have given them. Bans have to outlive a restart
-        // in this mode as much as in any other; it is the default one.
+        // in this mode as much as in any other; it is the default one. Unconsumed reservation
+        // tickets and the drain set are persisted too, so a proxy restart restores both and the
+        // dedup rule keeps working from the restored tickets.
+        var reservationState = RegistryStateFiles.Reservations(coreCfg.StateDir);
+        var drainState = RegistryStateFiles.Drains(coreCfg.StateDir);
+        var drains = new DrainRegistry(drainState);
         var unhosted = new RegistryStores
         {
-            Backends = new BackendRegistry(coreCfg),
-            Reservations = new ReservationStore(),
+            Backends = new BackendRegistry(coreCfg, drains: drains),
+            Reservations = new ReservationStore(state: reservationState),
             Intents = new TransferIntentStore(),
             Bans = new BanStore(state: RegistryStateFiles.Bans(coreCfg.StateDir)),
             Whitelist = new WhitelistStore(state: RegistryStateFiles.Whitelist(coreCfg.StateDir)),
@@ -143,8 +155,9 @@ internal sealed class ProxyRegistryHost : IAsyncDisposable
             // header: an operator preparing a bot on a proxy with no listener still needs the
             // credential, and the registry that will answer it reads the same file.
             Tokens = new ApiTokenStore(state: RegistryStateFiles.Tokens(coreCfg.StateDir)),
+            Drains = drains,
         };
         Log.Info($"registry: embedded (no http listener) proxy_id={cfg.Registry.ProxyId} state_dir={coreCfg.StateDir}");
-        return new ProxyRegistryHost(new InProcRegistryClient(unhosted, cfg.Registry), null);
+        return new ProxyRegistryHost(new InProcRegistryClient(unhosted, cfg.Registry), null, unhosted);
     }
 }

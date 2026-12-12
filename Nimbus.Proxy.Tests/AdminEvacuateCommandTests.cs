@@ -457,6 +457,140 @@ public class AdminEvacuateCommandTests
         Assert.Equal("nimbus.command.evacuate", reply.GetProperty("permission").GetString());
     }
 
+    // ---- convergence: mid-sweep drain, retry of remaining players, scale budget ----
+
+    [Fact]
+    public async Task EvacuateWhenTheNamedTargetIsDrainedMidSweep_ReroutesLaterPlayersToAnotherBackend()
+    {
+        await using var harness = await AdminHarness.StartAsync(
+            cfg => cfg.Try = new List<string> { "hub", "creative", "alpha" },
+            serverIds: new[] { "hub", "creative", "alpha" });
+        using var creative = RegisterTarget(harness, "creative");
+        using var alpha = RegisterTarget(harness, "alpha");
+        var alice = await JoinHubAsync(harness, "uid-1", "alice");
+        var bob = await JoinHubAsync(harness, "uid-2", "bob");
+        var carol = await JoinHubAsync(harness, "uid-3", "carol");
+
+        // The sweep paces starts at 120ms so the drain can land after the first player moved.
+        var sweep = harness.RunAsync(new { cmd = "evacuate", serverId = "hub", to = "creative", paceMs = 120 });
+
+        await AdminHarness.WaitFor(() => harness.Proxy.Stickies.Snapshot().Count >= 1,
+            "the first evacuation transfer never staged its route");
+
+        // Operator cordons the named target while the sweep is still walking.
+        var drainReply = await harness.RunAsync(new { cmd = "drain", serverId = "creative" });
+        Assert.True(drainReply.GetProperty("ok").GetBoolean(), drainReply.ToString());
+
+        var reply = await sweep;
+
+        Assert.True(reply.GetProperty("ok").GetBoolean(), reply.ToString());
+        Assert.True(reply.GetProperty("evacuationComplete").GetBoolean());
+        AssertCounts(reply, matched: 3, moved: 3, failed: 0, skipped: 0);
+
+        var outcomes = Sessions(reply).ToDictionary(s => s.GetProperty("id").GetInt64());
+        // The first player reached the target before the cordon; the later two were rerouted.
+        Assert.Equal("creative", outcomes[alice.Id].GetProperty("target").GetString());
+        Assert.Equal("alpha", outcomes[bob.Id].GetProperty("target").GetString());
+        Assert.Equal("alpha", outcomes[carol.Id].GetProperty("target").GetString());
+        Assert.Contains("rerouted", outcomes[bob.Id].GetProperty("note").GetString());
+        Assert.Contains("drained", outcomes[carol.Id].GetProperty("note").GetString());
+
+        // The drain reached the registry authority as well as the proxy router.
+        Assert.Contains(harness.Registry.DrainCalls, c => c.ServerId == "creative" && c.Drained);
+
+        var routes = harness.Proxy.Stickies.Snapshot();
+        Assert.Equal(3, routes.Count);
+        Assert.Equal(1, routes.Count(r => r.Target.ServerId == "creative"));
+        Assert.Equal(2, routes.Count(r => r.Target.ServerId == "alpha"));
+
+        // The rerouted players went through the normal successful redirect path (their sessions
+        // close for the client reconnect, which is the intended handoff). The no-disconnect-on-
+        // refusal guarantee is pinned by the retry test below and the banned-player test.
+        Assert.Equal("moved", outcomes[bob.Id].GetProperty("outcome").GetString());
+        Assert.Equal("moved", outcomes[carol.Id].GetProperty("outcome").GetString());
+    }
+
+    [Fact]
+    public async Task EvacuateWhenNoAlternativeExists_ReportsIncomplete_AndARerunAfterRepairMovesOnlyTheRemaining()
+    {
+        await using var harness = await AdminHarness.StartAsync(
+            cfg => cfg.Try = new List<string> { "hub", "creative" },
+            serverIds: new[] { "hub", "creative" });
+        var alice = await JoinHubAsync(harness, "uid-1", "alice");
+
+        // Cordoned the only backend the router can offer besides the source.
+        Assert.True((await harness.RunAsync(new { cmd = "drain", serverId = "creative" }))
+            .GetProperty("ok").GetBoolean());
+
+        var first = await harness.RunAsync(new { cmd = "evacuate", serverId = "hub", paceMs = 0 });
+
+        Assert.True(first.GetProperty("ok").GetBoolean(), first.ToString());
+        // The sweep ran, but the evacuation is explicitly unfinished: the player stayed.
+        Assert.False(first.GetProperty("evacuationComplete").GetBoolean());
+        AssertCounts(first, matched: 1, moved: 0, failed: 1, skipped: 0);
+        Assert.Equal(1, first.GetProperty("counts").GetProperty("remaining").GetInt32());
+        Assert.Contains("hub itself", Single(first).GetProperty("reason").GetString());
+        Assert.False(await alice.DroppedAsync(500), "a migration with nowhere to go must not disconnect the player");
+        // The failed sweep never reached the transfer path, so no ticket for the alternative
+        // target was minted (the only mint so far is the player's initial-connect ticket to hub).
+        Assert.DoesNotContain(harness.Registry.MintsSoFar(), m => m.TargetServerId == "creative");
+
+        // Operations repair the cordon; running evacuate again processes the SAME remaining
+        // session (it is still on hub) and moves it, without touching anyone else.
+        Assert.True((await harness.RunAsync(new { cmd = "undrain", serverId = "creative" }))
+            .GetProperty("ok").GetBoolean());
+
+        var second = await harness.RunAsync(new { cmd = "evacuate", serverId = "hub", paceMs = 0 });
+
+        Assert.True(second.GetProperty("ok").GetBoolean(), second.ToString());
+        Assert.True(second.GetProperty("evacuationComplete").GetBoolean());
+        AssertCounts(second, matched: 1, moved: 1, failed: 0, skipped: 0);
+        Assert.Equal("creative", Single(second).GetProperty("target").GetString());
+    }
+
+    [Fact]
+    public async Task EvacuateOneHundredPlayers_CompletesWithinTheBudget_AndEachPlayerRedirectsAtMostThreeTimes()
+    {
+        await using var harness = await AdminHarness.StartAsync(
+            cfg =>
+            {
+                cfg.Try = new List<string> { "hub", "creative" };
+                // The in-memory clients never process the courtesy window; the teardown is
+                // already off the sweep's critical path, and zero keeps the test hermetic.
+                cfg.Transfers.RedirectSettleDelayMs = 0;
+            },
+            serverIds: new[] { "hub", "creative" });
+
+        const int players = 100;
+        for (int i = 0; i < players; i++)
+            await JoinHubAsync(harness, $"evac-{i:D3}", $"player{i}");
+
+        // Canonical order: cordon the source first so no new arrival repopulates it mid-sweep.
+        Assert.True((await harness.RunAsync(new { cmd = "drain", serverId = "hub" }))
+            .GetProperty("ok").GetBoolean());
+
+        var clock = Stopwatch.StartNew();
+        var reply = await harness.RunAsync(new { cmd = "evacuate", serverId = "hub", paceMs = 0 });
+        clock.Stop();
+
+        Assert.True(reply.GetProperty("ok").GetBoolean(), reply.ToString());
+        Assert.True(reply.GetProperty("evacuationComplete").GetBoolean());
+        AssertCounts(reply, matched: players, moved: players, failed: 0, skipped: 0);
+        Assert.True(clock.Elapsed <= TimeSpan.FromSeconds(30),
+            $"evacuating {players} players took {clock.Elapsed.TotalSeconds:F1}s, over the 30s budget");
+
+        // Every player has exactly one staged route from this pass, and the attempts counter
+        // (which the sticky cascade increments and the loop cap enforces) never exceeds 3.
+        var routes = harness.Proxy.Stickies.Snapshot();
+        Assert.Equal(players, routes.Count);
+        Assert.Equal(players, routes.Select(r => r.Uid).Distinct(StringComparer.OrdinalIgnoreCase).Count());
+        Assert.All(routes, r =>
+        {
+            Assert.Equal("creative", r.Target.ServerId);
+            Assert.InRange(r.Attempts, 1, 3);
+        });
+    }
+
     // ---- harness ----
 
     /// <summary>A player on <c>hub</c>, waited on until the session is actually pumped to it:

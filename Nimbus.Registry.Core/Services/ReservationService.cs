@@ -19,9 +19,14 @@ public enum ReservationMintStatus
 
     // A ban covers this (player, target) pair.
     Banned,
+
+    // The target backend is drained (operator cordon): new landings are refused even though
+    // the backend is still heartbeating. Players already on it are unaffected.
+    Drained,
 }
 
-public readonly record struct ReservationMintResult(ReservationMintStatus Status, TransferReservation? Reservation)
+public readonly record struct ReservationMintResult(
+    ReservationMintStatus Status, TransferReservation? Reservation, bool Reused = false)
 {
     public bool Ok => Status == ReservationMintStatus.Ok;
 }
@@ -58,19 +63,26 @@ public sealed class ReservationService
     private readonly BackendRegistry _backends;
     private readonly ReservationStore _reservations;
     private readonly BanStore _bans;
+    private readonly DrainRegistry? _drains;
     private readonly TimeProvider _clock;
 
     public ReservationService(BackendRegistry backends, ReservationStore reservations, BanStore bans,
-        TimeProvider? clock = null)
+        TimeProvider? clock = null, DrainRegistry? drains = null)
     {
         _backends = backends;
         _reservations = reservations;
         _bans = bans;
         _clock = clock ?? TimeProvider.System;
+        _drains = drains;
     }
 
     // Mints and stores the reservation, or says why it refused. Nothing is stored on refusal:
     // an unconsumable reservation would sit in the store until the sweeper noticed it.
+    //
+    // Dedup: a live (unconsumed, unexpired) ticket for the same (PlayerUid, TargetServerId)
+    // is returned as-is, so repeated requests inside the validity window -- including concurrent
+    // ones -- converge on one consumable ticket. A consumed or expired key falls through to a
+    // fresh mint.
     public ReservationMintResult Mint(ReservationMintRequest req)
     {
         if (req is null || string.IsNullOrEmpty(req.PlayerUid) || string.IsNullOrEmpty(req.TargetServerId))
@@ -85,6 +97,12 @@ public sealed class ReservationService
         if (_bans.FindBlocking(req.PlayerUid, req.TargetServerId) is not null)
             return new ReservationMintResult(ReservationMintStatus.Banned, null);
 
+        // Drain is an admission rule, not a routing hint: a drained target must not receive
+        // new landings even from a proxy that has not yet learned the cordon. The check is
+        // before the dedup lookup so a refused request can never create or refresh a ticket.
+        if (_drains is not null && _drains.IsDrained(req.TargetServerId))
+            return new ReservationMintResult(ReservationMintStatus.Drained, null);
+
         // Whitelists get no equivalent backstop: whether coverage is required at all lives in
         // proxy config, and the registry has no way to know which mode a proxy is running.
 
@@ -96,7 +114,7 @@ public sealed class ReservationService
         // this same clock, and stamping from another one puts the mint and the read of it on
         // two different timelines.
         long now = _clock.GetUtcNow().ToUnixTimeSeconds();
-        var reservation = new TransferReservation
+        var candidate = new TransferReservation
         {
             Id = NewId(),
             PlayerUid = req.PlayerUid,
@@ -109,8 +127,9 @@ public sealed class ReservationService
             RealRemotePort = req.RealRemotePort,
             ClientTransferId = req.ClientTransferId ?? "",
         };
-        _reservations.Add(reservation);
-        return new ReservationMintResult(ReservationMintStatus.Ok, reservation);
+
+        var (reservation, reused) = _reservations.GetOrAdd(candidate);
+        return new ReservationMintResult(ReservationMintStatus.Ok, reservation, reused);
     }
 
     // 96 bits from the CSPRNG. Ids key the store, so a collision would have one mint overwrite
