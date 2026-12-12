@@ -17,7 +17,7 @@ func (s *IAMServer) GetIamPolicy(
 	if err := validateGetIamPolicyRequest(request); err != nil {
 		return nil, err
 	}
-	tx := s.client.Single()
+	tx := s.client.ReadOnlyTransaction()
 	defer tx.Close()
 	return s.ReadPolicyInTransaction(ctx, tx, request.GetResource())
 }

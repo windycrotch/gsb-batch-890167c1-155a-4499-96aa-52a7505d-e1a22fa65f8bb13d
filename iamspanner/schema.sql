@@ -12,6 +12,11 @@ CREATE TABLE iam_policy_bindings (
   member ASC,
 );
 
+CREATE TABLE iam_policy_versions (
+  resource STRING(MAX) NOT NULL,
+  version INT64 NOT NULL,
+) PRIMARY KEY (resource);
+
 CREATE UNIQUE INDEX
   iam_policy_bindings_by_member_and_resource
 ON iam_policy_bindings(

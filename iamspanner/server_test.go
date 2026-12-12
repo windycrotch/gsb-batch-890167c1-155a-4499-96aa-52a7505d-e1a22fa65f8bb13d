@@ -87,7 +87,7 @@ func TestServer(t *testing.T) {
 		)
 		assert.NilError(t, err)
 		expected := &iampb.Policy{
-			Etag: []byte("W/0-00000000"),
+			Etag: []byte("W/0-0-00000000"),
 		}
 		actual, err := server.GetIamPolicy(
 			withMembers(ctx, user1),
@@ -163,7 +163,7 @@ func TestServer(t *testing.T) {
 				{Role: "roles/test.admin", Members: []string{user1, user2}},
 				{Role: "roles/test.user", Members: []string{user3}},
 			},
-			Etag: []byte("W/114-946EB3AA"),
+			Etag: []byte("W/1-114-946EB3AA"),
 		}
 		actual, err := server.SetIamPolicy(
 			withMembers(ctx, user1),
@@ -226,14 +226,14 @@ func TestServer(t *testing.T) {
 				{Role: "roles/test.admin", Members: []string{user1, user2}},
 				{Role: "roles/test.user", Members: []string{user3}},
 			},
-			Etag: []byte("W/0-00000000"),
+			Etag: []byte("W/0-0-00000000"),
 		}
 		expected := &iampb.Policy{
 			Bindings: []*iampb.Binding{
 				{Role: "roles/test.admin", Members: []string{user1, user2}},
 				{Role: "roles/test.user", Members: []string{user3}},
 			},
-			Etag: []byte("W/114-946EB3AA"),
+			Etag: []byte("W/1-114-946EB3AA"),
 		}
 		actual, err := server.SetIamPolicy(
 			withMembers(ctx, user1),
@@ -270,14 +270,14 @@ func TestServer(t *testing.T) {
 				{Role: "roles/test.admin", Members: []string{user1, user2}},
 				{Role: "roles/test.user", Members: []string{user3}},
 			},
-			Etag: []byte("W/0-00000000"),
+			Etag: []byte("W/0-0-00000000"),
 		}
 		expected := &iampb.Policy{
 			Bindings: []*iampb.Binding{
 				{Role: "roles/test.admin", Members: []string{user1, user2}},
 				{Role: "roles/test.user", Members: []string{user3}},
 			},
-			Etag: []byte("W/114-946EB3AA"),
+			Etag: []byte("W/1-114-946EB3AA"),
 		}
 		actual, err := server.SetIamPolicy(
 			withMembers(ctx, user1),
@@ -289,7 +289,7 @@ func TestServer(t *testing.T) {
 		assert.NilError(t, err)
 		assert.DeepEqual(t, expected, actual, protocmp.Transform())
 		emptyPolicy := &iampb.Policy{
-			Etag: []byte("W/0-00000000"),
+			Etag: []byte("W/0-0-00000000"),
 		}
 		got, err := server.GetIamPolicy(
 			withMembers(ctx, user1),
@@ -351,7 +351,7 @@ func TestServer(t *testing.T) {
 			Bindings: []*iampb.Binding{
 				{Role: "roles/test.user", Members: []string{user3, user3}},
 			},
-			Etag: []byte("W/0-00000000"),
+			Etag: []byte("W/0-0-00000000"),
 		}
 
 		_, err = server.SetIamPolicy(
@@ -382,7 +382,7 @@ func TestServer(t *testing.T) {
 				{Role: "roles/test.user", Members: []string{user3}},
 				{Role: "roles/test.user", Members: []string{user3}},
 			},
-			Etag: []byte("W/0-00000000"),
+			Etag: []byte("W/0-0-00000000"),
 		}
 
 		_, err = server.SetIamPolicy(
@@ -451,7 +451,7 @@ func TestServer(t *testing.T) {
 				{Role: "roles/test.admin", Members: []string{user1, user2}},
 				{Role: "roles/test.user", Members: []string{user3}},
 			},
-			Etag: []byte("W/114-946EB3AA"),
+			Etag: []byte("W/1-114-946EB3AA"),
 		}
 
 		var calledOne, calledTwo, calledThree bool
@@ -537,7 +537,7 @@ func TestServer(t *testing.T) {
 		assert.NilError(t, err)
 		expected := &iampb.Policy{
 			Bindings: []*iampb.Binding{},
-			Etag:     []byte("W/0-00000000"),
+			Etag:     []byte("W/1-0-00000000"),
 		}
 		actual, err := server.SetIamPolicy(
 			withMembers(ctx, user1),
@@ -596,7 +596,7 @@ func TestServer(t *testing.T) {
 			Bindings: []*iampb.Binding{
 				{Role: "roles/test.admin", Members: []string{user1}},
 			},
-			Etag: []byte("W/0-00000000"),
+			Etag: []byte("W/0-0-00000000"),
 		}
 		_, err = server.SetIamPolicy(
 			withMembers(ctx, user1),
@@ -640,7 +640,7 @@ func TestServer(t *testing.T) {
 			Bindings: []*iampb.Binding{
 				{Role: "roles/test.viewer", Members: []string{user1}},
 			},
-			Etag: []byte("W/0-00000000"),
+			Etag: []byte("W/0-0-00000000"),
 		}
 		_, err = server.SetIamPolicy(
 			withMembers(ctx, user1),
@@ -685,7 +685,7 @@ func TestServer(t *testing.T) {
 			Bindings: []*iampb.Binding{
 				{Role: "roles/test.admin", Members: []string{user1}},
 			},
-			Etag: []byte("W/0-00000000"),
+			Etag: []byte("W/0-0-00000000"),
 		}
 		_, err = server.SetIamPolicy(
 			withMembers(ctx, user1),
@@ -729,7 +729,7 @@ func TestServer(t *testing.T) {
 			Bindings: []*iampb.Binding{
 				{Role: "roles/test.viewer", Members: []string{user1}},
 			},
-			Etag: []byte("W/0-00000000"),
+			Etag: []byte("W/0-0-00000000"),
 		}
 		_, err = server.SetIamPolicy(
 			withMembers(ctx, user1),
@@ -774,7 +774,7 @@ func TestServer(t *testing.T) {
 			Bindings: []*iampb.Binding{
 				{Role: "roles/test.viewer", Members: []string{user1}},
 			},
-			Etag: []byte("W/0-00000000"),
+			Etag: []byte("W/0-0-00000000"),
 		}
 		_, err = server.SetIamPolicy(
 			withMembers(ctx, user1),
