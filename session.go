@@ -56,11 +56,23 @@ type Session struct {
 	// away holds the players who dropped the connection, with the timer
 	// that ends the match if they do not rejoin in time.
 	away map[ds.ID]*time.Timer
+	// seatEpoch is the connection generation that currently owns each seat.
+	// It starts at 1 for the connection present when the session is born and
+	// is bumped every time the player takes the seat over on a new
+	// connection. A disconnect event carrying an older generation is a late
+	// event from a superseded connection and must be fenced.
+	seatEpoch map[ds.ID]uint64
 	// rejoinTokens are the players' secret keys to rejoin, by player index.
 	rejoinTokens [2]string
 	// catchingUp holds the players who rejoined and whose client is not
 	// ready yet: they get the game log once it is, all of it in order.
 	catchingUp map[ds.ID]bool
+
+	// endOnce makes the terminal outcome (and therefore OnGameOver, hence
+	// the external result report) happen at most once, no matter which of
+	// reconnect-timeout, abandon/surrender or a normal game-over reaches the
+	// terminal transition first.
+	endOnce sync.Once
 
 	mu sync.Mutex
 }
@@ -142,8 +154,12 @@ func NewSessionFromSnapshot(arena *Arena) *Session {
 
 		ReconnectGrace: DefaultReconnectGrace,
 		away:           make(map[ds.ID]*time.Timer),
-		catchingUp:     make(map[ds.ID]bool),
-		rejoinTokens:   [2]string{newRejoinToken(), newRejoinToken()},
+		seatEpoch: map[ds.ID]uint64{
+			arena.Players[0].ID: 1,
+			arena.Players[1].ID: 1,
+		},
+		catchingUp:   make(map[ds.ID]bool),
+		rejoinTokens: [2]string{newRejoinToken(), newRejoinToken()},
 	}
 }
 
@@ -172,6 +188,13 @@ func (s *Session) Handle(playerID ds.ID, action api.Action, data json.RawMessage
 	defer s.mu.Unlock()
 
 	if s.closed {
+		return
+	}
+
+	// The match has already converged to its single terminal result: a late
+	// action (a retried surrender, a stale move, a ready from a replaced
+	// client) must not start another end path or deliver a second result.
+	if s.Arena.Phase == GameOverPhase {
 		return
 	}
 
@@ -431,7 +454,12 @@ func (s *Session) advanceIfActingUnitDied(actingID ds.ID) {
 }
 
 // handleSurrender ends the match with the surrendering player losing.
+// It is idempotent: only the first terminal transition reports a result.
 func (s *Session) handleSurrender(playerID ds.ID) {
+	if s.Arena.Phase == GameOverPhase {
+		return
+	}
+
 	u := s.Arena.ActingUnit()
 	if u != nil {
 		s.Log.LogAction(LogAction{
@@ -442,6 +470,8 @@ func (s *Session) handleSurrender(playerID ds.ID) {
 
 	s.Arena.Phase = GameOverPhase
 	s.cancelTimer(s.Arena.ID)
+	s.stopIdleWatch()
+	s.stopAwayTimers()
 
 	s.Arena.FinalizeStats(time.Now())
 
@@ -449,9 +479,20 @@ func (s *Session) handleSurrender(playerID ds.ID) {
 	s.sendToOpponent(playerID, api.OutMessage{Action: api.OppSurrenderedAction, Data: s.Arena.Stats})
 
 	_, loserIdx := s.Arena.PlayerByID(playerID)
-	if s.OnGameOver != nil && loserIdx >= 0 {
-		s.OnGameOver(Result{WinnerIndex: 1 - loserIdx, Reason: EndReasonSurrender})
+	if loserIdx >= 0 {
+		s.fireGameOver(Result{WinnerIndex: 1 - loserIdx, Reason: EndReasonSurrender})
 	}
+}
+
+// fireGameOver delivers the unique terminal result exactly once. Callers
+// must hold s.mu; endOnce also closes the race between the three terminal
+// paths (timeout, abandon/surrender, normal game over).
+func (s *Session) fireGameOver(res Result) {
+	s.endOnce.Do(func() {
+		if s.OnGameOver != nil {
+			s.OnGameOver(res)
+		}
+	})
 }
 
 // advanceGameLoop steps through placement and play phases.
@@ -587,7 +628,7 @@ func (s *Session) startNewRound() {
 
 // checkAndHandleGameOver checks for a winner and sends game-over events.
 func (s *Session) checkAndHandleGameOver() bool {
-	if s.Arena.DisableGameOver {
+	if s.Arena.DisableGameOver || s.Arena.Phase == GameOverPhase {
 		return false
 	}
 
@@ -607,9 +648,9 @@ func (s *Session) checkAndHandleGameOver() bool {
 	s.send(winner.ID, api.OutMessage{Action: api.YouWinAction, Data: s.Arena.Stats})
 	s.Arena.Phase = GameOverPhase
 	s.cancelTimer(s.Arena.ID)
-	if s.OnGameOver != nil {
-		s.OnGameOver(Result{WinnerIndex: 1 - loserIdx, Reason: EndReasonNormal})
-	}
+	s.stopIdleWatch()
+	s.stopAwayTimers()
+	s.fireGameOver(Result{WinnerIndex: 1 - loserIdx, Reason: EndReasonNormal})
 
 	return true
 }

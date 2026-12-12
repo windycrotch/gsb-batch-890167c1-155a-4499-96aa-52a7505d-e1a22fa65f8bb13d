@@ -27,10 +27,48 @@ func (s *Session) RejoinToken(index int) string {
 // HandleDisconnect is called when playerID drops the connection, whether
 // they closed the game (quit) or the connection broke. The match goes on:
 // the player has ReconnectGrace to rejoin, and loses when they do not.
+//
+// This entry treats the event as belonging to the seat's current ownership
+// generation (used by in-process tests and transports without a connection
+// generation). The WebSocket layer uses HandleDisconnectEpoch so a late
+// event from a connection already superseded by a reconnect is fenced.
 func (s *Session) HandleDisconnect(playerID ds.ID, quit bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	s.handleDisconnectLocked(playerID, quit)
+}
+
+// HandleDisconnectEpoch handles a disconnect tagged with the seat generation
+// the connection owned when it was bound. If the seat has since been taken
+// over by a newer connection (the player rejoined on another socket, possibly
+// several times), the stale event is ignored: it must not reopen the
+// reconnect window, arm a fresh timeout, or end the match.
+func (s *Session) HandleDisconnectEpoch(playerID ds.ID, epoch uint64, quit bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.closed || s.Arena.Phase == GameOverPhase {
+		return
+	}
+	if s.seatEpoch[playerID] != epoch {
+		return // late disconnect from a superseded connection
+	}
+
+	s.handleDisconnectLocked(playerID, quit)
+}
+
+// SeatEpoch returns the connection generation currently owning the seat.
+func (s *Session) SeatEpoch(playerID ds.ID) uint64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	return s.seatEpoch[playerID]
+}
+
+// handleDisconnectLocked contains the disconnect state transition. The
+// caller must hold s.mu.
+func (s *Session) handleDisconnectLocked(playerID ds.ID, quit bool) {
 	if s.closed || s.Arena.Phase == GameOverPhase || s.away[playerID] != nil {
 		return
 	}
@@ -77,17 +115,30 @@ func (s *Session) HandleDisconnect(playerID ds.ID, quit bool) {
 // them the match as it stands, and once their client is ready (ready to
 // play), whose turn it is. ErrMatchOver when the match has ended.
 func (s *Session) Rejoin(playerID ds.ID) error {
+	_, err := s.RejoinEpoch(playerID)
+	return err
+}
+
+// RejoinEpoch is Rejoin plus the seat generation the new connection owns.
+// The generation is bumped atomically with cancelling the reconnect timer,
+// so every disconnect still in flight from an earlier connection carries an
+// older generation and is fenced by HandleDisconnectEpoch.
+func (s *Session) RejoinEpoch(playerID ds.ID) (uint64, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	if s.closed || s.Arena.Phase == GameOverPhase {
-		return ErrMatchOver
+		return 0, ErrMatchOver
 	}
 
 	p, idx := s.Arena.PlayerByID(playerID)
 	if p == nil {
-		return ErrMatchOver
+		return 0, ErrMatchOver
 	}
+
+	// The new connection is the sole owner of the seat from now on.
+	epoch := s.seatEpoch[playerID] + 1
+	s.seatEpoch[playerID] = epoch
 
 	s.send(playerID, api.OutMessage{Action: api.NewGameAction, Data: s.newGamePayload(idx)})
 	if s.started {
@@ -102,7 +153,7 @@ func (s *Session) Rejoin(playerID ds.ID) error {
 		s.flushGameLog()
 	}
 
-	return nil
+	return epoch, nil
 }
 
 // Abandon ends the match with playerID losing, for a player who dropped the
@@ -160,7 +211,14 @@ func (s *Session) resendTurn(playerID ds.ID) {
 }
 
 // endByDisconnect ends the match because the player at loserIdx left it.
+// It is the unique disconnect terminal transition: a second call after
+// another path has already settled the match is a no-op and never reports
+// the result twice.
 func (s *Session) endByDisconnect(loserIdx int) {
+	if s.Arena.Phase == GameOverPhase {
+		return
+	}
+
 	loser := s.Arena.Players[loserIdx]
 
 	s.Arena.Phase = GameOverPhase
@@ -171,9 +229,7 @@ func (s *Session) endByDisconnect(loserIdx int) {
 
 	s.sendToOpponent(loser.ID, api.OutMessage{Action: api.OppDisconnectedAction, Data: s.Arena.Stats})
 
-	if s.OnGameOver != nil {
-		s.OnGameOver(Result{WinnerIndex: 1 - loserIdx, Reason: EndReasonDisconnect})
-	}
+	s.fireGameOver(Result{WinnerIndex: 1 - loserIdx, Reason: EndReasonDisconnect})
 }
 
 // stopAwayTimers stops waiting for the players who dropped the connection.

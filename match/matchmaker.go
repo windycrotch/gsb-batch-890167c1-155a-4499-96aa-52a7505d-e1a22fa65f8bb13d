@@ -30,7 +30,11 @@ var ErrFriendRoomExpired = errors.New("friend room expired")
 // Callback is called when a player has been paired and an arena is ready.
 type Callback func(arena *game.Arena, playerIndex int)
 
-// friendRoom holds a waiting player in Play With Friend mode.
+// friendRoom holds a waiting player in Play With Friend mode. Every entry in
+// Matchmaker.friendRooms is a live, joinable room: a code leaves the map
+// exactly once, via join (consumed), cancel, or expiry. Those three terminal
+// transitions are serialized by roomsMu so they converge to a single outcome
+// and a cancelled/expired/consumed code can never start a game.
 type friendRoom struct {
 	entry queueEntry
 	code  string
@@ -72,18 +76,59 @@ type Matchmaker struct {
 	notify      Callback
 	profile     ProfileFunc
 	playerCount atomic.Int64
-	friendRooms sync.Map // string → friendRoom
+
+	// roomsMu serializes every create/join/cancel/expire transition of
+	// invite codes. friendRooms maps a live 6-char code to its waiting room.
+	roomsMu     sync.Mutex
+	friendRooms map[string]*friendRoom
+	// friendTTL overrides friendRoomTimeout when positive (tests and local
+	// verification use a short window). Reads and writes are guarded by
+	// roomsMu.
+	friendTTL time.Duration
 }
 
 // New creates a Matchmaker and starts the background queue watcher.
 // profile tells signed-in players from guests; it may be nil.
 func New(notify Callback, profile ProfileFunc) *Matchmaker {
 	mm := &Matchmaker{
-		notify:  notify,
-		profile: profile,
+		notify:      notify,
+		profile:     profile,
+		friendRooms: make(map[string]*friendRoom),
 	}
 	go mm.watchQueue()
 	return mm
+}
+
+// SetFriendRoomTTL overrides the 10-minute invite-code lifetime. It is safe
+// to call before the server starts accepting traffic.
+func (mm *Matchmaker) SetFriendRoomTTL(d time.Duration) {
+	mm.roomsMu.Lock()
+	mm.friendTTL = d
+	mm.roomsMu.Unlock()
+}
+
+// friendRoomTTL returns the configured code lifetime or the product default.
+// Callers must hold roomsMu.
+func (mm *Matchmaker) friendRoomTTL() time.Duration {
+	if mm.friendTTL > 0 {
+		return mm.friendTTL
+	}
+	return friendRoomTimeout
+}
+
+// FriendRoomCount returns the number of live (joinable) friend-room codes.
+func (mm *Matchmaker) FriendRoomCount() int {
+	mm.roomsMu.Lock()
+	defer mm.roomsMu.Unlock()
+
+	return len(mm.friendRooms)
+}
+
+// ArenaCount returns the number of active arenas.
+func (mm *Matchmaker) ArenaCount() int {
+	n := 0
+	mm.arenas.Range(func(_, _ any) bool { n++; return true })
+	return n
 }
 
 // Enqueue adds a player to the queue, or pairs them immediately if someone is already waiting.
@@ -176,63 +221,101 @@ func (mm *Matchmaker) ArenaByPlayerID(playerID ds.ID) *game.Arena {
 	return v.(*game.Arena)
 }
 
-// CreateFriendRoom creates a waiting room and returns its join code.
+// CreateFriendRoom creates a waiting room and returns its join code. The
+// code is unique among live rooms; a code whose room was cancelled, expired
+// or consumed has already been removed and may be generated again by a new
+// room without touching any stale state.
 func (mm *Matchmaker) CreateFriendRoom(playerID ds.ID, cb Callback) string {
-	code := mm.generateCode()
-	mm.friendRooms.Store(code, friendRoom{
-		entry: queueEntry{playerID: playerID, cb: cb, at: time.Now()},
+	mm.roomsMu.Lock()
+	defer mm.roomsMu.Unlock()
+
+	code := mm.generateCodeLocked()
+	now := time.Now()
+	mm.friendRooms[code] = &friendRoom{
+		entry: queueEntry{playerID: playerID, cb: cb, at: now},
 		code:  code,
-		at:    time.Now(),
-	})
+		at:    now,
+	}
 	log.Printf("[match] friend room created by %s, code %s", playerID, code)
 	return code
 }
 
-// JoinFriendRoom finds the room by code and starts the game.
-// Returns an error if the code is not found or has expired.
+// JoinFriendRoom finds the room by code and starts the game. The code claim
+// is atomic with the expiry and same-user checks: exactly one join can
+// consume a code, and a code that was cancelled or expired first fails with
+// ErrFriendRoomNotFound or ErrFriendRoomExpired without starting a game.
+// Returns an error if the code is not found, has expired, or is the
+// owner's own room.
 func (mm *Matchmaker) JoinFriendRoom(code string, playerID ds.ID, cb Callback) error {
-	v, ok := mm.friendRooms.Load(code)
+	mm.roomsMu.Lock()
+	room, ok := mm.friendRooms[code]
 	if !ok {
+		mm.roomsMu.Unlock()
 		return ErrFriendRoomNotFound
 	}
 
-	room := v.(friendRoom)
-	if time.Since(room.at) > friendRoomTimeout {
-		mm.friendRooms.Delete(code)
+	if time.Since(room.at) >= mm.friendRoomTTL() {
+		delete(mm.friendRooms, code)
+		mm.roomsMu.Unlock()
+		log.Printf("[match] friend room %s expired on join", code)
 		return ErrFriendRoomExpired
 	}
 
-	// Keep the room open: the owner is still waiting for someone else.
+	// A user joining their own room from another connection is rejected;
+	// the room stays open for someone else.
 	if mm.sameUser(room.entry.playerID, playerID) {
+		mm.roomsMu.Unlock()
 		return ErrSameUser
 	}
 
-	mm.friendRooms.Delete(code)
+	// Atomic, exclusive claim: no concurrent join, cancel or expiry sweep
+	// can observe this room as live after the deletion.
+	ownerEntry := room.entry
+	delete(mm.friendRooms, code)
+	mm.roomsMu.Unlock()
 
-	p1 := mm.newPlayer(room.entry.playerID, mm.nextPlayerName(), 0, false)
+	p1 := mm.newPlayer(ownerEntry.playerID, mm.nextPlayerName(), 0, false)
 	p2 := mm.newPlayer(playerID, mm.nextPlayerName(), 1, false)
 	arena := mm.createArena(p1, p2)
 	arena.Friendly = true
 
 	log.Printf("[match] friend game started: %s vs %s in arena %s (code %s)",
-		room.entry.playerID, playerID, arena.ID, code)
+		ownerEntry.playerID, playerID, arena.ID, code)
 
-	go room.entry.cb(arena, 0)
+	go ownerEntry.cb(arena, 0)
 	go cb(arena, 1)
 	return nil
 }
 
-// CancelFriendRoom removes the friend room created by playerID.
+// CancelFriendRoom removes every live friend room created by playerID. It is
+// the exclusive cancel transition: a join racing it either claims the code
+// first (and starts the game) or finds the room gone and fails.
 func (mm *Matchmaker) CancelFriendRoom(playerID ds.ID) {
-	mm.friendRooms.Range(func(key, value any) bool {
-		room := value.(friendRoom)
+	mm.roomsMu.Lock()
+	defer mm.roomsMu.Unlock()
+
+	for code, room := range mm.friendRooms {
 		if room.entry.playerID == playerID {
-			mm.friendRooms.Delete(key)
+			delete(mm.friendRooms, code)
 			log.Printf("[match] friend room %s cancelled by %s", room.code, playerID)
-			return false
 		}
-		return true
-	})
+	}
+}
+
+// CancelFriendRoomByCode removes the live room carrying code. It reports
+// whether a live room was cancelled; false means the code was unknown
+// (never issued, or already cancelled/expired/consumed).
+func (mm *Matchmaker) CancelFriendRoomByCode(code string) bool {
+	mm.roomsMu.Lock()
+	defer mm.roomsMu.Unlock()
+
+	room, ok := mm.friendRooms[code]
+	if !ok {
+		return false
+	}
+	delete(mm.friendRooms, code)
+	log.Printf("[match] friend room %s cancelled by explicit code (owner %s)", code, room.entry.playerID)
+	return true
 }
 
 // watchQueue periodically checks for players who have been waiting too long and pairs them with a bot.
@@ -351,23 +434,35 @@ func (mm *Matchmaker) nextPlayerName() string {
 	return fmt.Sprintf("Player %d", mm.playerCount.Add(1))
 }
 
-// generateCode returns a random 6-character uppercase code from codeAlphabet.
-func (mm *Matchmaker) generateCode() string {
-	b := make([]byte, 6) //nolint:mnd
-	for i := range b {
-		b[i] = codeAlphabet[rand.IntN(len(codeAlphabet))] //nolint:gosec
+// generateCodeLocked returns a random 6-character uppercase code from
+// codeAlphabet that is not currently a live room. Callers must hold roomsMu.
+func (mm *Matchmaker) generateCodeLocked() string {
+	for {
+		b := make([]byte, 6) //nolint:mnd
+		for i := range b {
+			b[i] = codeAlphabet[rand.IntN(len(codeAlphabet))] //nolint:gosec
+		}
+		code := string(b)
+		if _, exists := mm.friendRooms[code]; !exists {
+			return code
+		}
 	}
-	return string(b)
 }
 
-// cleanStaleFriendRooms removes friend rooms that have exceeded friendRoomTimeout.
+// cleanStaleFriendRooms removes friend rooms that have exceeded the code TTL.
+// It uses the same roomsMu transition as join and cancel, so an expiry sweep
+// can never race a claim into starting a game from an expired code.
 func (mm *Matchmaker) cleanStaleFriendRooms() {
-	mm.friendRooms.Range(func(key, value any) bool {
-		room := value.(friendRoom)
-		if time.Since(room.at) > friendRoomTimeout {
-			mm.friendRooms.Delete(key)
+	now := time.Now()
+
+	mm.roomsMu.Lock()
+	defer mm.roomsMu.Unlock()
+
+	ttl := mm.friendRoomTTL()
+	for code, room := range mm.friendRooms {
+		if now.Sub(room.at) >= ttl {
+			delete(mm.friendRooms, code)
 			log.Printf("[match] friend room %s expired", room.code)
 		}
-		return true
-	})
+	}
 }

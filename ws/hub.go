@@ -6,6 +6,7 @@ import (
 	"log"
 	"net/http"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -60,6 +61,15 @@ type Client struct {
 	// frame), as opposed to the connection breaking. Set before the
 	// disconnect event is sent.
 	Quit bool
+
+	// seatEpoch is the generation of the match seat this connection owns.
+	// It is tagged when the match starts (generation 1) and replaced with the
+	// Session's new generation every time this connection reclaims a seat via
+	// rejoin_match. A disconnect event carrying an older generation is a
+	// late event from a superseded connection and is fenced by the Session.
+	// Atomic because the match callback goroutine tags the initial value
+	// while the server event loop later reads it on disconnect.
+	seatEpoch atomic.Uint64
 
 	hub  *Hub
 	conn *websocket.Conn
@@ -298,6 +308,14 @@ func (h *Hub) ClientByPlayerID(playerID ds.ID) *Client {
 	defer h.mu.RUnlock()
 
 	return h.clientByPlayer[playerID]
+}
+
+// ClientCount returns the number of live WebSocket connections.
+func (h *Hub) ClientCount() int {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+
+	return len(h.clients)
 }
 
 // Rebind makes c the connection of playerID, for a player who rejoins a

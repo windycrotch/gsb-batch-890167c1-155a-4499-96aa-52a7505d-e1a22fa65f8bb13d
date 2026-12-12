@@ -31,12 +31,13 @@ const (
 	ErrorAction             Action = "error"
 	ActiveUnitChangedAction Action = "active_unit_changed"
 
-	CreateFriendGameAction  Action = "create_friend_game"
-	JoinFriendGameAction    Action = "join_friend_game"
-	FriendRoomCreatedAction Action = "friend_room_created"
-	FriendRoomNotFound      Action = "friend_room_not_found"
-	FriendRoomExpiredAction Action = "friend_room_expired"
-	CancelFriendRoomAction  Action = "cancel_friend_room"
+	CreateFriendGameAction    Action = "create_friend_game"
+	JoinFriendGameAction      Action = "join_friend_game"
+	FriendRoomCreatedAction   Action = "friend_room_created"
+	FriendRoomNotFound        Action = "friend_room_not_found"
+	FriendRoomExpiredAction   Action = "friend_room_expired"
+	CancelFriendRoomAction    Action = "cancel_friend_room"
+	FriendRoomCancelledAction Action = "friend_room_cancelled"
 
 	GameLogAction Action = "game_log"
 )
