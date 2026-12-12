@@ -179,10 +179,12 @@ func NewNotificationController(nh service.NotificationHandler) *NotificationCont
 }
 
 // @Summary Enqueue packacing job
-// @Description Enqueue packaging job using input URL, format and ID
+// @Description Trigger packaging for an input. The operation is idempotent per
+// @Description input: while a packaging run is in progress, concurrent triggers
+// @Description are coalesced into that run and still receive success.
 // @Produce json
 // @Param id query string true "Input ID"
-// @Success 201 {object} api.SuccessResponse
+// @Success 200 {object} api.SuccessResponse "Trigger accepted or coalesced"
 // @Failure 400 {object} api.ErrorResponse "Invalid UUID format"
 // @Failure 500 {object} api.ErrorResponse "Internal server error"
 // @Router /notifications/package [post]
@@ -196,16 +198,29 @@ func (n *NotificationController) EnqueuePackaging(ctx *gin.Context) {
 		return
 	}
 
-	if err := n.notificationHandler.PackageStream(ctx, id); err != nil {
+	result, err := n.notificationHandler.PackageStream(ctx, id)
+	if err != nil {
 		ctx.JSON(http.StatusInternalServerError, ErrorResponse{
-			Error: Error{Message: "InternalServerError: while creating input"},
+			Error: Error{Message: "InternalServerError: failed to trigger packaging"},
 		})
 
 		return
 	}
 
-	ctx.JSON(http.StatusCreated, SuccessResponse{
-		Message: "Packaging job enqueued successfully",
+	// A coalesced duplicate is an idempotent success (200); a newly accepted
+	// run is created (201). Both carry the same success envelope so callers
+	// get uniform success semantics.
+	status := http.StatusOK
+	message := "Packaging trigger coalesced into the in-progress run"
+
+	if result.Accepted {
+		status = http.StatusCreated
+		message = "Packaging job triggered successfully"
+	}
+
+	ctx.JSON(status, SuccessResponse{
+		Message: message,
+		Data:    result,
 	})
 }
 

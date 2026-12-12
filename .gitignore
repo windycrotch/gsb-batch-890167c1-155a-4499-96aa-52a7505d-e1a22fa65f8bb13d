@@ -1,1 +1,4 @@
 playground/
+.verify-bin/
+*.exe
+coverage.out
