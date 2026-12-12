@@ -59,3 +59,44 @@ kubectl get pipelines
 NAME                     READY   PHASE     REPLICAS   AVAILABLE   AGE
 pipeline-sample   true    Running   2          2           62s
 ```
+
+## Rolling releases
+
+Changing a `Pipeline`'s configuration performs a controlled rolling update
+rather than restarting the workload:
+
+- New pods are only started as a surge; no old replica is removed until its
+  replacement is ready. Availability never drops below `replicas - 1` and never
+  reaches zero.
+- While the rollout is in flight the phase is `Updating` (or `Provisioning` on
+  first deploy, `Scaling up`/`Scaling down` for replica-only changes) and the
+  `AVAILABLE` column reports the pods that are actually serving.
+- Once every new replica is ready the phase converges to `Running` with
+  `AVAILABLE == REPLICAS` and the derived Deployment and Content-addressed
+  ConfigMaps all match the latest submitted configuration.
+- If the new configuration cannot become ready within the rollout deadline
+  (20s by default, always under the 30s contract), the phase becomes
+  `Deployment failed` and stays there until a different configuration is
+  submitted. `AVAILABLE` falls back to the replicas still serving the previous
+  good revision. Re-submitting the same failing configuration does not retry it
+  or flip the phase back to `Updating`.
+- Deleting a `Pipeline` removes its Deployment and every ConfigMap it owns,
+  including when the deletion races an in-flight rollout.
+
+The failure deadline can be tuned for local experimentation with
+`CAPTAIN_ROLLOUT_TIMEOUT` (a Go duration such as `5s`); it is clamped by the
+operator's own default and is only used as an upper bound.
+
+## Verifying locally
+
+The rolling-release behaviour is covered by an envtest-based suite that runs a
+real `kube-apiserver` + `etcd` without Docker:
+
+```bash
+make envtest-assets   # one-off: download kube-apiserver/etcd/kubectl into ./bin/envtest
+make verify           # run hack/verify.sh
+```
+
+Or point `KUBEBUILDER_ASSETS` at an existing envtest install and run
+`./hack/verify.sh` directly. See `hack/verify.sh` for the exact test list.
+

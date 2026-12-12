@@ -45,6 +45,36 @@ type PipelineStatus struct {
 	Phase string `json:"phase,omitempty"`
 	// AvailableReplicas is the amount of pods available from the deployment.
 	AvailableReplicas int32 `json:"availableReplicas,omitempty"`
+
+	// Replicas is the desired amount of replicas the current status refers to.
+	Replicas int32 `json:"replicas,omitempty"`
+
+	// ObservedGeneration is the .metadata.generation of the Pipeline that this
+	// status was computed from. It lets consumers distinguish a status that
+	// describes the latest submitted configuration from a stale one.
+	ObservedGeneration int64 `json:"observedGeneration,omitempty"`
+
+	// LastAppliedConfigHash is the configuration revision currently applied to
+	// the derived Deployment.
+	LastAppliedConfigHash string `json:"lastAppliedConfigHash,omitempty"`
+
+	// LastStableConfigHash is the most recent configuration revision that fully
+	// rolled out. It is the revision the operator falls back to on failure.
+	LastStableConfigHash string `json:"lastStableConfigHash,omitempty"`
+
+	// LastFailedConfigHash records the configuration revision that failed to
+	// roll out. While the Pipeline spec still requests this revision the phase
+	// stays failed and the rollout is not retried.
+	LastFailedConfigHash string `json:"lastFailedConfigHash,omitempty"`
+
+	// RolloutStartedAt is the RFC3339 timestamp at which the in-flight rollout
+	// of the current desired revision began. It drives the failure deadline.
+	RolloutStartedAt string `json:"rolloutStartedAt,omitempty"`
+
+	// LastStablePodTemplate stores the last successfully rolled-out pod
+	// template (JSON encoded). It is used to fall back to a known-good revision
+	// when a new configuration fails.
+	LastStablePodTemplate string `json:"lastStablePodTemplate,omitempty"`
 }
 
 // +kubebuilder:object:root=true

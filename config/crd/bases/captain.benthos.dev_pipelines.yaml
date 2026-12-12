@@ -206,10 +206,49 @@ spec:
                   the deployment.
                 format: int32
                 type: integer
+              lastAppliedConfigHash:
+                description: |-
+                  LastAppliedConfigHash is the configuration revision currently applied to
+                  the derived Deployment.
+                type: string
+              lastFailedConfigHash:
+                description: |-
+                  LastFailedConfigHash records the configuration revision that failed to
+                  roll out. While the Pipeline spec still requests this revision the phase
+                  stays failed and the rollout is not retried.
+                type: string
+              lastStableConfigHash:
+                description: |-
+                  LastStableConfigHash is the most recent configuration revision that fully
+                  rolled out. It is the revision the operator falls back to on failure.
+                type: string
+              lastStablePodTemplate:
+                description: |-
+                  LastStablePodTemplate stores the last successfully rolled-out pod
+                  template (JSON encoded). It is used to fall back to a known-good revision
+                  when a new configuration fails.
+                type: string
+              observedGeneration:
+                description: |-
+                  ObservedGeneration is the .metadata.generation of the Pipeline that this
+                  status was computed from. It lets consumers distinguish a status that
+                  describes the latest submitted configuration from a stale one.
+                format: int64
+                type: integer
               phase:
                 type: string
               ready:
                 type: boolean
+              replicas:
+                description: Replicas is the desired amount of replicas the current status
+                  refers to.
+                format: int32
+                type: integer
+              rolloutStartedAt:
+                description: |-
+                  RolloutStartedAt is the RFC3339 timestamp at which the in-flight rollout
+                  of the current desired revision began. It drives the failure deadline.
+                type: string
             type: object
         type: object
     served: true

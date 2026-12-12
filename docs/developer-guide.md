@@ -87,6 +87,27 @@ make run
 
 **NOTE:** You can also run this in one step by running: `make install run`
 
+### Verifying rolling-release behaviour locally
+
+`hack/verify.sh` runs a repeatable suite against a real `kube-apiserver` + `etcd`
+(provided by controller-runtime's envtest, so no Docker is needed). It covers:
+
+- controlled rolling updates that never drop availability below `replicas - 1`
+  or to zero, converging to `Running` with all replicas available;
+- bounded failure detection (phase `Deployment failed` within 30s, stable while
+  the same bad configuration is requested, falling back to the serving
+  replicas);
+- cleanup of derived resources on delete, including mid-rollout;
+- consistency of the final configuration, workload and status under concurrent
+  updates;
+- performance budgets (first-status latency P95 <= 2s, 20-change convergence
+  P95 <= 5s, heap growth <= 64MB).
+
+```sh
+make envtest-assets   # once: fetch kube-apiserver/etcd/kubectl into ./bin/envtest
+make verify           # or: ./hack/verify.sh with KUBEBUILDER_ASSETS set
+```
+
 ### Modifying the API definitions
 
 If you are editing the API definitions, generate the manifests such as CRs or CRDs using:

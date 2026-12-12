@@ -72,6 +72,30 @@ lint:
 test: manifests generate fmt lint envtest ## Run tests.
 	KUBEBUILDER_ASSETS="$(shell $(ENVTEST) use $(ENVTEST_K8S_VERSION) --bin-dir $(LOCALBIN) -p path)" go test ./... -coverprofile cover.out
 
+##@ Verification
+
+# Repeatable local verification of the rolling-release behaviour (controlled
+# rolling updates, bounded failure detection, cleanup, concurrency and
+# performance). It uses envtest (a real kube-apiserver + etcd, no Docker
+# required) via hack/verify.sh.
+#
+# Install the control-plane assets once with `make envtest-assets` (they land in
+# ./bin/envtest, which hack/verify.sh picks up automatically), then run:
+#
+#   make verify
+#
+# Alternatively point KUBEBUILDER_ASSETS at an existing envtest install and run
+# ./hack/verify.sh directly.
+.PHONY: verify
+verify: ## Run the local rolling-release verification suite.
+	./hack/verify.sh
+
+# Download the envtest control-plane binaries (kube-apiserver, etcd, kubectl)
+# into ./bin/envtest.
+.PHONY: envtest-assets
+envtest-assets: envtest ## Download envtest assets into ./bin/envtest.
+	@$(ENVTEST) use $(ENVTEST_K8S_VERSION) --bin-dir $(LOCALBIN)/envtest -p path
+
 ##@ Build
 
 .PHONY: build
