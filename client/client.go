@@ -17,6 +17,9 @@ type Client struct {
 	EndDate           time.Time
 	Interval          string
 	Tickers           []string
+	// Retry controls backoff for transient API failures (rate limits, 5xx).
+	// The zero value uses DefaultRetryConfig.
+	Retry RetryConfig
 }
 
 func (c *Client) ID() string {
@@ -63,5 +66,6 @@ func New(logger zerolog.Logger, pluginSpec Spec, backend state.Client) (schema.C
 		EndDate:   endDate,
 		Interval:  pluginSpec.Interval,
 		Tickers:   pluginSpec.Tickers,
+		Retry:     DefaultRetryConfig(),
 	}, nil
 }

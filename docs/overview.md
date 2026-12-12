@@ -91,6 +91,8 @@ The following source configuration file will sync to a PostgreSQL database. See 
 
 The Coinpaprika plugin supports incremental syncing for historical tickers, only new tickers will be fetched. This is done by storing last timestamp of fetched ticker in CloudQuery backend. To enable this, `backend` option must be set in the spec.
 
+Incremental progress is tracked per coin and per partition: the stored position only advances after the corresponding range has been handed to the destination, so a failed or cancelled sync never moves progress past data that was not produced, and a rerun resumes from the last confirmed position without re-fetching confirmed ranges. Responses rate-limited by the API (HTTP 429) or failing with 5xx are retried with exponential backoff within a bounded time budget instead of failing immediately or waiting forever, and cancellation stops further requests promptly while keeping the confirmed state resumable. A runnable local sample covering resume, failure rollback, cancellation and concurrent syncs is available under `examples/local-sync` (`go run ./examples/local-sync`).
+
 ## Running
 ```bash
 # https://www.cloudquery.io/docs

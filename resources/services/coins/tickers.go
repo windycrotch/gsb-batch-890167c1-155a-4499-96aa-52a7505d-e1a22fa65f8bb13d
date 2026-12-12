@@ -79,20 +79,38 @@ func fetchTickers(ctx context.Context, meta schema.ClientMeta, parent *schema.Re
 	}
 	partitions := preparePartition(startDate, upTo, interval, partitionSize)
 	for _, p := range partitions {
+		// Stop promptly on cancellation. Progress for partitions already
+		// emitted has been persisted, so a rerun resumes exactly here.
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		opt := coinpaprika.TickersHistoricalOptions{
 			Interval: cl.Interval,
 			Start:    p.start,
 			End:      p.end,
 		}
-		tt, err := cl.CoinpaprikaClient.Tickers.GetHistoricalTickersByID(*c.ID, &opt)
+		var tt []*coinpaprika.TickerHistorical
+		err := client.DoWithRetry(ctx, cl.Retry, func() error {
+			var err error
+			tt, err = cl.CoinpaprikaClient.Tickers.GetHistoricalTickersByID(*c.ID, &opt)
+			return err
+		})
 		if err != nil {
+			// Do not advance state past the last confirmed partition: the
+			// rerun will restart from this partition instead of skipping it
+			// or re-fetching ranges that were already produced.
 			return fmt.Errorf("get historical tickers for id %s failure: %w", *c.ID, err)
 		}
-		res <- tt
-	}
-	err = cl.Backend.SetKey(ctx, key, upTo.Format(time.RFC3339))
-	if err != nil {
-		return fmt.Errorf("failed to save state to backend: %w", err)
+		select {
+		case res <- tt:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+		// The partition's data has been handed to the destination; only now
+		// may progress move forward to the end of this partition.
+		if err := cl.Backend.SetKey(ctx, key, p.end.Format(time.RFC3339)); err != nil {
+			return fmt.Errorf("failed to save state to backend: %w", err)
+		}
 	}
 	return nil
 }
