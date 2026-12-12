@@ -2583,8 +2583,10 @@ func (d Player) encodeRemoteMiniRoomBalloon(pkt *mpacket.Packet) {
 	pkt.WriteBytes(display[4:])
 }
 
-// Logout flushes coalesced state and does a full checkpoint save.
-func (d Player) Logout() {
+// Logout flushes coalesced state and does a full checkpoint save. It returns
+// the persist error so the disconnect settlement can retry instead of
+// unlocking the account or notifying the world on top of a failed save.
+func (d Player) Logout() error {
 	if d.inst != nil {
 		if pos, err := d.inst.calculateNearestSpawnPortalID(d.pos); err == nil {
 			d.mapPos = pos
@@ -2596,8 +2598,10 @@ func (d Player) Logout() {
 
 	if err := d.save(); err != nil {
 		log.Printf("Player(%d) logout save failed: %v", d.ID, err)
+		return err
 	}
 
+	return nil
 }
 
 func (d *Player) FlushState() {

@@ -24,6 +24,49 @@ type Server struct {
 	migrating map[mnet.Client]bool
 	players   channel.Players
 	channels  [20]internal.Channel
+
+	// departures runs the shared convergence kernel with the cash-shop
+	// ownership scope.
+	departures *channel.DepartureCoordinator
+}
+
+func (server *Server) departureCoordinator() *channel.DepartureCoordinator {
+	if server.departures == nil {
+		store := channel.NewDBLifecycleStore(channel.OwnerCashShop, 50, func(charID int32, name string, guildID int32) {
+			if server == nil {
+				return
+			}
+			// Marshal the world send onto the cash-shop dispatch loop so the
+			// coordinator worker does not race the world connection assignment.
+			server.post(func() {
+				if server.world != nil {
+					server.world.Send(internal.PacketChannelPlayerDisconnect(charID, name, guildID))
+				}
+			})
+		})
+		server.departures = channel.NewDepartureCoordinator(store)
+	}
+	return server.departures
+}
+
+// post queues work on the cash-shop dispatch loop. When the queue cannot
+// accept immediately a helper goroutine waits so callers never block.
+func (server *Server) post(fn func()) {
+	if server == nil || fn == nil {
+		return
+	}
+	if server.dispatch == nil {
+		fn()
+		return
+	}
+	select {
+	case server.dispatch <- fn:
+	default:
+		go func() {
+			defer func() { _ = recover() }()
+			server.dispatch <- fn
+		}()
+	}
 }
 
 // Initialise the server
@@ -65,6 +108,7 @@ func (server *Server) registerWithWorld() {
 func (server *Server) ClientDisconnected(conn mnet.Client) {
 	plr, err := server.players.GetFromConn(conn)
 	if err != nil {
+		conn.Cleanup()
 		return
 	}
 
@@ -82,28 +126,49 @@ func (server *Server) ClientDisconnected(conn mnet.Client) {
 		}
 	}
 
-	plr.Logout()
-
 	if remPlrErr := server.players.RemoveFromConn(conn); remPlrErr != nil {
 		log.Println(remPlrErr)
 	}
 
+	conn.SetCashShopStorage(nil)
+	conn.Cleanup()
+
+	// Cash-shop disconnect notifications historically carry guildID 0; guild
+	// state is reconciled through the channel/world party and guild events.
+	guildID := int32(0)
+
 	if expectedMigration {
-		conn.SetCashShopStorage(nil)
+		// Expected handoff back to a channel (or onward): save the character
+		// snapshot only. The destination owns presence, the account lock and
+		// the world online state; the cash shop must not emit offline.
+		server.departureCoordinator().Submit(channel.DepartureRequest{
+			AccountID: accountID,
+			CharID:    plr.ID,
+			Name:      plr.Name,
+			GuildID:   guildID,
+			Kind:      channel.DepartureMigration,
+			Owner:     channel.OwnerCashShop,
+			OwnerID:   50,
+			Source:    channel.SourceMigrationHandoff,
+			Save:      func() error { return plr.Logout() },
+		})
 		return
 	}
 
-	common.DeletePendingMigrationsForAccount(conn.GetAccountID())
-	if _, dbErr := common.DB.Exec("UPDATE accounts SET isLogedIn=0 WHERE accountID=?", conn.GetAccountID()); dbErr != nil {
-		log.Println("Unable to complete logout for ", conn.GetAccountID())
-	}
-	if _, dbErr := common.DB.Exec("UPDATE characters SET channelID=-1, inCashShop=0, migrationID=-1 WHERE ID=?", plr.ID); dbErr != nil {
-		log.Println("Unable to clear cash shop state for ", plr.ID)
-	}
-
-	server.world.Send(internal.PacketChannelPlayerDisconnect(plr.ID, plr.Name, 0))
-
-	conn.SetCashShopStorage(nil)
+	// Normal cash-shop logout or abnormal disconnect converges on the same
+	// retried full settlement as the channel: save -> guarded inCashShop clear
+	// -> account reconcile -> world offline notification.
+	server.departureCoordinator().Submit(channel.DepartureRequest{
+		AccountID: accountID,
+		CharID:    plr.ID,
+		Name:      plr.Name,
+		GuildID:   guildID,
+		Kind:      channel.DepartureFull,
+		Owner:     channel.OwnerCashShop,
+		OwnerID:   50,
+		Source:    channel.SourceSocketCrash,
+		Save:      func() error { return plr.Logout() },
+	})
 }
 
 // CheckpointAll now uses the saver to flush debounced/coalesced deltas for every player.

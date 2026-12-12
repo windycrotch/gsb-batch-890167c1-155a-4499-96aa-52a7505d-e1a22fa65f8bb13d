@@ -41,6 +41,12 @@ type client struct {
 	baseConn
 	socket        msnet.CClientSocket
 	aliveLoopOnce sync.Once
+	// disconnectOnce ensures the MEClientDisconnect event is delivered at most
+	// once even though the socket layer may invoke SocketClose from the read
+	// error path, the alive watchdog and an explicit close. Duplicate events
+	// would otherwise settle the same account twice and race with an in-flight
+	// channel migration.
+	disconnectOnce sync.Once
 
 	logedIn    bool
 	accountID  int32
@@ -115,8 +121,10 @@ func (c *client) ProcessPacket(_ msnet.CClientSocket, iPacket msnet.CInPacket) {
 }
 
 func (c *client) SocketClose(id int32) {
-	c.Cleanup()
-	c.eRecv <- &Event{Type: MEClientDisconnect, Conn: c, Time: time.Now().UnixMilli()}
+	c.disconnectOnce.Do(func() {
+		c.Cleanup()
+		c.eRecv <- &Event{Type: MEClientDisconnect, Conn: c, Time: time.Now().UnixMilli()}
+	})
 }
 
 func (c *client) OnConnect() {

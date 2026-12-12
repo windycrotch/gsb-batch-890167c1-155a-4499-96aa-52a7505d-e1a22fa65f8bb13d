@@ -86,23 +86,34 @@ func (server *Server) ServerDisconnected(conn mnet.Server) {
 func (server *Server) ClientDisconnected(conn mnet.Client) {
 	isMigrating := server.migrating[conn]
 	sess := server.closeSession(conn)
-	if isMigrating {
-		delete(server.migrating, conn)
-	} else if sess != nil && sess.onlineMarked {
-		common.DeletePendingMigrationsForAccount(sess.accountID)
-		_, err := common.DB.Exec("UPDATE accounts SET isLogedIn=0 WHERE accountID=?", sess.accountID)
+	defer conn.Cleanup()
 
-		if err != nil {
-			log.Println("Unable to complete logout for ", sess.accountID)
-		}
-	} else if conn.GetAccountID() > 0 {
-		common.DeletePendingMigrationsForAccount(conn.GetAccountID())
-		_, err := common.DB.Exec("UPDATE accounts SET isLogedIn=0 WHERE accountID=?", conn.GetAccountID())
-
-		if err != nil {
-			log.Println("Unable to complete logout for ", conn.GetAccountID())
-		}
+	if sess == nil {
+		// Duplicate disconnect notification: the first one already closed the
+		// session and settled this connection. In particular do not touch
+		// isLogedIn or pending migrations - the account may be mid-migration
+		// to a channel whose destination owns the state now.
+		return
 	}
 
-	conn.Cleanup()
+	if isMigrating {
+		// The client is handing off to a channel/cash shop. The armed
+		// pending migration and the destination server own the online state;
+		// the login server must not unlock the account.
+		delete(server.migrating, conn)
+		return
+	}
+
+	if !sess.onlineMarked {
+		// The connection never completed PIN/auth (e.g. closed at the login
+		// screen); there is no online account bit to clear.
+		return
+	}
+
+	accountID := sess.accountID
+	// Reconcile off the login event loop and retry until the database accepts
+	// it: a transient outage must not leave the account locked, and the
+	// reconciliation itself keeps the account online if a character presence
+	// or migration still exists.
+	go common.ReconcileAccountLoginStateWithRetry(accountID)
 }

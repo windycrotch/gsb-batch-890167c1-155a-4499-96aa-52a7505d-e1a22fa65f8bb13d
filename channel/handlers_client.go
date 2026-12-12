@@ -489,16 +489,13 @@ func (server *Server) startChannelMigrationAsync(conn mnet.Client, player *Playe
 
 		server.post(func() {
 			if !server.migrating[conn] {
-				go func() {
-					common.DeletePendingMigrationForCharacter(playerID)
-					_, _ = common.DB.Exec("UPDATE characters SET migrationID=? WHERE ID=?", -1, playerID)
-					_, _ = common.DB.Exec("UPDATE characters SET channelID=? WHERE ID=?", -1, playerID)
-					common.DeletePendingMigrationsForAccount(accountID)
-					_, _ = common.DB.Exec("UPDATE accounts SET isLogedIn=0 WHERE accountID=?", accountID)
-					if server != nil && server.world != nil {
-						server.world.Send(internal.PacketChannelPlayerDisconnect(playerID, playerName, guildID))
-					}
-				}()
+				// The disconnect event already ran and classified this departure
+				// as a migration (save-only) and removed the flag. The handoff
+				// packet was therefore never delivered: settle the armed
+				// migration as a full, retried, ownership-guarded departure so
+				// the account is unlocked and the world is notified exactly
+				// once, without racing a destination that claimed the char.
+				server.submitMigrationAbort(accountID, playerID, guildID, playerName)
 				return
 			}
 
@@ -545,16 +542,10 @@ func (server *Server) startCashShopMigrationAsync(conn mnet.Client, player *Play
 
 		server.post(func() {
 			if !server.migrating[conn] {
-				go func() {
-					common.DeletePendingMigrationForCharacter(playerID)
-					_, _ = common.DB.Exec("UPDATE characters SET migrationID=?, inCashShop=0 WHERE ID=?", -1, playerID)
-					_, _ = common.DB.Exec("UPDATE characters SET channelID=? WHERE ID=?", -1, playerID)
-					common.DeletePendingMigrationsForAccount(accountID)
-					_, _ = common.DB.Exec("UPDATE accounts SET isLogedIn=0 WHERE accountID=?", accountID)
-					if server != nil && server.world != nil {
-						server.world.Send(internal.PacketChannelPlayerDisconnect(playerID, playerName, guildID))
-					}
-				}()
+				// Same collapsed-handoff race as the channel migration path:
+				// route through the retried convergence kernel. The abort
+				// clear matches the armed migrationID=50/inCashShop footprint.
+				server.submitMigrationAbort(accountID, playerID, guildID, playerName)
 				return
 			}
 

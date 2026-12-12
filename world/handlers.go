@@ -189,14 +189,30 @@ func (server *Server) sendCashShopInfo() {
 }
 
 func (server *Server) handlePlayerConnect(conn mnet.Server, reader mpacket.Reader) {
-	server.forwardPacketToChannels(conn, reader)
-
 	playerID := reader.ReadInt32()
-	_ = reader.ReadString(reader.ReadInt16()) // name
-	channelID := reader.ReadByte()            // this needs to be -1 to show player in cash shop
-	_ = reader.ReadBool()                     // channelChange
+	name := reader.ReadString(reader.ReadInt16()) // name
+	channelID := reader.ReadByte()                // this needs to be -1 to show player in cash shop
+	changeChannel := reader.ReadBool()
 	mapID := reader.ReadInt32()
-	_ = reader.ReadInt32() // guildID
+	guildID := reader.ReadInt32() // guildID
+
+	// Record the authoritative owner. A channel migration arrives here with
+	// changeChannel=true from the destination channel, replacing the old
+	// channel's ownership before any stale old-channel disconnect can arrive.
+	// The cash shop reports channel id 0xFF; normalize it to -1 so the registry
+	// entry compares equal to the cash-shop sender identity.
+	if server.online == nil {
+		server.online = make(map[int32]worldPresence)
+	}
+	presence := worldPresence{cashShop: channelID == 0xFF}
+	if !presence.cashShop {
+		presence.channelID = int32(channelID)
+	} else {
+		presence.channelID = -1
+	}
+	server.online[playerID] = presence
+
+	server.forwardPacketToChannels(conn, reader)
 
 	for _, party := range server.parties {
 		end := false
@@ -214,14 +230,29 @@ func (server *Server) handlePlayerConnect(conn mnet.Server, reader mpacket.Reade
 			break
 		}
 	}
+	_ = name
+	_ = changeChannel
+	_ = guildID
 }
 
 func (server *Server) handlePlayerDisconnect(conn mnet.Server, reader mpacket.Reader) {
-	server.forwardPacketToChannels(conn, reader)
-
 	playerID := reader.ReadInt32()
-	_ = reader.ReadString(reader.ReadInt16()) // name
-	_ = reader.ReadInt32()                    // guildID
+	name := reader.ReadString(reader.ReadInt16()) // name
+	guildID := reader.ReadInt32()                 // guildID
+
+	// Ownership arbitration: a disconnect from a server that no longer owns
+	// the character (typically the old channel after a migration) is stale.
+	// Forwarding it would mark buddies/guilds/parties offline and overwrite
+	// the destination channel's online state. Drop the whole notification.
+	if !server.presenceMatchesSender(playerID, conn) {
+		log.Printf("[WORLD] dropping stale disconnect notification player=%d name=%s from non-owner connection", playerID, name)
+		return
+	}
+	if server.online != nil {
+		delete(server.online, playerID)
+	}
+
+	server.forwardPacketToChannels(conn, reader)
 
 	for _, party := range server.parties {
 		end := false
@@ -239,6 +270,7 @@ func (server *Server) handlePlayerDisconnect(conn mnet.Server, reader mpacket.Re
 			break
 		}
 	}
+	_ = guildID
 }
 
 func (server *Server) handlePartyEvent(conn mnet.Server, reader mpacket.Reader) {

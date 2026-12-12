@@ -44,6 +44,7 @@ Instead, convert the **entire MapleStory folder** that contains the full set of 
 
 ### Advanced / Optional
 
+- **[Disconnect & Migration Convergence](Disconnect-Convergence.md)** - logout/channel-change/crash terminal-state guarantees, retry semantics, and P95/P99 + memory budget measurement
 - **[Building from Source](Building.md)** - only if you need to compile the server yourself
 - **[Docker Setup](Docker.md)** - advanced/containerized setup
 - **[Kubernetes Setup](Kubernetes.md)** - advanced production deployment
@@ -57,6 +58,7 @@ Instead, convert the **entire MapleStory folder** that contains the full set of 
 | Run everything in one process | [Local](Local.md) |
 | Fix config values | [Configuration](Configuration.md) |
 | Build the executable myself | [Building](Building.md) |
+| Verify disconnect/migration fixes and budgets | [Disconnect Convergence](Disconnect-Convergence.md) |
 | Use Docker instead | [Docker](Docker.md) |
 
 ## Extra Links

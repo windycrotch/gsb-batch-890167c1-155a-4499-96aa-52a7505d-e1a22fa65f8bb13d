@@ -64,6 +64,14 @@ type Server struct {
 	merchantShops      map[int64]*merchantRoom
 	merchantByChar     map[int32]*merchantRoom
 	transports         *transportScheduler
+
+	// departures owns the disconnect/migration settlement saga. It is created
+	// lazily by departureCoordinator; tests inject a coordinator backed by an
+	// in-memory store.
+	departures *DepartureCoordinator
+	// logoutSaver overrides the character snapshot save (test seam). Nil means
+	// the production Player.Logout checkpoint save is used.
+	logoutSaver func(Player) error
 }
 
 const debugDispatchOwnershipAssertions = false
@@ -150,26 +158,81 @@ func prepareLogoutSnapshot(plr *Player) Player {
 	return snapshot
 }
 
-func (server *Server) finalizeDisconnectAsync(plrSnapshot Player, accountID int32, guildID int32, expectedMigration bool) {
-	go func() {
-		plrSnapshot.Logout()
+// departureCoordinator returns the settlement coordinator, building the
+// production MySQL-backed store on first use. The coordinator runs all DB
+// steps off the dispatch loop with per-character ordering and retries.
+func (server *Server) departureCoordinator() *DepartureCoordinator {
+	if server.departures == nil {
+		ownerID := int32(server.id)
+		store := NewDBLifecycleStore(OwnerChannel, ownerID, func(charID int32, name string, guildID int32) {
+			if server == nil {
+				return
+			}
+			// The saga runs on a coordinator worker; the world connection is
+			// owned/mutated by the dispatch loop, so marshal the send back onto
+			// the loop to avoid racing the RegisterWithWorld assignment.
+			server.post(func() {
+				if server.world != nil {
+					server.world.Send(internal.PacketChannelPlayerDisconnect(charID, name, guildID))
+				}
+			})
+		})
+		server.departures = NewDepartureCoordinator(store)
+	}
+	return server.departures
+}
 
-		if expectedMigration {
-			return
-		}
+// submitDeparture hands one disconnected player to the convergence kernel.
+// kind is DepartureMigration for an expected channel/cash-shop handoff
+// (save-only) and DepartureFull for graceful logout or abnormal disconnect.
+// The channel main loop only performs the in-memory cleanup before this call;
+// the returned future is intentionally ignored in production.
+func (server *Server) submitDeparture(snapshot Player, accountID int32, guildID int32, kind DepartureKind, source string) {
+	if snapshot.ID == 0 {
+		return
+	}
 
-		if server != nil && server.world != nil {
-			server.world.Send(internal.PacketChannelPlayerDisconnect(plrSnapshot.ID, plrSnapshot.Name, guildID))
-		}
+	saveFn := server.logoutSaver
+	if saveFn == nil {
+		saveFn = func(p Player) error { return p.Logout() }
+	}
 
-		if _, dbErr := common.DB.Exec("UPDATE characters SET channelID=? WHERE ID=?", -1, plrSnapshot.ID); dbErr != nil {
-			log.Println(dbErr)
-		}
-		common.DeletePendingMigrationsForAccount(accountID)
-		if _, dbErr := common.DB.Exec("UPDATE accounts SET isLogedIn=0 WHERE accountID=?", accountID); dbErr != nil {
-			log.Println("Unable to complete logout for ", accountID)
-		}
-	}()
+	req := DepartureRequest{
+		AccountID: accountID,
+		CharID:    snapshot.ID,
+		Name:      snapshot.Name,
+		GuildID:   guildID,
+		Kind:      kind,
+		Owner:     OwnerChannel,
+		OwnerID:   int32(server.id),
+		Source:    source,
+		Save:      func() error { return saveFn(snapshot) },
+	}
+	server.departureCoordinator().Submit(req)
+}
+
+// submitMigrationAbort settles a migration whose arming succeeded but whose
+// handoff packet was never delivered to the client (the disconnect event won
+// the dispatch race against the migration setup callback). It is a full,
+// retried, ownership-guarded settlement carrying the AbortMigration flag so
+// the armed migration row is cleared instead of being mistaken for a live
+// handoff.
+func (server *Server) submitMigrationAbort(accountID, charID, guildID int32, name string) {
+	if charID == 0 {
+		return
+	}
+	req := DepartureRequest{
+		AccountID:      accountID,
+		CharID:         charID,
+		Name:           name,
+		GuildID:        guildID,
+		Kind:           DepartureFull,
+		Owner:          OwnerChannel,
+		OwnerID:        int32(server.id),
+		AbortMigration: true,
+		Source:         SourceMigrationAbort,
+	}
+	server.departureCoordinator().Submit(req)
 }
 
 // Initialise the server
@@ -419,6 +482,10 @@ func (server *Server) registerWithWorld() {
 func (server *Server) ClientDisconnected(conn mnet.Client) {
 	plr, err := server.players.GetFromConn(conn)
 	if err != nil {
+		// Duplicate disconnect notification (the socket layer or a repeated
+		// event) or a connection that never entered the game: the first
+		// notification already removed the player and settled the departure.
+		conn.Cleanup()
 		return
 	}
 
@@ -471,7 +538,17 @@ func (server *Server) ClientDisconnected(conn mnet.Client) {
 		guildID = plr.guild.id
 	}
 	if plr != nil {
-		server.finalizeDisconnectAsync(prepareLogoutSnapshot(plr), conn.GetAccountID(), guildID, expectedMigration)
+		snapshot := prepareLogoutSnapshot(plr)
+		if expectedMigration {
+			// Expected handoff: save only. The destination channel/cash shop
+			// owns presence, the account lock and the world online state.
+			server.submitDeparture(snapshot, conn.GetAccountID(), guildID, DepartureMigration, SourceMigrationHandoff)
+		} else {
+			// Graceful logout and abnormal disconnect converge on the same
+			// full, retried settlement: save -> guarded clear -> unlock ->
+			// world offline notification.
+			server.submitDeparture(snapshot, conn.GetAccountID(), guildID, DepartureFull, SourceSocketCrash)
+		}
 	}
 }
 

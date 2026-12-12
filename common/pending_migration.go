@@ -186,6 +186,35 @@ func ReconcileAccountLoginState(accountID int32) (bool, error) {
 	return false, nil
 }
 
+// ReconcileAccountLoginStateWithRetry runs ReconcileAccountLoginState until
+// the database accepts it, backing off exponentially. A transient database
+// outage must never permanently lock an account; callers that must not block
+// their event loop invoke this in a goroutine. The reconciliation itself keeps
+// the account online when another character presence or migration exists.
+func ReconcileAccountLoginStateWithRetry(accountID int32) {
+	if accountID <= 0 {
+		return
+	}
+	backoff := 50 * time.Millisecond
+	for attempt := 1; ; attempt++ {
+		if _, err := ReconcileAccountLoginState(accountID); err == nil {
+			if attempt > 1 {
+				log.Printf("reconcile account %d login state succeeded after %d attempts", accountID, attempt)
+			}
+			return
+		} else if attempt == 1 || attempt%20 == 0 {
+			log.Printf("reconcile account %d login state still failing (attempt %d): %v", accountID, attempt, err)
+		}
+		time.Sleep(backoff)
+		if backoff < time.Second {
+			backoff *= 2
+			if backoff > time.Second {
+				backoff = time.Second
+			}
+		}
+	}
+}
+
 func randomHex(size int) (string, error) {
 	buf := make([]byte, size)
 	if _, err := rand.Read(buf); err != nil {

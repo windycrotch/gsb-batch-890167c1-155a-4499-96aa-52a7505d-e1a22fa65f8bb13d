@@ -18,6 +18,20 @@ type Server struct {
 	reusablePartyIDs []int32
 	parties          map[int32]*internal.Party
 	messengerRooms   map[int32]*messengerRoom
+
+	// online is the world's authoritative view of which server currently owns
+	// each character's session. It is owned by the single processEvent loop.
+	// A disconnect notification from a channel that no longer owns the
+	// character (e.g. the old channel during a migration) is dropped instead
+	// of being forwarded as an offline event that would clobber the new
+	// channel's online state.
+	online map[int32]worldPresence
+}
+
+// worldPresence records the owning server of an online character.
+type worldPresence struct {
+	channelID int32 // channel index; -1 when the owner is the cash shop
+	cashShop  bool
 }
 
 // Initialise internal state
@@ -30,6 +44,37 @@ func (server *Server) Initialise(dbConfig common.DBConfig) {
 
 	server.parties = make(map[int32]*internal.Party)
 	server.messengerRooms = make(map[int32]*messengerRoom)
+	server.online = make(map[int32]worldPresence)
+}
+
+// senderOwner resolves the channel/cash-shop identity of an inter-server
+// connection. The boolean is false when the connection is not a registered
+// game server (e.g. the login connection).
+func (server *Server) senderOwner(conn mnet.Server) (presence worldPresence, ok bool) {
+	if server.Info.CashShop.Conn != nil && server.Info.CashShop.Conn == conn {
+		return worldPresence{channelID: -1, cashShop: true}, true
+	}
+	for i, ch := range server.Info.Channels {
+		if ch.Conn != nil && ch.Conn == conn {
+			return worldPresence{channelID: int32(i)}, true
+		}
+	}
+	return worldPresence{}, false
+}
+
+// presenceMatchesSender reports whether the tracked owner is the same server
+// that sent the disconnect notification. A missing registry entry (e.g. the
+// world restarted) fails open to preserve the historical behavior.
+func (server *Server) presenceMatchesSender(playerID int32, conn mnet.Server) bool {
+	owner, known := server.senderOwner(conn)
+	if !known {
+		return true
+	}
+	current, tracked := server.online[playerID]
+	if !tracked {
+		return true
+	}
+	return current == owner
 }
 
 // RegisterWithLogin server
