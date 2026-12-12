@@ -75,6 +75,52 @@ func (s *UserStore) ActivateByToken(
 		})
 }
 
+// ActivateByTokenWithSession performs ActivateByToken's change and starts
+// the activated account's session inside the same transaction, so a
+// failure of either half rolls the other back.
+func (s *UserStore) ActivateByTokenWithSession(
+	ctx context.Context,
+	tokenHash []byte,
+	now time.Time,
+	passwordHash string,
+	sessionTTL time.Duration,
+) (uuid.UUID, gouncer.Session, error) {
+	var session gouncer.Session
+	id, err := s.redeem(ctx, "activate by token with session", tokenHash, gouncer.PurposeInvite, now,
+		func(queries *db.Queries, id uuid.UUID) (int64, error) {
+			count, err := queries.ActivateUser(ctx, db.ActivateUserParams{ID: id, PasswordHash: passwordHash})
+			if err != nil || count == 0 {
+				return count, err
+			}
+			session, err = openSession(ctx, queries, id, sessionTTL)
+			return count, err
+		})
+	if err != nil {
+		return uuid.Nil, gouncer.Session{}, err
+	}
+	return id, session, nil
+}
+
+// openSession builds and persists a session for id living for ttl, answering the session with its secret.
+func openSession(ctx context.Context, queries *db.Queries, id uuid.UUID, ttl time.Duration) (gouncer.Session, error) {
+	session, err := gouncer.NewSession(id)
+	if err != nil {
+		return gouncer.Session{}, err
+	}
+	if ttl > 0 {
+		session.ExpiresAt = session.CreatedAt.Add(ttl)
+	}
+	if err := queries.CreateSession(ctx, db.CreateSessionParams{
+		TokenHash: session.TokenHash,
+		UserID:    session.UserID,
+		CreatedAt: session.CreatedAt,
+		ExpiresAt: session.ExpiresAt,
+	}); err != nil {
+		return gouncer.Session{}, err
+	}
+	return session, nil
+}
+
 // ResetByToken spends the reset token, storing the password hash and
 // ending every session the account it names holds, answering the
 // account's id, [gouncer.ErrTokenNotFound] for a spent or expired token,

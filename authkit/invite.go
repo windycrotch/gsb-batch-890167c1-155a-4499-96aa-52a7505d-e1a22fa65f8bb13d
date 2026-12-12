@@ -5,7 +5,6 @@ package authkit
 import (
 	"context"
 	"errors"
-	"math"
 	"strings"
 	"time"
 
@@ -19,9 +18,6 @@ const (
 	DefaultInviteTTL = 7 * 24 * time.Hour
 	DefaultResetTTL  = time.Hour
 )
-
-// anyStanding admits a staged invite token however many tokens already stand for its account.
-const anyStanding = math.MaxInt
 
 // ErrAlreadyActivated reports a resend aimed at an account that already holds a password.
 var ErrAlreadyActivated = errors.New("authkit: account already activated")
@@ -56,6 +52,28 @@ type InviteStore interface {
 	// id, gouncer.ErrTokenNotFound for a spent or expired token, and
 	// gouncer.ErrUserNotFound for a disabled account.
 	ResetByToken(ctx context.Context, tokenHash []byte, now time.Time, passwordHash string) (uuid.UUID, error)
+}
+
+// SessionActivationStore is the optional capability of an InviteStore that
+// can spend the invite token, confirm the account and start its session as
+// one change that lands whole or not at all. A store offering it makes an
+// activation atomic across the password write, the confirmation and the
+// session; a store without it keeps the same observable rules through the
+// activate route, which answers no cookie until every step succeeds.
+type SessionActivationStore interface {
+	// ActivateByTokenWithSession performs ActivateByToken's change and
+	// starts a session living for sessionTTL for the activated account
+	// inside the same transaction, so a failure of either half rolls the
+	// other back. It answers the account's id, the session it persisted
+	// and the same errors ActivateByToken does; a zero sessionTTL applies
+	// gouncer.DefaultSessionDuration.
+	ActivateByTokenWithSession(
+		ctx context.Context,
+		tokenHash []byte,
+		now time.Time,
+		passwordHash string,
+		sessionTTL time.Duration,
+	) (uuid.UUID, gouncer.Session, error)
 }
 
 // InvitesConfig parameterizes the invite and reset flows.
@@ -122,9 +140,11 @@ func (i *Invites) Invite(ctx context.Context, email, name, role string) (gouncer
 	return i.issue(ctx, u.ID, gouncer.PurposeInvite, i.inviteTTL, i.createWithin(1))
 }
 
-// ResendInvite replaces the pending token of an unactivated enabled
-// account, answering the fresh one and gouncer.ErrUserNotFound for
-// every other address.
+// ResendInvite replaces every invite token the pending account behind email
+// holds with one fresh link, as one store change. It answers
+// gouncer.ErrUserNotFound when no account holds the address or it is
+// disabled, and ErrAlreadyActivated when the account already holds a
+// password, so an activated account never receives another link.
 func (i *Invites) ResendInvite(ctx context.Context, email string) (gouncer.Token, error) {
 	u, err := i.store.UserByEmail(ctx, strings.ToLower(strings.TrimSpace(email)))
 	if err != nil {
@@ -139,20 +159,6 @@ func (i *Invites) ResendInvite(ctx context.Context, email string) (gouncer.Token
 	return i.issue(ctx, u.ID, gouncer.PurposeInvite, i.inviteTTL, i.store.ReplaceToken)
 }
 
-// stageInvite stores a fresh invite token for the pending account beside the ones it already holds.
-func (i *Invites) stageInvite(ctx context.Context, u gouncer.User) (gouncer.Token, error) {
-	if u.Confirmed || u.PasswordHash != "" {
-		return gouncer.Token{}, ErrAlreadyActivated
-	}
-	return i.issue(ctx, u.ID, gouncer.PurposeInvite, i.inviteTTL, i.createWithin(anyStanding))
-}
-
-// settleInvite keeps the staged token alone among its account's invite tokens.
-func (i *Invites) settleInvite(ctx context.Context, staged gouncer.Token) error {
-	staged.Token = ""
-	return i.store.ReplaceToken(ctx, staged)
-}
-
 // RedeemInvite spends an invite token, storing the password, confirming
 // the address, and answering the activated account's id as one store
 // change.
@@ -162,6 +168,30 @@ func (i *Invites) RedeemInvite(ctx context.Context, token, password string) (uui
 		return uuid.Nil, err
 	}
 	return i.store.ActivateByToken(ctx, gouncer.HashToken(token), time.Now().UTC(), hash)
+}
+
+// RedeemInviteWithSession performs RedeemInvite's change and starts the
+// activated account's session as one change when the store offers
+// SessionActivationStore, so the password write, the confirmation and the
+// session all land together or none do. It answers the persisted session,
+// whose secret is the activation's cookie value, beside the account's id.
+// A store without the capability gets RedeemInvite's change and no session.
+func (i *Invites) RedeemInviteWithSession(
+	ctx context.Context,
+	token, password string,
+	sessionTTL time.Duration,
+) (uuid.UUID, gouncer.Session, error) {
+	hash, err := hashOf(password)
+	if err != nil {
+		return uuid.Nil, gouncer.Session{}, err
+	}
+	tokenHash := gouncer.HashToken(token)
+	now := time.Now().UTC()
+	if atomic, ok := i.store.(SessionActivationStore); ok {
+		return atomic.ActivateByTokenWithSession(ctx, tokenHash, now, hash, sessionTTL)
+	}
+	id, err := i.store.ActivateByToken(ctx, tokenHash, now, hash)
+	return id, gouncer.Session{}, err
 }
 
 // RequestReset issues a reset token for a confirmed enabled account,

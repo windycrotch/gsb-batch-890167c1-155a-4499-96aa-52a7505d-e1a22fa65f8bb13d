@@ -3,11 +3,13 @@
 package authkit_test
 
 import (
+	"context"
 	"net/http"
 	"slices"
 	"sync/atomic"
 	"testing"
 
+	"github.com/gopherium/gouncer"
 	"github.com/gopherium/gouncer/authkit"
 	"github.com/gopherium/gouncer/authkit/testkit"
 )
@@ -78,39 +80,74 @@ func TestResendRouteAnswersDeliveredForAnAddressWithNoInvitationToRenew(t *testi
 	}
 }
 
-func TestResendRouteHandsNoLinkAndKeepsTheOldOneForAnInvitationPromotedBeyondReachMeanwhile(t *testing.T) {
+func TestResendRouteTellsNothingAndKeepsTheOldLinkWhenTheStoreHoldsNoReplaceableAccount(t *testing.T) {
 	t.Parallel()
 
 	store := testkit.NewStore()
 	cfg := sendingTo(nil)
-	cfg.Admin = authkit.NewAdmin(authkit.AdminConfig{
-		Store: promotingReads{store}, Privileged: invitationPrivileged, Roles: ladder(),
-	})
-	routes := invitationServer(t, store, "moderator", cfg)
+	cfg.Invites = authkit.NewInvites(authkit.InvitesConfig{Store: unreplaceableStore{store}, Roles: ladder()})
+	routes := invitationServer(t, store, "admin", cfg)
 	first := pendingMariaLink(t, store, "member")
 
 	wantDelivered(t, resendTo(t, routes.admin, "maria@example.com"))
+	if len(store.Tokens) != 1 {
+		t.Errorf("stored tokens = %d, want the refused replacement to leave the standing link alone", len(store.Tokens))
+	}
 	wantActivates(t, routes.public, first)
 }
 
-func TestResendRouteKeepsTheOldLinkWhenTheFinalLookupFails(t *testing.T) {
+// unreplaceableStore refuses every replacement as a store whose account left the transaction, changing nothing else.
+type unreplaceableStore struct {
+	*testkit.Store
+}
+
+// ReplaceToken answers ErrUserNotFound without deleting the tokens the account holds.
+func (s unreplaceableStore) ReplaceToken(context.Context, gouncer.Token) error {
+	return gouncer.ErrUserNotFound
+}
+
+func TestResendRouteKeepsTheOldLinkWhenTheReplacementWriteFails(t *testing.T) {
 	t.Parallel()
 
-	store, routes, _ := readsRunningOut(t, 1)
+	store := testkit.NewStore()
+	failing := &failingReplacementStore{Store: store}
+	failing.fail.Store(true)
+	cfg := sendingTo(nil)
+	cfg.Invites = authkit.NewInvites(authkit.InvitesConfig{Store: failing, Roles: ladder()})
+	routes := invitationServer(t, store, "admin", cfg)
 	first := pendingMariaLink(t, store, "member")
 
 	wantRefused(t, resendTo(t, routes.admin, "maria@example.com"), http.StatusInternalServerError, "internal")
 	wantActivates(t, routes.public, first)
+}
+
+// failingReplacementStore fails the replacement write while every other store call keeps working.
+type failingReplacementStore struct {
+	*testkit.Store
+	fail atomic.Bool
+}
+
+// ReplaceToken answers the lookup failure while fail is set, leaving the tokens the account holds untouched.
+func (s *failingReplacementStore) ReplaceToken(ctx context.Context, t gouncer.Token) error {
+	if s.fail.Load() {
+		return errLookupFailed
+	}
+	return s.Store.ReplaceToken(ctx, t)
 }
 
 func TestResendRouteRenewsAfterAResendThatFailedMidway(t *testing.T) {
 	t.Parallel()
 
-	store, routes, reads := readsRunningOut(t, 1)
+	store := testkit.NewStore()
+	failing := &failingReplacementStore{Store: store}
+	failing.fail.Store(true)
+	cfg := sendingTo(nil)
+	cfg.Invites = authkit.NewInvites(authkit.InvitesConfig{Store: failing, Roles: ladder()})
+	routes := invitationServer(t, store, "admin", cfg)
 	first := pendingMariaLink(t, store, "member")
 	wantRefused(t, resendTo(t, routes.admin, "maria@example.com"), http.StatusInternalServerError, "internal")
-	reads.Store(2)
 
+	failing.fail.Store(false)
 	second := wantLink(t, resendTo(t, routes.admin, "maria@example.com"))
 
 	wantRefused(t, activate(t, routes.public, first, testPassword), http.StatusUnprocessableEntity, "token_invalid")
@@ -139,24 +176,24 @@ func TestResendRouteTellsNothingForAnInvitationActivatedMeanwhile(t *testing.T) 
 
 	store := testkit.NewStore()
 	cfg := sendingTo(nil)
-	cfg.Invites = authkit.NewInvites(authkit.InvitesConfig{Store: activatingStage{store}, Roles: ladder()})
+	cfg.Invites = authkit.NewInvites(authkit.InvitesConfig{Store: activatingReplacement{store}, Roles: ladder()})
 	routes := invitationServer(t, store, "admin", cfg)
 	addPendingMariaAs(t, store, "member")
 
 	wantDelivered(t, resendTo(t, routes.admin, "maria@example.com"))
 }
 
-// readsRunningOut returns a fresh store and routes signed in as an admin whose account reads fail after count.
-func readsRunningOut(t *testing.T, count int32) (*testkit.Store, invitationRoutes, *atomic.Int32) {
-	t.Helper()
-	store := testkit.NewStore()
-	reads := &atomic.Int32{}
-	reads.Store(count)
-	cfg := sendingTo(nil)
-	cfg.Admin = authkit.NewAdmin(authkit.AdminConfig{
-		Store: failingLaterReads{Store: store, left: reads}, Privileged: invitationPrivileged, Roles: ladder(),
-	})
-	return store, invitationServer(t, store, "admin", cfg), reads
+// activatingReplacement confirms the account before storing the replacement, as its holder activating meanwhile.
+type activatingReplacement struct {
+	*testkit.Store
+}
+
+// ReplaceToken confirms the account first, so the underlying store then refuses the replacement for a confirmed one.
+func (s activatingReplacement) ReplaceToken(ctx context.Context, t gouncer.Token) error {
+	confirmed := s.Users[t.UserID]
+	confirmed.Confirmed = true
+	s.Users[t.UserID] = confirmed
+	return s.Store.ReplaceToken(ctx, t)
 }
 
 func TestResendRouteRefusesAReaderWithoutAPrivilegedRole(t *testing.T) {

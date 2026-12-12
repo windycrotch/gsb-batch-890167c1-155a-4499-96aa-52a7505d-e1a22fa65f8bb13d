@@ -416,6 +416,50 @@ func (s *Store) ActivateByToken(
 	return t.UserID, nil
 }
 
+// ActivateByTokenWithSession performs ActivateByToken's change and starts
+// the activated account's session as one change, so a failure of either
+// half changes nothing.
+func (s *Store) ActivateByTokenWithSession(
+	ctx context.Context,
+	tokenHash []byte,
+	now time.Time,
+	passwordHash string,
+	sessionTTL time.Duration,
+) (uuid.UUID, gouncer.Session, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.TokenErr != nil {
+		return uuid.Nil, gouncer.Session{}, s.TokenErr
+	}
+	if s.ActivateErr != nil {
+		return uuid.Nil, gouncer.Session{}, s.ActivateErr
+	}
+	t, ok := s.Tokens[string(tokenHash)]
+	if !ok || t.Purpose != gouncer.PurposeInvite || !t.ExpiresAt.After(now) {
+		return uuid.Nil, gouncer.Session{}, gouncer.ErrTokenNotFound
+	}
+	u, ok := s.Users[t.UserID]
+	if !ok || u.Disabled || u.Confirmed {
+		return uuid.Nil, gouncer.Session{}, gouncer.ErrUserNotFound
+	}
+	session, err := gouncer.NewSession(t.UserID)
+	if err != nil {
+		return uuid.Nil, gouncer.Session{}, err
+	}
+	if sessionTTL > 0 {
+		session.ExpiresAt = session.CreatedAt.Add(sessionTTL)
+	}
+	if s.CreateSessionErr != nil {
+		return uuid.Nil, gouncer.Session{}, s.CreateSessionErr
+	}
+	u.PasswordHash = passwordHash
+	u.Confirmed = true
+	s.Users[t.UserID] = u
+	delete(s.Tokens, string(tokenHash))
+	s.Sessions[string(session.TokenHash)] = session
+	return t.UserID, session, nil
+}
+
 // ResetByToken spends the reset token, stores the password hash and ends
 // every session the account it names holds, or returns
 // gouncer.ErrTokenNotFound for a spent or expired token and

@@ -134,6 +134,8 @@ var checks = []check{
 	{"ReplaceToken supersedes the tokens of its purpose and leaves the others", replacedToken},
 	{"ReplaceToken refuses an invite for a confirmed account and keeps the invite it holds", refusedReplacement},
 	{"ActivateByToken confirms the account, stores the hash, answers its id and spends the invite", activated},
+	{"an activation with a session lands whole and answers a working session", activatedWithSession},
+	{"an activation with a session refuses the same links ActivateByToken refuses", sessionActivationRefusals},
 	{"ActivateByToken answers ErrTokenNotFound for an expired invite, a reset token or an unknown one", unusableInvites},
 	{"ActivateByToken refuses a confirmed or disabled account with ErrUserNotFound, changing nothing", refusedActivations},
 	{"ResetByToken stores the hash and ends every session and every reset token of the account", resetDone},
@@ -673,6 +675,72 @@ func activated(t testing.TB, fixture Fixture) {
 		"and left %s, want %s confirmed under the settled hash", id, described(held), user.ID)
 	expect(t, errors.Is(again, gouncer.ErrTokenNotFound), "the second ActivateByToken() error = %v, "+
 		"want ErrTokenNotFound", again)
+}
+
+// sessionActivationStore returns the fixture's store when it starts sessions inside an activation.
+func sessionActivationStore(fixture Fixture) (authkit.SessionActivationStore, bool) {
+	store, ok := fixture.Store.(authkit.SessionActivationStore)
+	return store, ok
+}
+
+// activatedWithSession fails t unless a session-carrying activation confirms the account, spends
+// the invite and leaves one usable session, all from a single call.
+func activatedWithSession(t testing.TB, fixture Fixture) {
+	store, ok := sessionActivationStore(fixture)
+	if !ok {
+		t.Skip("the store starts no session inside an activation")
+	}
+	user := created(t, fixture, invited("alpha@example.com", "alpha account"))
+	invite := issued(t, fixture, user, gouncer.PurposeInvite, time.Hour, 1)
+
+	id, session, err := store.ActivateByTokenWithSession(t.Context(), invite.TokenHash, now(), "settled hash", time.Hour)
+	must(t, err, "ActivateByTokenWithSession")
+	if id != user.ID {
+		t.Fatalf("id = %s, want %s", id, user.ID)
+	}
+	if session.Token == "" || len(session.TokenHash) == 0 || session.UserID != user.ID {
+		t.Fatalf("session = %+v, want a persisted session for the account carrying its secret", session)
+	}
+	held := byID(t, fixture, user.ID)
+	if !held.Confirmed || held.PasswordHash != "settled hash" {
+		t.Errorf("account = %s, want it confirmed under the settled hash", described(held))
+	}
+	if _, err := fixture.Store.UserBySession(t.Context(), session.TokenHash, now()); err != nil {
+		t.Errorf("UserBySession() after the activation error = %v, want the session usable", err)
+	}
+	// The invite is spent, so a second call refuses with ErrTokenNotFound and starts no second session.
+	if _, _, err := store.ActivateByTokenWithSession(
+		t.Context(), invite.TokenHash, now(), "another hash", time.Hour,
+	); !errors.Is(err, gouncer.ErrTokenNotFound) {
+		t.Errorf("the second ActivateByTokenWithSession() error = %v, want ErrTokenNotFound", err)
+	}
+}
+
+// sessionActivationRefusals fails t unless the session-carrying activation refuses every link
+// ActivateByToken refuses, confirms nothing and starts no session.
+func sessionActivationRefusals(t testing.TB, fixture Fixture) {
+	store, ok := sessionActivationStore(fixture)
+	if !ok {
+		t.Skip("the store starts no session inside an activation")
+	}
+	settled := created(t, fixture, account("alpha@example.com", "alpha account"))
+	disabled := created(t, fixture, closed(invited("bravo@example.com", "Bravo account")))
+	held := issued(t, fixture, settled, gouncer.PurposeInvite, time.Hour, 1)
+	planted := plantedFor(t, fixture, disabled, gouncer.PurposeInvite)
+	for name, hash := range map[string][]byte{
+		"a confirmed account": held.TokenHash,
+		"a disabled account":  planted.TokenHash,
+		"an unknown token":    unknownHash(),
+	} {
+		if _, _, err := store.ActivateByTokenWithSession(t.Context(), hash, now(), "intruding hash", time.Hour); err == nil {
+			t.Errorf("ActivateByTokenWithSession() for %s answered nil, want a refusal", name)
+		}
+	}
+	got := []gouncer.User{byID(t, fixture, settled.ID), byID(t, fixture, disabled.ID)}
+	if got[0].PasswordHash != placeholderHash || got[1].Confirmed {
+		t.Errorf("the refused activations left %s, want the settled hash kept and the disabled account unconfirmed",
+			describedAll(got))
+	}
 }
 
 // unusableInvites fails t unless an expired invite, a reset token and an unknown token activate nothing.

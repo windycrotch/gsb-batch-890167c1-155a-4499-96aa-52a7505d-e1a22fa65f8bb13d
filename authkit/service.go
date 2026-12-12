@@ -47,6 +47,32 @@ func (h *Handlers) StartSession(ctx context.Context, userID uuid.UUID) (*http.Co
 	return sessionCookie(h.cookieName, session.Token, int(h.ttl.Seconds())), nil
 }
 
+// SignInSession issues, persists and resolves one session for userID as a
+// single handoff, so an account confirmed under an activation receives its
+// cookie and identity together; a failure answers neither.
+func (h *Handlers) SignInSession(ctx context.Context, userID uuid.UUID) (*http.Cookie, Identity, error) {
+	cookie, err := h.StartSession(ctx, userID)
+	if err != nil {
+		return nil, Identity{}, err
+	}
+	identity, err := h.SessionIdentity(ctx, cookie.Value)
+	if err != nil {
+		return nil, Identity{}, err
+	}
+	return cookie, identity, nil
+}
+
+// SessionCookie builds the cookie that carries the secret of a session a
+// store persisted as part of an activation.
+func (h *Handlers) SessionCookie(session gouncer.Session) *http.Cookie {
+	return sessionCookie(h.cookieName, session.Token, int(h.ttl.Seconds()))
+}
+
+// SessionTTL reports how long the sessions the handler issues live.
+func (h *Handlers) SessionTTL() time.Duration {
+	return h.ttl
+}
+
 // EndSession deletes the session behind token, returning the clearing cookie.
 func (h *Handlers) EndSession(ctx context.Context, token string) (*http.Cookie, error) {
 	if token != "" {

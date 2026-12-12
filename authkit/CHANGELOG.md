@@ -7,6 +7,36 @@ minor releases may contain breaking changes.
 
 Releases of this module are tagged `authkit/vX.Y.Z`.
 
+## [Unreleased]
+
+### Changed
+
+- A resend now replaces the account's invite tokens in one store change
+  instead of staging a second link and deleting the first one in a later
+  call, so a pending account holds at most one usable link even when many
+  resends race: concurrent resends serialize on the account and each
+  leaves exactly one link, with every earlier link dead. A resend aimed
+  at an activated, disabled, unknown or out-of-reach account still
+  answers the same `{"delivered": true}` as an address with nothing to
+  renew, revealing nothing about the account.
+- An activation starts its session in the same store change that writes
+  the password and confirms the account when the store offers
+  `SessionActivationStore` (`ActivateByTokenWithSession`); the SQLite,
+  PostgreSQL and in-memory testkit stores all do. The password write,
+  the confirmation and the session therefore land whole or not at all,
+  and a failed session write leaves the invite unspent so the holder can
+  retry. Stores without the capability keep the previous ordering, which
+  still answers no cookie until every step succeeds.
+
+### Added
+
+- `SessionActivationStore`, the optional store capability that starts an
+  activation's session inside the activation transaction. The storetest
+  contract checks it on every store that offers it.
+- `Handlers.SignInSession`, `Handlers.SessionCookie` and
+  `Handlers.SessionTTL`, the seams the activate route uses to hand back
+  the session a store persisted with the activation.
+
 ## [0.25.0] - 2026-12-01
 
 ### Added

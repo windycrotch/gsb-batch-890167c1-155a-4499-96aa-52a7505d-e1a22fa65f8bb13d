@@ -20,11 +20,8 @@ import (
 	"github.com/gopherium/gouncer"
 )
 
-// errLeftReach reports an account that left the actor's reach while its link was renewed.
-var errLeftReach = errors.New("authkit: account left reach")
-
 // nothingToRenew lists the failures that mean the actor holds no invitation to renew.
-var nothingToRenew = []error{gouncer.ErrUserNotFound, ErrAlreadyActivated, errLeftReach}
+var nothingToRenew = []error{gouncer.ErrUserNotFound, ErrAlreadyActivated}
 
 // InviteSender delivers the link that activates an invited account.
 type InviteSender interface {
@@ -155,58 +152,30 @@ func (v *Invitations) Resend(w http.ResponseWriter, r *http.Request) {
 
 // resend delivers a fresh link for the pending account behind email, answering delivered for any other address.
 func (v *Invitations) resend(w http.ResponseWriter, r *http.Request, email string) {
-	held, token, renewed, err := v.renew(r, email)
+	held, open, err := v.reachable(r, email)
 	if err != nil {
 		respondAuthError(w, err)
 		return
 	}
-	if !renewed {
+	if !open {
 		Respond(w, http.StatusOK, delivered)
+		return
+	}
+	token, err := v.invites.ResendInvite(r.Context(), held.Email)
+	if renewsNothing(err) {
+		Respond(w, http.StatusOK, delivered)
+		return
+	}
+	if err != nil {
+		respondAuthError(w, err)
 		return
 	}
 	v.deliver(r.Context(), w, held, token)
 }
 
-// renew replaces the link of the pending account behind email, reporting false when the actor has none to renew.
-func (v *Invitations) renew(r *http.Request, email string) (gouncer.User, gouncer.Token, bool, error) {
-	held, open, err := v.reachable(r, email)
-	if err != nil || !open {
-		return gouncer.User{}, gouncer.Token{}, false, err
-	}
-	token, err := v.invites.stageInvite(r.Context(), held)
-	if err == nil {
-		err = v.settle(r, held, token)
-	}
-	if renewsNothing(err) {
-		return gouncer.User{}, gouncer.Token{}, false, nil
-	}
-	if err != nil {
-		return gouncer.User{}, gouncer.Token{}, false, err
-	}
-	return held, token, true, nil
-}
-
 // renewsNothing reports whether err means the actor holds no invitation to renew.
 func renewsNothing(err error) bool {
 	return slices.ContainsFunc(nothingToRenew, func(target error) bool { return errors.Is(err, target) })
-}
-
-// settle keeps the staged link alone once the account still stands within the actor's reach.
-func (v *Invitations) settle(r *http.Request, held gouncer.User, staged gouncer.Token) error {
-	kept, err := v.stillReachable(r, held)
-	if err != nil {
-		return err
-	}
-	if !kept {
-		return errLeftReach
-	}
-	return v.invites.settleInvite(r.Context(), staged)
-}
-
-// stillReachable reports whether the account still holds the role it was judged by and the actor may still edit it.
-func (v *Invitations) stillReachable(r *http.Request, judged gouncer.User) (bool, error) {
-	now, open, err := v.reachable(r, judged.Email)
-	return open && now.Role == judged.Role, err
 }
 
 // reachable returns the account behind email and whether the actor may edit it.
@@ -262,7 +231,7 @@ func (v *Invitations) Activate(w http.ResponseWriter, r *http.Request) {
 		respondDecodeError(w, err, "malformed json")
 		return
 	}
-	id, err := v.invites.RedeemInvite(r.Context(), req.Token, req.Password)
+	id, session, err := v.invites.RedeemInviteWithSession(r.Context(), req.Token, req.Password, v.sessions.SessionTTL())
 	if errors.Is(err, gouncer.ErrTokenNotFound) || errors.Is(err, gouncer.ErrUserNotFound) {
 		v.refuseDeadLink(w, key)
 		return
@@ -271,7 +240,35 @@ func (v *Invitations) Activate(w http.ResponseWriter, r *http.Request) {
 		respondAuthError(w, err)
 		return
 	}
-	v.signIn(r.Context(), w, id)
+	if session.Token == "" {
+		// The store cannot start the session in the activation's change, so sign in after it landed.
+		v.signIn(r.Context(), w, id)
+		return
+	}
+	v.answerSession(r.Context(), w, session)
+}
+
+// answerSession resolves and answers the identity of a session an activation persisted, clearing it on a failed read.
+func (v *Invitations) answerSession(ctx context.Context, w http.ResponseWriter, session gouncer.Session) {
+	identity, err := v.sessions.SessionIdentity(ctx, session.Token)
+	if err != nil {
+		_, _ = v.sessions.EndSession(ctx, session.Token)
+		respondAuthError(w, err)
+		return
+	}
+	http.SetCookie(w, v.sessions.SessionCookie(session))
+	Respond(w, http.StatusOK, identity)
+}
+
+// signIn starts the activated account's session and answers its identity.
+func (v *Invitations) signIn(ctx context.Context, w http.ResponseWriter, id uuid.UUID) {
+	cookie, identity, err := v.sessions.SignInSession(ctx, id)
+	if err != nil {
+		respondAuthError(w, err)
+		return
+	}
+	http.SetCookie(w, cookie)
+	Respond(w, http.StatusOK, identity)
 }
 
 // refuseOverBudget reports whether it refused a client that already spent its dead links.
@@ -305,22 +302,6 @@ func (v *Invitations) refuseDeadLink(w http.ResponseWriter, key string) {
 	RespondError(w, http.StatusUnprocessableEntity, ErrorResponse{
 		Message: "this link is no longer valid", Code: "token_invalid",
 	})
-}
-
-// signIn starts the activated account's session and answers its identity.
-func (v *Invitations) signIn(ctx context.Context, w http.ResponseWriter, id uuid.UUID) {
-	cookie, err := v.sessions.StartSession(ctx, id)
-	if err != nil {
-		respondAuthError(w, err)
-		return
-	}
-	identity, err := v.sessions.SessionIdentity(ctx, cookie.Value)
-	if err != nil {
-		respondAuthError(w, err)
-		return
-	}
-	http.SetCookie(w, cookie)
-	Respond(w, http.StatusOK, identity)
 }
 
 // remoteHost returns the remote address's IP, an IPv4 one whole and an IPv6 one cut to its /64 on its link.

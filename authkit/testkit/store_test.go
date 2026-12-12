@@ -134,6 +134,11 @@ var hookCases = []hookCase{
 		func(ctx context.Context, s *testkit.Store) error {
 			return errOf(s.ActivateByToken(ctx, hookToken.TokenHash, time.Now(), "hash"))
 		}},
+	{"TokenErr fails ActivateByTokenWithSession", func(s *testkit.Store) { s.TokenErr = errHook },
+		func(ctx context.Context, s *testkit.Store) error {
+			_, _, err := s.ActivateByTokenWithSession(ctx, hookToken.TokenHash, time.Now(), "hash", time.Hour)
+			return err
+		}},
 	{"ResetErr fails ResetByToken", func(s *testkit.Store) { s.ResetErr = errHook },
 		func(ctx context.Context, s *testkit.Store) error {
 			return errOf(s.ResetByToken(ctx, hookToken.TokenHash, time.Now(), "hash"))
