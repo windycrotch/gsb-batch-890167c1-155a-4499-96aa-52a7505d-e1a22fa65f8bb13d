@@ -11,8 +11,8 @@ function connectViewer() {
     }
 
     viewerWs.onmessage = function (evt) {
-        d = evt.data
-        if (d === parseInt(d, 10)) {
+        var d = parseInt(evt.data, 10)
+        if (isNaN(d)) {
             return
         }
         viewerCount.innerHTML = d;

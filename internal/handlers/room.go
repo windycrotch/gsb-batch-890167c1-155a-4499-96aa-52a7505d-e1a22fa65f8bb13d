@@ -3,16 +3,12 @@ package handlers
 import (
 	"fmt"
 	"os"
-	"time"
-	"v/pkg/chat"
-	w "v/pkg/webrtc"
 
-	"crypto/sha256"
+	w "v/pkg/webrtc"
 
 	"github.com/gofiber/fiber/v2"
 	"github.com/gofiber/websocket/v2"
 	guuid "github.com/google/uuid"
-	"github.com/pion/webrtc/v3"
 )
 
 func RoomCreate(c *fiber.Ctx) error {
@@ -47,39 +43,27 @@ func RoomWebsocket(c *websocket.Conn) {
 	if uuid == "" {
 		return
 	}
+	if w.ShuttingDown() {
+		rejectDuringShutdown(c)
+		return
+	}
 
 	_, _, room := createOrGetRoom(uuid)
+	lease := room.AcquireConn(c.Conn)
+	if lease == nil {
+		rejectDuringShutdown(c)
+		return
+	}
+	defer lease.Release()
+
 	w.RoomConn(c, room.Peers)
 }
 
+// createOrGetRoom keeps the original helper signature for callers/tests and
+// delegates to the lifecycle registry.
 func createOrGetRoom(uuid string) (string, string, *w.Room) {
-	w.RoomsLock.Lock()
-	defer w.RoomsLock.Unlock()
-
-	h := sha256.New()
-	h.Write([]byte(uuid))
-	suuid := fmt.Sprintf("%x", h.Sum(nil))
-
-	if room := w.Rooms[uuid]; room != nil {
-		if _, ok := w.Streams[suuid]; !ok {
-			w.Streams[suuid] = room
-		}
-		return uuid, suuid, room
-	}
-
-	hub := chat.NewHub()
-	p := &w.Peers{}
-	p.TrackLocals = make(map[string]*webrtc.TrackLocalStaticRTP)
-	room := &w.Room{
-		Peers: p,
-		Hub:   hub,
-	}
-
-	w.Rooms[uuid] = room
-	w.Streams[suuid] = room
-
-	go hub.Run()
-	return uuid, suuid, room
+	room := w.GetOrCreateRoom(uuid)
+	return uuid, room.SUUID, room
 }
 
 func RoomViewerWebsocket(c *websocket.Conn) {
@@ -87,31 +71,27 @@ func RoomViewerWebsocket(c *websocket.Conn) {
 	if uuid == "" {
 		return
 	}
-
-	w.RoomsLock.Lock()
-	if peer, ok := w.Rooms[uuid]; ok {
-		w.RoomsLock.Unlock()
-		roomViewerConn(c, peer.Peers)
+	if w.ShuttingDown() {
+		rejectDuringShutdown(c)
 		return
 	}
-	w.RoomsLock.Unlock()
-}
 
-func roomViewerConn(c *websocket.Conn, p *w.Peers) {
-	ticker := time.NewTicker(1 * time.Second)
-	defer ticker.Stop()
-	defer c.Close()
-
-	for {
-		select {
-		case <-ticker.C:
-			w, err := c.Conn.NextWriter(websocket.TextMessage)
-			if err != nil {
-				return
-			}
-			w.Write([]byte(fmt.Sprintf("%d", len(p.Connections))))
-		}
+	room := w.GetRoom(uuid)
+	if room == nil {
+		// The room was reclaimed (or never created via the page). Nothing to
+		// push to; close the upgraded socket rather than leaking the handler.
+		_ = c.Close()
+		return
 	}
+
+	lease := room.AcquireConn(c.Conn)
+	if lease == nil {
+		rejectDuringShutdown(c)
+		return
+	}
+	defer lease.Release()
+
+	runViewerCount(c, room.Peers, room.Viewers)
 }
 
 type websocketMessage struct {

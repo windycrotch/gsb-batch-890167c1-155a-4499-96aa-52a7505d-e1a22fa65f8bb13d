@@ -3,7 +3,7 @@ package handlers
 import (
 	"fmt"
 	"os"
-	"time"
+
 	w "v/pkg/webrtc"
 
 	"github.com/gofiber/fiber/v2"
@@ -22,9 +22,7 @@ func Stream(c *fiber.Ctx) error {
 		ws = "wss"
 	}
 
-	w.RoomsLock.Lock()
-	if _, ok := w.Streams[suuid]; ok {
-		w.RoomsLock.Unlock()
+	if stream := w.GetStream(suuid); stream != nil {
 		return c.Render("stream", fiber.Map{
 			"StreamWebsocketAddr": fmt.Sprintf("%s://%s/stream/%s/websocket", ws, c.Hostname(), suuid),
 			"ChatWebsocketAddr":   fmt.Sprintf("%s://%s/stream/%s/chat/websocket", ws, c.Hostname(), suuid),
@@ -32,7 +30,6 @@ func Stream(c *fiber.Ctx) error {
 			"Type":                "stream",
 		}, "layouts/main")
 	}
-	w.RoomsLock.Unlock()
 
 	return c.Render("stream", fiber.Map{
 		"NoStream": "true",
@@ -45,14 +42,25 @@ func StreamWebsocket(c *websocket.Conn) {
 	if suuid == "" {
 		return
 	}
-
-	w.RoomsLock.Lock()
-	if stream, ok := w.Streams[suuid]; ok {
-		w.RoomsLock.Unlock()
-		w.StreamConn(c, stream.Peers)
+	if w.ShuttingDown() {
+		rejectDuringShutdown(c)
 		return
 	}
-	w.RoomsLock.Unlock()
+
+	stream := w.GetStream(suuid)
+	if stream == nil {
+		_ = c.Close()
+		return
+	}
+
+	lease := stream.AcquireConn(c.Conn)
+	if lease == nil {
+		rejectDuringShutdown(c)
+		return
+	}
+	defer lease.Release()
+
+	w.StreamConn(c, stream.Peers)
 }
 
 func StreamViewerWebsocket(c *websocket.Conn) {
@@ -60,29 +68,23 @@ func StreamViewerWebsocket(c *websocket.Conn) {
 	if suuid == "" {
 		return
 	}
-
-	w.RoomsLock.Lock()
-	if stream, ok := w.Streams[suuid]; ok {
-		w.RoomsLock.Unlock()
-		viewerConn(c, stream.Peers)
+	if w.ShuttingDown() {
+		rejectDuringShutdown(c)
 		return
 	}
-	w.RoomsLock.Unlock()
-}
 
-func viewerConn(c *websocket.Conn, p *w.Peers) {
-	ticker := time.NewTicker(1 * time.Second)
-	defer ticker.Stop()
-	defer c.Close()
-
-	for {
-		select {
-		case <-ticker.C:
-			w, err := c.Conn.NextWriter(websocket.TextMessage)
-			if err != nil {
-				return
-			}
-			w.Write([]byte(fmt.Sprintf("%d", len(p.Connections))))
-		}
+	stream := w.GetStream(suuid)
+	if stream == nil {
+		_ = c.Close()
+		return
 	}
+
+	lease := stream.AcquireConn(c.Conn)
+	if lease == nil {
+		rejectDuringShutdown(c)
+		return
+	}
+	defer lease.Release()
+
+	runViewerCount(c, stream.Peers, stream.Viewers)
 }

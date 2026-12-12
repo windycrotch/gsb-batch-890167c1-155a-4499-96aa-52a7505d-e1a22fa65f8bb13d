@@ -10,6 +10,10 @@ import (
 	"github.com/pion/webrtc/v3"
 )
 
+// RoomConn handles the /room/:uuid/websocket signaling connection for a
+// participant/publisher. It registers the PeerConnection in p for the lifetime
+// of the websocket and removes it deterministically when the read loop ends
+// (client disconnect, shutdown close notice or read error).
 func RoomConn(c *websocket.Conn, p *Peers) {
 	var config webrtc.Configuration
 	if os.Getenv("ENVIRONMENT") == "PRODUCTION" {
@@ -18,9 +22,11 @@ func RoomConn(c *websocket.Conn, p *Peers) {
 	peerConnection, err := webrtc.NewPeerConnection(config)
 	if err != nil {
 		log.Print(err)
+		_ = c.Close()
 		return
 	}
 	defer peerConnection.Close()
+	defer c.Close()
 
 	for _, typ := range []webrtc.RTPCodecType{webrtc.RTPCodecTypeVideo, webrtc.RTPCodecTypeAudio} {
 		if _, err := peerConnection.AddTransceiverFromKind(typ, webrtc.RTPTransceiverInit{
@@ -38,14 +44,12 @@ func RoomConn(c *websocket.Conn, p *Peers) {
 			Mutex: sync.Mutex{},
 		}}
 
-	// Add our new PeerConnection to global list
-	p.ListLock.Lock()
-	p.Connections = append(p.Connections, newPeer)
-	p.ListLock.Unlock()
+	// Add to the authoritative membership list; the count push is notified
+	// immediately so the panel converges within the 2s budget.
+	p.AddConnection(newPeer)
+	defer p.RemoveConnection(newPeer)
 
-	log.Println(p.Connections)
-
-	// Trickle ICE. Emit server candidate to client
+	// Trickle ICE. Emit server candidate to client.
 	peerConnection.OnICECandidate(func(i *webrtc.ICECandidate) {
 		if i == nil {
 			return
@@ -65,7 +69,9 @@ func RoomConn(c *websocket.Conn, p *Peers) {
 		}
 	})
 
-	// If PeerConnection is closed remove it from global list
+	// If the PeerConnection is closed, make the signaling sync sweep drop it.
+	// The deferred RemoveConnection above is the deterministic path for
+	// websocket-driven disconnects.
 	peerConnection.OnConnectionStateChange(func(pp webrtc.PeerConnectionState) {
 		switch pp {
 		case webrtc.PeerConnectionStateFailed:
@@ -78,7 +84,7 @@ func RoomConn(c *websocket.Conn, p *Peers) {
 	})
 
 	peerConnection.OnTrack(func(t *webrtc.TrackRemote, _ *webrtc.RTPReceiver) {
-		// Create a track to fan out our incoming video to all peers
+		// Create a track to fan out our incoming video to all peers.
 		trackLocal := p.AddTrack(t)
 		if trackLocal == nil {
 			return

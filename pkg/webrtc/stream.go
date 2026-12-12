@@ -10,6 +10,9 @@ import (
 	"github.com/pion/webrtc/v3"
 )
 
+// StreamConn handles the /stream/:suuid/websocket signaling connection for a
+// viewer of a shared stream. It mirrors RoomConn but only receives media; it
+// participates in the same authoritative membership count.
 func StreamConn(c *websocket.Conn, p *Peers) {
 	var config webrtc.Configuration
 	if os.Getenv("ENVIRONMENT") == "PRODUCTION" {
@@ -18,9 +21,11 @@ func StreamConn(c *websocket.Conn, p *Peers) {
 	peerConnection, err := webrtc.NewPeerConnection(config)
 	if err != nil {
 		log.Print(err)
+		_ = c.Close()
 		return
 	}
 	defer peerConnection.Close()
+	defer c.Close()
 
 	for _, typ := range []webrtc.RTPCodecType{webrtc.RTPCodecTypeVideo, webrtc.RTPCodecTypeAudio} {
 		if _, err := peerConnection.AddTransceiverFromKind(typ, webrtc.RTPTransceiverInit{
@@ -38,11 +43,8 @@ func StreamConn(c *websocket.Conn, p *Peers) {
 			Mutex: sync.Mutex{},
 		}}
 
-	p.ListLock.Lock()
-	p.Connections = append(p.Connections, newPeer)
-	p.ListLock.Unlock()
-
-	log.Println(p.Connections)
+	p.AddConnection(newPeer)
+	defer p.RemoveConnection(newPeer)
 
 	peerConnection.OnICECandidate(func(i *webrtc.ICECandidate) {
 		if i == nil {

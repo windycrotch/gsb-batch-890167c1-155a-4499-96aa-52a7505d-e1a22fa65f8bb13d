@@ -17,16 +17,24 @@ func RoomChatWebsocket(c *websocket.Conn) {
 	if uuid == "" {
 		return
 	}
+	if w.ShuttingDown() {
+		rejectDuringShutdown(c)
+		return
+	}
 
-	w.RoomsLock.Lock()
-	room := w.Rooms[uuid]
-	w.RoomsLock.Unlock()
-	if room == nil {
+	room := w.GetRoom(uuid)
+	if room == nil || room.Hub == nil {
+		_ = c.Close()
 		return
 	}
-	if room.Hub == nil {
+
+	lease := room.AcquireConn(c.Conn)
+	if lease == nil {
+		rejectDuringShutdown(c)
 		return
 	}
+	defer lease.Release()
+
 	chat.PeerChatConn(c.Conn, room.Hub)
 }
 
@@ -35,17 +43,23 @@ func StreamChatWebsocket(c *websocket.Conn) {
 	if suuid == "" {
 		return
 	}
-
-	w.RoomsLock.Lock()
-	if stream, ok := w.Streams[suuid]; ok {
-		w.RoomsLock.Unlock()
-		if stream.Hub == nil {
-			hub := chat.NewHub()
-			stream.Hub = hub
-			go hub.Run()
-		}
-		chat.PeerChatConn(c.Conn, stream.Hub)
+	if w.ShuttingDown() {
+		rejectDuringShutdown(c)
 		return
 	}
-	w.RoomsLock.Unlock()
+
+	stream := w.GetStream(suuid)
+	if stream == nil || stream.Hub == nil {
+		_ = c.Close()
+		return
+	}
+
+	lease := stream.AcquireConn(c.Conn)
+	if lease == nil {
+		rejectDuringShutdown(c)
+		return
+	}
+	defer lease.Release()
+
+	chat.PeerChatConn(c.Conn, stream.Hub)
 }
