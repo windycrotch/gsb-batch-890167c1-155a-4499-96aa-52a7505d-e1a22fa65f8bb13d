@@ -78,8 +78,14 @@ type Service struct {
 	// store-driver dependency in this package).
 	streamLookup pull.StreamLookup
 
-	mu              sync.Mutex
-	workers         map[domain.StreamCode]*pullWorkerEntry
+	mu      sync.Mutex
+	workers map[domain.StreamCode]*pullWorkerEntry
+	// pushKeys maps a stream ID to its push-registry routing key so Stop
+	// can unregister the slot (and release any still-held occupancy) when
+	// the stream is torn down. Without it, a deleted stream's key would
+	// linger in the registry and keep accepting encoder connections into a
+	// dead buffer.
+	pushKeys        map[domain.StreamCode]string
 	rtmpSrv         *push.RTMPServer // set during Run if listeners.RTMP.Enabled
 	pendingPlayFunc push.PlayFunc    // stored before Run, wired in once server is created
 	// pendingPushCallbacks holds per-stream callbacks queued before Run
@@ -112,6 +118,7 @@ func New(i do.Injector) (*Service, error) {
 		vods:     vods,
 		registry: NewRegistry(),
 		workers:  make(map[domain.StreamCode]*pullWorkerEntry),
+		pushKeys: make(map[domain.StreamCode]string),
 	}
 	svc.listenersPtr.Store(&listeners)
 	return svc, nil
@@ -225,6 +232,12 @@ func (s *Service) SetPushStreamKeyResolver(fn push.StreamKeyResolver) {
 // cancelled. Other shared listeners (SRT, RTSP) are owned by the publisher and
 // run from runtime.Manager; the same network port serves both ingest and play
 // because the listeners config is the single source of truth.
+//
+// Shutdown ordering: when ctx is cancelled the RTMP server first engages its
+// reject gate and drains in-flight publish sessions (each OnDel Releases its
+// slot), then the registry is Closed as a backstop — every slot still occupied
+// is freed atomically and all further Acquire calls fail. This guarantees no
+// push slot survives service stop and no new push can be accepted afterwards.
 func (s *Service) Run(ctx context.Context) error {
 	g, _ := errgroup.WithContext(ctx)
 
@@ -264,7 +277,19 @@ func (s *Service) Run(ctx context.Context) error {
 		g.Go(func() error { return rtmpSrv.Run(ctx) })
 	}
 
-	return g.Wait()
+	runErr := g.Wait()
+
+	// Backstop slot release + reject-further-pushes once listeners are down.
+	// The RTMP server's bounded drain handles the common case; Close covers
+	// any slot whose teardown missed the deadline and flips the registry into
+	// a permanently rejecting state for the remainder of this Service life.
+	if released := s.registry.Close(); released > 0 {
+		slog.Warn("ingestor: registry backstop released slots still occupied at shutdown",
+			"slots_released", released)
+	} else {
+		slog.Info("ingestor: push registry closed, all slots already released")
+	}
+	return runErr
 }
 
 // pushStreamCallbacks builds the per-stream callback set the push server
@@ -453,6 +478,10 @@ func (s *Service) Probe(ctx context.Context, input domain.Input) error {
 }
 
 // Stop cancels the pull worker or unregisters the push key for streamID.
+// For push-listen inputs the registry slot is fully removed: any pusher
+// still connected is detached and a subsequent encoder connection for the
+// same key is rejected until/unless the stream is started again — matching
+// the stream's real lifecycle (coordinator Stop tears the buffer down too).
 func (s *Service) Stop(streamID domain.StreamCode) {
 	s.mu.Lock()
 	if w, ok := s.workers[streamID]; ok {
@@ -465,7 +494,20 @@ func (s *Service) Stop(streamID domain.StreamCode) {
 	}
 	srv := s.rtmpSrv
 	delete(s.pendingPushCallbacks, streamID)
+	key, hadPushKey := s.pushKeys[streamID]
+	if hadPushKey {
+		delete(s.pushKeys, streamID)
+	}
 	s.mu.Unlock()
+	if hadPushKey {
+		// Unregister first so no new Acquire can target the slot, then clear
+		// any occupancy a still-connected encoder may hold. Unregister also
+		// drops the entry, which makes a racing OnDel's Release a no-op —
+		// exactly what we want once the stream is gone.
+		s.registry.Unregister(key)
+		slog.Info("ingestor: push slot unregistered",
+			"stream_code", streamID, "stream_key", key)
+	}
 	if srv != nil {
 		srv.ClearStreamCallbacks(streamID)
 	}
@@ -630,7 +672,11 @@ func (s *Service) startPushRegistration(streamID domain.StreamCode, input domain
 	// the server yet, queue them on pendingPushCallbacks for deferred
 	// wiring.
 	cb := s.pushStreamCallbacks(streamID, input.Priority, string(protocol.Detect(input.URL)))
+
+	// Remember the routing key so Stop(streamID) can unregister the slot
+	// when the stream is torn down.
 	s.mu.Lock()
+	s.pushKeys[streamID] = key
 	srv := s.rtmpSrv
 	if srv == nil {
 		if s.pendingPushCallbacks == nil {
@@ -661,7 +707,8 @@ func (s *Service) startPushRegistration(streamID domain.StreamCode, input domain
 
 // normaliserConfig returns the AV-path PTS Normaliser settings used by
 // both the pull worker (one Normaliser per worker lifetime) and the push
-// server (one per pub session). PTS normalisation is a server-level
+// server (one Normaliser per logical stream, reused across successive
+// publisher connections). PTS normalisation is a server-level
 // invariant — operators don't tune it; the server always anchors
 // timestamps to local wallclock so upstream clock skew can never poison
 // the buffer hub. Thresholds are fixed domain defaults; if any need to

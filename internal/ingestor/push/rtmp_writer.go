@@ -92,6 +92,20 @@ func NewRTMPFrameWriter(session *rtmp.ServerSession) *RTMPFrameWriter {
 	return &RTMPFrameWriter{session: session}
 }
 
+// Reset clears every per-session latch so the next frame is treated as the
+// start of a fresh RTMP session: onMetaData, the AVC sequence header and the
+// AAC sequence header are all re-emitted before media. Invoked on a buffer
+// SessionStart boundary (encoder reconnect / input switch). Without it the
+// idempotent seq-sent flags would suppress the new session's codec init, and
+// strict players keep showing the pre-switch picture (long black screen)
+// because their decoder was never re-initialised for the new encoder.
+func (w *RTMPFrameWriter) Reset() {
+	w.width = 0
+	w.height = 0
+	w.avcSeqSent = false
+	w.aacSeqSent = false
+}
+
 // PreloadAvcSeqHeader builds + sends the AVC sequence header tag using the
 // supplied SPS/PPS NAL bytes (Annex-B form, no start codes), bypassing the
 // usual "wait for first frame containing SPS+PPS" path in writeH264.

@@ -52,6 +52,7 @@ func newTestService() *Service {
 		bus:      &capturingBus{},
 		registry: NewRegistry(),
 		workers:  make(map[domain.StreamCode]*pullWorkerEntry),
+		pushKeys: make(map[domain.StreamCode]string),
 	}
 	cp := config.ListenersConfig{}
 	svc.listenersPtr.Store(&cp)
@@ -228,6 +229,33 @@ func TestService_StopAlsoClearsPendingPushCallbacks(t *testing.T) {
 	defer svc.mu.Unlock()
 	_, ok := svc.pendingPushCallbacks["live"]
 	assert.False(t, ok)
+}
+
+// Stop on a push-listen stream must remove its registry routing entry so a
+// later encoder connection is rejected rather than accepted into the torn-down
+// buffer. This is the "release follows the real stream lifecycle" guarantee at
+// the Service layer.
+func TestService_StopUnregistersPushSlot(t *testing.T) {
+	t.Parallel()
+	svc := newTestService()
+	streamID := domain.StreamCode("push-1")
+
+	require.NoError(t, svc.Start(context.Background(), streamID,
+		domain.Input{Priority: 0, URL: "publish://"}, streamID))
+
+	// Slot is registered and acquirable before Stop.
+	_, _, _, lease, err := svc.registry.Acquire("push-1")
+	require.NoError(t, err)
+	svc.registry.Release("push-1", lease)
+
+	svc.Stop(streamID)
+
+	_, _, _, _, err = svc.registry.Acquire("push-1")
+	require.Error(t, err, "push slot must be unregistered after Stop")
+	svc.mu.Lock()
+	_, tracked := svc.pushKeys[streamID]
+	svc.mu.Unlock()
+	assert.False(t, tracked, "Stop must drop the stream's push-key tracking")
 }
 
 // ─── pushStreamCallbacks closure semantics ───────────────────────────────────

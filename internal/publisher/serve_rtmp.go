@@ -94,7 +94,12 @@ func (s *Service) HandleRTMPPlay(
 		return writer.PreloadAvcSeqHeader(sps, pps)
 	}
 
-	runRTMPPlayPipeline(ctx, code, sub, rtmpSess, writeFrame, preloadSeq)
+	// Session boundary → drop the writer's seq-header/metadata latches so the
+	// new encoder's codec init is re-emitted from scratch (avoids black screen
+	// on reconnect when a strict player holds the old decoder config).
+	onSessionReset := writer.Reset
+
+	runRTMPPlayPipeline(ctx, code, sub, rtmpSess, writeFrame, preloadSeq, onSessionReset)
 	return nil
 }
 
@@ -121,18 +126,38 @@ func runRTMPPlayPipeline(
 	sess *playSession,
 	writeFrame func(kind push.FrameKind, data []byte, pts, dts uint32) error,
 	preloadSeq func(sps, pps []byte) error,
+	onSessionReset func(),
 ) {
 	tb := newTSBuffer(streamCode)
+
+	// Session-boundary reset channel. The producer goroutine signals on
+	// every buffer.Packet.SessionStart; the demux goroutine consumes the
+	// signal to reset its per-session state (DTS base, first-video gate).
+	// Buffered at 1 so a boundary emitted while the demuxer is busy still
+	// latches — a second boundary before the first is consumed coalesces
+	// onto the same pending reset, which is the correct semantics.
+	resetCh := make(chan struct{}, 1)
+	signalReset := func() {
+		// Wake the demux goroutine to drop its DTS/first-video anchors and
+		// reset the frame writer's seq-header latches. All writer state
+		// changes stay on the demux goroutine (see rtmpPlaySession.drainReset)
+		// to avoid racing an in-flight WriteFrame.
+		select {
+		case resetCh <- struct{}{}:
+		default: // reset already pending — coalesce
+		}
+	}
 
 	go func() {
 		defer tb.Close()
 		var tsCarry []byte
 		var avMux *tsmux.FromAV
 		// SPS/PPS scanner state. We keep scanning every TS chunk until both
-		// are found, then stop and call preloadSeq once. The writer is
-		// idempotent past the first preload, so a stray re-trigger (which
-		// can't happen here because of the cachedSeqSent flag) would be
-		// harmless anyway.
+		// are found, then stop and call preloadSeq once. The scanner re-arms
+		// on every session boundary: a reconnecting encoder may present new
+		// codec init (different resolution/SPS), and the RTMP frame writer
+		// must re-emit a fresh AVC sequence header before the new session's
+		// first NALU or strict players keep showing the pre-switch picture.
 		var cachedSPS, cachedPPS []byte
 		cachedSeqSent := false
 
@@ -152,6 +177,15 @@ func runRTMPPlayPipeline(
 					// session can't merge with new-session bytes.
 					avMux = nil
 					tsCarry = nil
+					// Re-arm the SPS/PPS scan so the new session re-sends its
+					// AVC/AAC sequence headers, and tell the demux/frame
+					// goroutine to reset its timeline base. Without this the
+					// play pipeline keeps the old session's DTS base and
+					// first-keyframe gate, producing a long black screen plus
+					// a uint32 underflow "timeline jump" when the new
+					// encoder's smaller DTS values arrive.
+					cachedSPS, cachedPPS, cachedSeqSent = nil, nil, false
+					signalReset()
 				}
 				tsmux.FeedWirePacket(ctx, pkt.TS, pkt.AV, &avMux, func(b []byte) {
 					// Scan b for SPS/PPS until both cached, then preload
@@ -228,9 +262,11 @@ func runRTMPPlayPipeline(
 	}
 
 	ps := &rtmpPlaySession{
-		streamCode: streamCode,
-		writeFrame: trackedWrite,
-		firstVideo: true,
+		streamCode:    streamCode,
+		writeFrame:    trackedWrite,
+		firstVideo:    true,
+		resetCh:       resetCh,
+		onResetWriter: onSessionReset,
 	}
 
 	dmx := tsdemux.New()
@@ -261,12 +297,42 @@ type rtmpPlaySession struct {
 	baseADTS    uint64
 	baseADTSSet bool
 	firstVideo  bool
+
+	// resetCh carries session-boundary signals (encoder reconnect / input
+	// switch). A reset discards every per-session anchor so the new session
+	// starts from its first keyframe with a fresh zero-based timeline rather
+	// than subtracting an obsolete base DTS — which previously underflowed
+	// uint32 into a multi-billion-ms timestamp jump and stalled the player.
+	resetCh <-chan struct{}
+	// onResetWriter re-initialises the RTMP frame writer's seq-header and
+	// metadata latches for the new session. Invoked only from the demux
+	// goroutine (drainReset), same goroutine that owns WriteFrame, so it can
+	// never race an in-flight write.
+	onResetWriter func()
+}
+
+// drainReset applies any pending session-boundary reset before the next frame
+// is demuxed. Non-blocking: boundaries coalesce (the channel is buffered 1).
+func (ps *rtmpPlaySession) drainReset() {
+	select {
+	case <-ps.resetCh:
+		ps.firstVideo = true
+		ps.baseDTSSet = false
+		ps.baseADTSSet = false
+		ps.baseDTS = 0
+		ps.baseADTS = 0
+		if ps.onResetWriter != nil {
+			ps.onResetWriter()
+		}
+	default:
+	}
 }
 
 func (ps *rtmpPlaySession) onTSFrame(cid tsdemux.StreamType, frame []byte, pts, dts uint64) {
 	if len(frame) == 0 {
 		return
 	}
+	ps.drainReset()
 	switch cid { //nolint:exhaustive // H.265 / MPEG audio intentionally drop — standard RTMP play carries only H.264 + AAC
 	case tsdemux.StreamTypeH264:
 		ps.writeVideo(frame, pts, dts)

@@ -185,6 +185,18 @@ type RTMPServer struct {
 	resolver    AutoPublishResolver
 	streamKeyFn StreamKeyResolver
 
+	// shuttingDown flips on graceful shutdown. While true, every new publish
+	// handshake is rejected at OnNewRtmpPubSession even if lal still accepts
+	// the TCP connection — the slot layer must stop admitting encoders the
+	// moment service shutdown begins. Reads/writes of existing pubs are
+	// unaffected while they drain.
+	shuttingDown bool
+	// pubsDrained closes once every accepted publish session has run its
+	// OnDelRtmpPubSession teardown (registry Release included). Shutdown
+	// waits on it with a bounded deadline so the 5 s stop budget holds even
+	// if a peer hangs.
+	pubsDrained chan struct{}
+
 	// streamCallbacks: streamID → per-stream callback set. Populated by
 	// the ingestor.Service at startPushRegistration time so the closures
 	// can capture priority / metric labels without the push server having
@@ -192,19 +204,42 @@ type RTMPServer struct {
 	cbMu            sync.Mutex
 	streamCallbacks map[domain.StreamCode]StreamCallbacks
 
+	// streamNormalisers holds ONE timeline.Normaliser per logical stream,
+	// reused across every successive publisher connection. The Normaliser's
+	// wallclock origin therefore survives a reconnect: OnSession resets the
+	// per-track anchors but keeps output time on the same monotonic axis, so
+	// viewers never see the timeline jump backwards to zero after an encoder
+	// restart / input switch. A per-connection Normaliser (the previous
+	// behaviour) re-seeded wallOrigin at each publish and produced exactly
+	// that backward jump. Entries are removed in ClearStreamCallbacks when
+	// the stream is torn down.
+	normalisersMu sync.Mutex
+	normalisers   map[domain.StreamCode]*timeline.Normaliser
+
 	server *rtmp.Server
 }
 
-// pubState is the per-publish-session bookkeeping: codec converter +
-// buffer hub target + per-session Normaliser. A new pubState is built on
-// every fresh publisher connection (see OnNewRtmpPubSession), so the
-// Normaliser is naturally scoped to one session — OnSession is called
-// from there to align it with the SetSession on the buffer hub.
+// pubState is the per-publish-session bookkeeping: codec converter + buffer
+// hub target + the stream-scoped timeline Normaliser. A new pubState is built
+// on every fresh publisher connection (see OnNewRtmpPubSession), but the
+// Normaliser itself is reused from RTMPServer.normalisers so its wallclock
+// anchor survives reconnects — OnSession is called per connection to reset
+// only the per-track state and align it with the buffer hub's SetSession.
 type pubState struct {
 	key           string
 	bufferWriteID domain.StreamCode
 	streamID      domain.StreamCode
 	buf           *buffer.Service
+
+	// lease is the Registry ownership token returned by Acquire. It is
+	// handed back verbatim on teardown so a stale disconnect callback can
+	// never evict a newer connection that re-acquired the same slot.
+	lease uint64
+
+	// disconnectFired ensures OnDisconnect is delivered exactly once for a
+	// tracked session even when a shutdown force-release races lal's own
+	// OnDelRtmpPubSession. Guarded by RTMPServer.mu.
+	disconnectFired bool
 
 	cb StreamCallbacks
 
@@ -223,13 +258,19 @@ type subState struct {
 // `normaliserCfg` controls AV-path PTS anchoring; pass the zero value
 // (Enabled=false) to leave incoming PTS untouched.
 func NewRTMPServer(addr string, registry Registry, normaliserCfg timeline.Config) (*RTMPServer, error) {
-	return &RTMPServer{
+	s := &RTMPServer{
 		addr:          addr,
 		registry:      registry,
 		normaliserCfg: normaliserCfg,
 		pubs:          make(map[*rtmp.ServerSession]*pubState),
 		subs:          make(map[*rtmp.ServerSession]*subState),
-	}, nil
+		pubsDrained:   make(chan struct{}),
+		normalisers:   make(map[domain.StreamCode]*timeline.Normaliser),
+	}
+	// No pubs yet — the drain channel starts "satisfied" and reopens only
+	// while at least one publish session is alive.
+	close(s.pubsDrained)
+	return s, nil
 }
 
 // SetPlayFunc registers a handler for external RTMP play clients.
@@ -295,14 +336,14 @@ func pushSecretFromQuery(rawQuery string) string {
 // surfaces as a publish-rejection at the caller.
 func (s *RTMPServer) acquireOrAutoPublish(
 	key, secret, remoteAddr string,
-) (domain.StreamCode, domain.StreamCode, *buffer.Service, error) {
+) (domain.StreamCode, domain.StreamCode, *buffer.Service, uint64, error) {
 	// Registered slot → direct push. Enforce the stream's configured StreamKey
 	// (S-8) BEFORE claiming the slot, so a bad key never mutates slot state:
 	// a stream with a non-empty key requires a matching ?key= on the publish
 	// URL; an empty key means the stream opted out of push auth.
 	if _, streamID, _, lerr := s.registry.Lookup(key); lerr == nil {
 		if !s.pushKeyOK(streamID, secret) {
-			return "", "", nil, errUnauthorizedPush
+			return "", "", nil, 0, errUnauthorizedPush
 		}
 		return s.registry.Acquire(key)
 	}
@@ -313,7 +354,7 @@ func (s *RTMPServer) acquireOrAutoPublish(
 	resolver := s.resolver
 	s.mu.Unlock()
 	if resolver == nil {
-		return "", "", nil, fmt.Errorf("ingestor: no stream registered for key %q", key)
+		return "", "", nil, 0, fmt.Errorf("ingestor: no stream registered for key %q", key)
 	}
 	// Use a fresh background context — the resolver may outlive the
 	// callback (it spawns goroutines for the runtime stream). lal's
@@ -324,7 +365,7 @@ func (s *RTMPServer) acquireOrAutoPublish(
 	if rerr != nil {
 		slog.Debug("rtmp server: auto-publish resolver declined",
 			"key", key, "remote", remoteAddr, "err", rerr)
-		return "", "", nil, rerr
+		return "", "", nil, 0, rerr
 	}
 	return s.registry.Acquire(string(code))
 }
@@ -348,10 +389,32 @@ func (s *RTMPServer) SetStreamCallbacks(streamID domain.StreamCode, cb StreamCal
 // ClearStreamCallbacks removes the callbacks for streamID. Safe to call
 // for an unregistered stream; subsequent push sessions for streamID will
 // simply have no observer hooks (the buffer-write path is unaffected).
+// The stream's timeline Normaliser is also dropped: its lifecycle follows
+// the stream registration, not an individual connection, so a re-created
+// stream starts from a clean wallclock origin.
 func (s *RTMPServer) ClearStreamCallbacks(streamID domain.StreamCode) {
 	s.cbMu.Lock()
 	delete(s.streamCallbacks, streamID)
 	s.cbMu.Unlock()
+	s.normalisersMu.Lock()
+	delete(s.normalisers, streamID)
+	s.normalisersMu.Unlock()
+}
+
+// normaliserFor returns the stream-scoped timeline Normaliser, creating it
+// on first use. The same instance is handed to every successive publisher
+// connection for streamID so its wallclock anchor (and hence output
+// monotonicity) survives reconnects; each connection's OnSession still
+// resets the per-track state for its fresh codec/PTS origin.
+func (s *RTMPServer) normaliserFor(streamID domain.StreamCode) *timeline.Normaliser {
+	s.normalisersMu.Lock()
+	defer s.normalisersMu.Unlock()
+	n, ok := s.normalisers[streamID]
+	if !ok {
+		n = timeline.New(s.normaliserCfg)
+		s.normalisers[streamID] = n
+	}
+	return n
 }
 
 // callbacksFor returns the registered callbacks for streamID, or a zero
@@ -366,6 +429,15 @@ func (s *RTMPServer) callbacksFor(streamID domain.StreamCode) StreamCallbacks {
 // Run binds the TCP listener and accepts RTMP connections until ctx is
 // cancelled. lal's RunLoop blocks until the listener closes; we close
 // the listener via Dispose() when ctx fires so RunLoop returns nil.
+//
+// On shutdown we first flip the rejecting gate (so no further publish can
+// claim a slot), then close the lal listener, then wait for in-flight publish
+// sessions' OnDelRtmpPubSession to Release their slots. The wait is bounded by
+// shutdownDrainTimeout so a wedged/idle peer can't blow the service's 5 s stop
+// budget; any session still tracked afterwards is force-released using the
+// leases the server itself holds, and the registry's own Close() in
+// ingestor.Service.Run is the final backstop that frees anything left and
+// rejects all subsequent Acquire calls.
 func (s *RTMPServer) Run(ctx context.Context) error {
 	srv := rtmp.NewServer(s.addr, s)
 	s.mu.Lock()
@@ -384,6 +456,7 @@ func (s *RTMPServer) Run(ctx context.Context) error {
 	go func() {
 		select {
 		case <-ctx.Done():
+			s.beginShutdown()
 			srv.Dispose()
 		case <-done:
 		}
@@ -391,6 +464,18 @@ func (s *RTMPServer) Run(ctx context.Context) error {
 
 	err := srv.RunLoop()
 	close(done)
+	s.beginShutdown()
+	// Drain in-flight publish teardowns with a bounded wait. Run returning
+	// normally means the listener is gone; lal still delivers OnDel for
+	// accepted sessions, and each should Release before the drain window
+	// closes. Peers that never complete teardown (idle keep-alive sessions
+	// whose OnDel lal delivers asynchronously or not at all on Dispose) are
+	// then force-released below so slot occupancy never depends on the outer
+	// registry backstop alone — the server owns the leases and can free them.
+	drained := s.WaitUntilPublishersDrained(shutdownDrainTimeout)
+	if !drained {
+		s.forceReleaseAllPublishers()
+	}
 	if ctx.Err() != nil {
 		//nolint:nilerr // listener was closed by our watchdog on ctx.Done — shutdown, not failure.
 		return nil
@@ -399,6 +484,126 @@ func (s *RTMPServer) Run(ctx context.Context) error {
 		return fmt.Errorf("rtmp server: run loop: %w", err)
 	}
 	return nil
+}
+
+// forceReleaseAllPublishers deterministically releases the registry slot of
+// every publish session still tracked after the bounded shutdown drain. The
+// server holds each session's lease, so this frees the slot even when lal has
+// not (yet) delivered OnDelRtmpPubSession. A later OnDel for the same session
+// becomes a harmless no-op because its lease is no longer the slot owner.
+// Also fires each session's OnDisconnect so the manager observes the loss and
+// can run its normal failover/teardown bookkeeping.
+func (s *RTMPServer) forceReleaseAllPublishers() {
+	s.mu.Lock()
+	remaining := make([]*pubState, 0, len(s.pubs))
+	for session, state := range s.pubs {
+		remaining = append(remaining, state)
+		delete(s.pubs, session)
+	}
+	// Every tracked session is now detached; mark the server fully drained so
+	// a concurrent WaitUntilPublishersDrained unblocks immediately.
+	if len(remaining) > 0 {
+		select {
+		case <-s.pubsDrained:
+		default:
+			close(s.pubsDrained)
+		}
+	}
+	s.mu.Unlock()
+
+	for _, state := range remaining {
+		if s.registry.Release(state.key, state.lease) {
+			slog.Warn("rtmp server: force-released publisher slot at shutdown",
+				"key", state.key, "stream_id", state.streamID)
+		}
+		s.fireDisconnectOnce(state, errServerShutdown)
+	}
+}
+
+// fireDisconnectOnce delivers the session's OnDisconnect callback at most once.
+// Must be called with state already removed from s.pubs (the caller holds the
+// removal responsibility); the per-state latch makes the force-release vs
+// OnDel race harmless.
+func (s *RTMPServer) fireDisconnectOnce(state *pubState, cause error) {
+	s.mu.Lock()
+	if state.disconnectFired {
+		s.mu.Unlock()
+		return
+	}
+	state.disconnectFired = true
+	cb := state.cb
+	s.mu.Unlock()
+	if cb.OnDisconnect != nil {
+		cb.OnDisconnect(cause)
+	}
+}
+
+// errServerShutdown is handed to OnDisconnect during a force-release so the
+// manager can distinguish a server-stop teardown from a peer disconnect.
+var errServerShutdown = errors.New("rtmp server: shutdown released publisher connection")
+
+// shutdownDrainTimeout caps how long shutdown waits for accepted publish
+// sessions to run their OnDel teardown (registry Release included). Kept well
+// under the service-level 5 s stop budget so the subsequent deterministic
+// force-release, listener close and registry Close backstop all fit with
+// margin even on a slow, contended machine.
+const shutdownDrainTimeout = 2 * time.Second
+
+// beginShutdown flips the reject-new-publish gate idempotently. After it
+// returns, OnNewRtmpPubSession refuses every connection regardless of slot
+// state — no new slot can be occupied during/after teardown.
+func (s *RTMPServer) beginShutdown() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.shuttingDown {
+		return
+	}
+	s.shuttingDown = true
+	slog.Info("rtmp server: shutdown gate engaged — rejecting new publishers")
+}
+
+// isShuttingDown reports whether the reject gate is engaged.
+func (s *RTMPServer) isShuttingDown() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.shuttingDown
+}
+
+// WaitUntilPublishersDrained blocks until every accepted publish session has
+// torn down (its registry slot Released) or timeout elapses. Returns true on
+// a clean drain, false on timeout. The registry Close() backstop covers the
+// timeout case so no slot can survive service stop.
+func (s *RTMPServer) WaitUntilPublishersDrained(timeout time.Duration) bool {
+	ch := s.drainChan()
+	if ch == nil {
+		return true
+	}
+	if timeout <= 0 {
+		select {
+		case <-ch:
+			return true
+		default:
+			return false
+		}
+	}
+	t := time.NewTimer(timeout)
+	defer t.Stop()
+	select {
+	case <-ch:
+		return true
+	case <-t.C:
+		slog.Warn("rtmp server: publish drain timed out — registry backstop will release remaining slots",
+			"timeout", timeout)
+		return false
+	}
+}
+
+// drainChan returns the channel that closes when no publish session is
+// active, or nil when the server is already fully drained.
+func (s *RTMPServer) drainChan() <-chan struct{} {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.pubsDrained
 }
 
 // ─── lal IServerObserver ────────────────────────────────────────────────
@@ -421,6 +626,14 @@ func (s *RTMPServer) OnRtmpConnect(session *rtmp.ServerSession, _ rtmp.ObjectPai
 // Returning an error rejects the session — lal sends a NetStream.Publish.BadName
 // status code and tears down the connection.
 func (s *RTMPServer) OnNewRtmpPubSession(session *rtmp.ServerSession) error {
+	// Reject the moment shutdown begins: a publish accepted here could race
+	// the registry's Close() backstop and either fail mid-handshake or occupy
+	// a slot the stop sequence is about to assert free.
+	if s.isShuttingDown() {
+		slog.Warn("rtmp server: rejected publisher during shutdown",
+			"remote", session.GetStat().RemoteAddr)
+		return ErrServerShuttingDown
+	}
 	key := rtmpRouteKey(session.AppName(), session.StreamName())
 	if key == "" {
 		slog.Warn("rtmp server: rejected publisher (invalid stream path)",
@@ -431,7 +644,7 @@ func (s *RTMPServer) OnNewRtmpPubSession(session *rtmp.ServerSession) error {
 		return errors.New("rtmp server: invalid stream path")
 	}
 	secret := pushSecretFromQuery(session.RawQuery())
-	bufWriteID, streamID, buf, err := s.acquireOrAutoPublish(key, secret, session.GetStat().RemoteAddr)
+	bufWriteID, streamID, buf, lease, err := s.acquireOrAutoPublish(key, secret, session.GetStat().RemoteAddr)
 	if err != nil {
 		slog.Warn("rtmp server: rejected publisher",
 			"key", key,
@@ -442,14 +655,19 @@ func (s *RTMPServer) OnNewRtmpPubSession(session *rtmp.ServerSession) error {
 	}
 
 	cb := s.callbacksFor(streamID)
+	// Reuse the stream-scoped Normaliser so the wallclock anchor survives
+	// this reconnect (continuous output timeline); OnSession below resets
+	// only the per-track anchor state for the connection's fresh PTS origin.
+	normaliser := s.normaliserFor(streamID)
 	state := &pubState{
 		key:           key,
 		bufferWriteID: bufWriteID,
 		streamID:      streamID,
 		buf:           buf,
+		lease:         lease,
 		cb:            cb,
 		converter:     pull.NewRTMPMsgConverter(),
-		normaliser:    timeline.New(s.normaliserCfg),
+		normaliser:    normaliser,
 	}
 	// Mint a new StreamSession on the target buffer AND reset the
 	// Normaliser's per-track anchor state in lockstep. A pusher
@@ -462,6 +680,11 @@ func (s *RTMPServer) OnNewRtmpPubSession(session *rtmp.ServerSession) error {
 
 	s.mu.Lock()
 	s.pubs[session] = state
+	// First live publish after a fully drained server: reopen the drain
+	// signal so WaitUntilPublishersDrained blocks until this session ends.
+	if len(s.pubs) == 1 {
+		s.pubsDrained = make(chan struct{})
+	}
 	s.mu.Unlock()
 
 	if cb.OnConnect != nil {
@@ -476,25 +699,50 @@ func (s *RTMPServer) OnNewRtmpPubSession(session *rtmp.ServerSession) error {
 }
 
 // OnDelRtmpPubSession is invoked when a publish session ends (encoder
-// disconnect, network error, server shutdown). Releases the registry
-// slot so the next pusher can claim the key, and tells the manager the
-// input has gone away so it can fail over.
+// disconnect, network error, server shutdown). Releases the registry slot —
+// gated on the session's lease so a teardown arriving after the slot has
+// already been re-acquired by a newer connection cannot evict that owner —
+// and tells the manager the input has gone away so it can fail over.
 func (s *RTMPServer) OnDelRtmpPubSession(session *rtmp.ServerSession) {
 	s.mu.Lock()
 	state, ok := s.pubs[session]
-	delete(s.pubs, session)
-	s.mu.Unlock()
 	if !ok {
+		// Unknown session (e.g. rejected before being tracked). Nothing to
+		// release and no drain transition to make.
+		s.mu.Unlock()
 		return
 	}
-	s.registry.Release(state.key)
-	if state.cb.OnDisconnect != nil {
-		state.cb.OnDisconnect(errPusherDisconnected)
+	delete(s.pubs, session)
+	if len(s.pubs) == 0 {
+		// Last live publish ended: signal drain. Guard against double-close
+		// in case lal delivers a duplicate teardown for this session.
+		select {
+		case <-s.pubsDrained:
+		default:
+			close(s.pubsDrained)
+		}
 	}
-	slog.Info("rtmp server: publisher disconnected",
-		"key", state.key, "stream_id", state.streamID,
-	)
+	s.mu.Unlock()
+
+	if s.registry.Release(state.key, state.lease) {
+		slog.Info("rtmp server: publisher disconnected, slot released",
+			"key", state.key, "stream_id", state.streamID,
+		)
+	} else {
+		// Stale teardown: the slot was already freed (e.g. registry Close or
+		// a shutdown force-release) or now belongs to a newer connection with
+		// a different lease.
+		slog.Debug("rtmp server: publisher disconnect release skipped (lease not owner)",
+			"key", state.key, "stream_id", state.streamID,
+		)
+	}
+	s.fireDisconnectOnce(state, errPusherDisconnected)
 }
+
+// ErrServerShuttingDown rejects a publish handshake that arrives after the
+// server's shutdown gate has engaged. lal maps the returned error into a
+// NetStream.Publish.BadName-style failure and tears the connection down.
+var ErrServerShuttingDown = errors.New("rtmp server: shutting down, no new push connections accepted")
 
 // errPusherDisconnected is the sentinel handed to OnDisconnect. The manager
 // only uses it for logging / event payload — the failover decision is
