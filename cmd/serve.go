@@ -15,12 +15,13 @@ import (
 )
 
 var (
-	serveHost      string
-	servePort      int
-	serveTLSCert   string
-	serveTLSKey    string
-	serveAuthToken string
-	serveVendor    string
+	serveHost           string
+	servePort           int
+	serveTLSCert        string
+	serveTLSKey         string
+	serveAuthToken      string
+	serveVendor         string
+	servePowerStorePath string
 )
 
 // ServeCmd runs magellan as a long-lived REST service over the shared BMC core,
@@ -50,13 +51,14 @@ until it receives SIGINT or SIGTERM, then drains in-flight requests.`,
 	Run: func(cmd *cobra.Command, args []string) {
 		// Resolve settings via viper so both flags and SERVER_* env vars work.
 		var (
-			host      = viper.GetString("server.host")
-			port      = viper.GetInt("server.port")
-			tlsCert   = viper.GetString("server.tls-cert")
-			tlsKey    = viper.GetString("server.tls-key")
-			authToken = viper.GetString("server.auth-token")
-			vendor    = viper.GetString("server.vendor")
-			secFile   = viper.GetString("server.secrets-file")
+			host       = viper.GetString("server.host")
+			port       = viper.GetInt("server.port")
+			tlsCert    = viper.GetString("server.tls-cert")
+			tlsKey     = viper.GetString("server.tls-key")
+			authToken  = viper.GetString("server.auth-token")
+			vendor     = viper.GetString("server.vendor")
+			secFile    = viper.GetString("server.secrets-file")
+			powerStore = viper.GetString("server.power-actions-store")
 		)
 
 		// viper unifies the --insecure flag, the server.insecure config key,
@@ -90,12 +92,16 @@ until it receives SIGINT or SIGTERM, then drains in-flight requests.`,
 		svc.Vendor = vendor
 		defer svc.Close()
 
-		srv := server.New(svc, server.Config{
-			Addr:      fmt.Sprintf("%s:%d", host, port),
-			TLSCert:   tlsCert,
-			TLSKey:    tlsKey,
-			AuthToken: authToken,
+		srv, err := server.New(svc, server.Config{
+			Addr:                 fmt.Sprintf("%s:%d", host, port),
+			TLSCert:              tlsCert,
+			TLSKey:               tlsKey,
+			AuthToken:            authToken,
+			PowerActionStorePath: powerStore,
 		})
+		if err != nil {
+			log.Fatal().Err(err).Msg("could not initialize magellan daemon")
+		}
 
 		// Cancel the run context on SIGINT/SIGTERM to trigger graceful shutdown.
 		ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -116,6 +122,7 @@ func init() {
 	ServeCmd.Flags().StringVar(&serveAuthToken, "auth-token", "", "Require this bearer token on /v1 routes (auth disabled when empty)")
 	ServeCmd.Flags().StringVar(&serveVendor, "vendor", "", "Force a vendor plugin (generic|hpe|dell|supermicro|cray|lenovo) instead of auto-detecting.")
 	ServeCmd.Flags().StringVar(&secretsFile, "secrets-file", "", "Path to the node secrets file")
+	ServeCmd.Flags().StringVar(&servePowerStorePath, "power-actions-store", "", "SQLite path for durable power-action records (default: in-memory, conclusions lost on restart)")
 	registerInsecureFlag(ServeCmd, "Skip TLS verification for BMC connections (bmc), the secret manager (secrets), both, or none")
 
 	checkBindFlagError(viper.BindPFlag("server.host", ServeCmd.Flags().Lookup("host")))
@@ -126,6 +133,7 @@ func init() {
 	checkBindFlagError(viper.BindPFlag("server.vendor", ServeCmd.Flags().Lookup("vendor")))
 	checkBindFlagError(viper.BindPFlag("server.secrets-file", ServeCmd.Flags().Lookup("secrets-file")))
 	checkBindFlagError(viper.BindPFlag("server.insecure", ServeCmd.Flags().Lookup("insecure")))
+	checkBindFlagError(viper.BindPFlag("server.power-actions-store", ServeCmd.Flags().Lookup("power-actions-store")))
 
 	// The man page documents both a SERVER_*-prefixed name and a short unprefixed
 	// alias for each setting; bind both so either form resolves. AutomaticEnv
@@ -138,6 +146,7 @@ func init() {
 	checkBindFlagError(viper.BindEnv("server.vendor", "SERVER_VENDOR"))
 	checkBindFlagError(viper.BindEnv("server.secrets-file", "SECRETS_FILE"))
 	checkBindFlagError(viper.BindEnv("server.insecure", "INSECURE"))
+	checkBindFlagError(viper.BindEnv("server.power-actions-store", "SERVER_POWER_ACTIONS_STORE", "POWER_ACTIONS_STORE"))
 
 	rootCmd.AddCommand(ServeCmd)
 }

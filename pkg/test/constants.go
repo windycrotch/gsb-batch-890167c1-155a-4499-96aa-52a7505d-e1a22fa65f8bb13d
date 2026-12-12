@@ -295,4 +295,9 @@ const (
         "@odata.id": "/redfish/v1/Systems"
     }
 }`
+
+	// RESPONSE_ManagerEthernetInterfaceCollection is the manager-scoped alias
+	// used by the daemon tests; the collection document is identical to
+	// RESPONSE_EthernetInterfaceCollection.
+	RESPONSE_ManagerEthernetInterfaceCollection = RESPONSE_EthernetInterfaceCollection
 )

@@ -85,7 +85,11 @@ func newTestHandler(t *testing.T, cfg server.Config) http.Handler {
 	svc := service.New(secrets.NewStaticStore("test", "test"))
 	svc.Insecure = true
 	t.Cleanup(svc.Close)
-	return server.New(svc, cfg).Handler()
+	srv, err := server.New(svc, cfg)
+	if err != nil {
+		t.Fatalf("server.New: %v", err)
+	}
+	return srv.Handler()
 }
 
 // do issues an in-process request against the handler.
@@ -206,11 +210,28 @@ func TestPowerActionRawResetTypeNoWait(t *testing.T) {
 		t.Fatalf("status = %d, want 202; body=%s", rec.Code, rec.Body.String())
 	}
 	body := decodeBody(t, rec)
-	if body["issued"] != true || body["resetType"] != "On" {
-		t.Fatalf("unexpected reset response: %v", body)
+	if body["status"] != "issued" {
+		t.Fatalf("status field = %v, want issued", body["status"])
 	}
-	rec = do(t, h, http.MethodGet, powerQuery("/v1/power", mock.URL, "Node0"), nil, nil)
-	if rec.Code != http.StatusOK || decodeBody(t, rec)["powerState"] != "On" {
+	id, ok := body["id"].(string)
+	if !ok || id == "" {
+		t.Fatalf("missing stable action id: %v", body)
+	}
+	if loc := rec.Header().Get("Location"); loc != "/v1/power/actions/"+id {
+		t.Fatalf("Location = %q, want the action query path", loc)
+	}
+	// Repeated queries return the identical terminal verdict.
+	for i := 0; i < 3; i++ {
+		got := do(t, h, http.MethodGet, "/v1/power/actions/"+id, nil, nil)
+		if got.Code != http.StatusOK {
+			t.Fatalf("action query status = %d, want 200", got.Code)
+		}
+		q := decodeBody(t, got)
+		if q["id"] != id || q["status"] != "issued" || q["terminal"] != true {
+			t.Fatalf("unstable action query result: %v", q)
+		}
+	}
+	if rec := do(t, h, http.MethodGet, powerQuery("/v1/power", mock.URL, "Node0"), nil, nil); rec.Code != http.StatusOK || decodeBody(t, rec)["powerState"] != "On" {
 		t.Fatalf("reset did not turn system on: status=%d body=%s", rec.Code, rec.Body.String())
 	}
 }
@@ -255,8 +276,9 @@ func TestPowerActionOperationNoWait(t *testing.T) {
 	if rec.Code != http.StatusAccepted {
 		t.Fatalf("status = %d, want 202; body=%s", rec.Code, rec.Body.String())
 	}
-	if got := decodeBody(t, rec)["issued"]; got != true {
-		t.Fatalf("issued = %v, want true", got)
+	body := decodeBody(t, rec)
+	if body["status"] != "issued" || body["id"] == "" {
+		t.Fatalf("expected an issued action with id, got: %v", body)
 	}
 }
 
@@ -276,6 +298,9 @@ func TestPowerActionOperationWaitConfirmed(t *testing.T) {
 	}
 	if body["finalState"] != string(schemas.OnPowerState) {
 		t.Fatalf("finalState = %v, want On", body["finalState"])
+	}
+	if body["terminal"] != true || body["id"] == "" {
+		t.Fatalf("confirmed action must be terminal and carry an id: %v", body)
 	}
 }
 

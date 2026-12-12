@@ -249,6 +249,11 @@ unit-test: ## Run unit tests without external services
 	$(GO) test -race -covermode=atomic -coverprofile=unit-coverage.out -coverpkg=./... ./...
 	$(GO) tool cover -html=unit-coverage.out -o unit-coverage.html
 
+.PHONY: acceptance-test
+acceptance-test: ## Run power-action acceptance tests against a simulated BMC over real HTTP
+	$(call require-command-shell,$(GO),go)
+	$(GO) test -tags=acceptance -race -count=1 -timeout 180s -v ./internal/server/...
+
 .PHONY: integration-test
 integration-test: $(NAME) ## Run integration tests with the Redfish emulator
 	$(call require-command-shell,$(GO),go)

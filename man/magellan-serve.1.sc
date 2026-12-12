@@ -264,7 +264,9 @@ Response (200):
 
 ## POST /v1/power
 
-Issue a power operation or raw reset, optionally confirming the resulting state.
+Submit a power operation or raw reset. Every request is recorded under a stable
+action identifier before any BMC I/O, so its final conclusion can be queried
+again even if the originating request is cancelled or times out.
 
 Headers:
 
@@ -279,7 +281,8 @@ Body (vendor-neutral operation, optional wait):
 	"system": "Node0",
 	"operation": "off",
 	"wait": true,
-	"timeoutSeconds": 120
+	"timeoutSeconds": 120,
+	"onConflict": "queue"
 }
 ```
 
@@ -289,7 +292,8 @@ Body (raw reset type):
 {
 	"bmc": "https://127.0.0.1:5000",
 	"system": "Node0",
-	"resetType": "ForceRestart"
+	"resetType": "ForceRestart",
+	"onConflict": "reject"
 }
 ```
 
@@ -300,29 +304,60 @@ Fields:
 - *operation* or *resetType* (exactly one required): vendor-neutral operation name or raw Redfish ResetType
 - *wait* (optional): if true with operation, confirms transition to expected state
 - *timeoutSeconds* (optional): timeout for wait confirmation
+- *onConflict* (optional): *queue* (default) waits behind any in-flight action for the same BMC/system; *reject* fails immediately with 409. At most one action per BMC/system executes at a time, so two actions can never interleave on the hardware.
 
 Vendor-neutral operations: on, off, soft-off, force-off, soft-restart, hard-restart, init.
 
+The response always carries the stable *id* and the current *status*. The
+*Location* header points at the query endpoint. Status values:
+
+- *confirmed*: the target reached its expected power state (only ever returned when the caller waited long enough to observe it)
+- *issued*: the reset was dispatched to the BMC but its effect was not confirmed — including after a client cancel/timeout post-dispatch. An issued action is never reported as confirmed.
+- *rejected*: never dispatched (conflict, unsupported operation, or BMC connection failure); the *kind* field explains why
+- *cancelled*: the request ended while still queued, so no BMC-side effect is possible
+- *not-executed*: still queued when the process shut down
+- *queued* / *running*: non-terminal intermediate states
+
+The *kind* field is a stable machine token: *conflict*, *unsupported-operation*,
+*dispatch-failed*, *client-cancelled*, *client-timeout*, or *shutdown*.
+
 Responses:
 
-- 202 Accepted: operation issued (may not be confirmed)
-- 200 OK: operation issued and confirmed
+- 200 OK: action reached *confirmed*
+- 202 Accepted: action accepted and currently *queued*, *running*, or *issued*
 - 400 Bad Request: invalid/missing fields, unknown operation, or *wait* with *resetType*
 - 401 Unauthorized: missing/invalid bearer token (if auth enabled)
+- 409 Conflict: *onConflict=reject* while the target already has an executing action
 - 422 Unprocessable Entity: operation not supported by the target
-- 502 Bad Gateway: BMC operation failed
+- 499 Client Closed Request: the caller ended the request before a conclusion (the record remains queryable)
+- 502 Bad Gateway: BMC operation failed before dispatch
+- 503 Service Unavailable: action not executed because the daemon is shutting down
 
-Response headers: *Content-Type*: application/json
+Response headers: *Content-Type*: application/json, *Location*: /v1/power/actions/<id>
 
-Response bodies:
+Example response body:
 
 ```
-{"issued": true, "operation": "off"}
-{"issued": true, "resetType": "ForceRestart"}
-{"operation": "off", "status": "...", "finalState": "Off", "escalated": false, "escalatedTo": ""}
+{
+	"id": "pa_4f8c2a1b9d0e4f3a8c6d2b1e7f0a9c8d",
+	"bmc": "https://127.0.0.1:5000",
+	"system": "Node0",
+	"operation": "off",
+	"status": "issued",
+	"kind": "client-timeout",
+	"terminal": true,
+	"dispatchedAt": "2026-12-12T10:00:00.123456789Z",
+	"terminalAt": "2026-12-12T10:00:00.321654321Z",
+	"createdAt": "2026-12-12T10:00:00.000000000Z",
+	"updatedAt": "2026-12-12T10:00:00.321654321Z"
+}
 ```
 
-The last form is returned when *wait* is true.
+Client cancellation and request timeouts do not stop a reset that already
+reached the BMC; instead the worker stops waiting and records *issued* with the
+matching *client-cancelled* or *client-timeout* kind. On SIGINT/SIGTERM the
+daemon converges every in-flight action to a terminal record within 15 seconds
+and marks queued work *not-executed*.
 
 Example (graceful off with confirmation):
 
@@ -331,6 +366,38 @@ curl -s -X POST http://localhost:8500/v1/power \\
 	-H "Authorization: Bearer $token" \\
 	-H "Content-Type: application/json" \\
 	-d '{"bmc":"https://127.0.0.1:5000","system":"Node0","operation":"off","wait":true}'
+```
+
+## GET /v1/power/actions/{id}
+
+Look up the current conclusion of one power action by its stable ID. Repeated
+queries return an identical result once the action is terminal. Add
+*?wait=true* to long-poll until the action terminates.
+
+Example:
+
+```
+curl -s http://localhost:8500/v1/power/actions/pa_4f8c2a1b9d0e4f3a8c6d2b1e7f0a9c8d
+```
+
+Response (200): the same JSON object returned by POST /v1/power. A 404 is
+returned for unknown IDs. When *--power-actions-store* is configured, terminal
+records survive a process restart; a restart-interrupted action is reconciled
+to *issued* (if it had dispatched) or *not-executed* (if it had not).
+
+## GET /v1/power/actions
+
+List recent action records, newest first. Reads never create records, so the
+record count grows only with POST requests.
+
+Query parameters:
+
+- *limit* (optional, default 100): maximum records to return
+
+Response (200):
+
+```
+{"actions": [ {"id": "pa_...", "status": "confirmed", "terminal": true, ...} ]}
 ```
 
 # ERROR RESPONSES

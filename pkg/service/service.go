@@ -121,6 +121,16 @@ func (s *Service) Reset(ctx context.Context, uri, systemID string, resetType sch
 	return power.ResetComputerSystem(ctx, s.crawlableNode(uri, systemID, ins), resetType)
 }
 
+// ResetWithHook is Reset with an onDispatched callback fired once the BMC
+// accepts the reset.
+func (s *Service) ResetWithHook(ctx context.Context, uri, systemID string, resetType schemas.ResetType, onDispatched func(), insecure ...bool) (*schemas.TaskMonitorInfo, error) {
+	ins := s.Insecure
+	if len(insecure) > 0 {
+		ins = ins || insecure[0]
+	}
+	return power.ResetComputerSystemWithHook(ctx, s.crawlableNode(uri, systemID, ins), resetType, onDispatched)
+}
+
 // ResetOperation performs a vendor-neutral power Operation (e.g. bmc.OpOff) on a
 // ComputerSystem, resolving it to a supported reset type with the
 // graceful→forced fallback chain. It returns bmc.ErrUnsupportedOperation when the
@@ -133,6 +143,16 @@ func (s *Service) ResetOperation(ctx context.Context, uri, systemID string, op b
 	return power.ResetOperation(ctx, s.crawlableNode(uri, systemID, ins), op)
 }
 
+// ResetOperationWithHook is ResetOperation with an onDispatched callback fired
+// once the BMC accepts the reset.
+func (s *Service) ResetOperationWithHook(ctx context.Context, uri, systemID string, op bmc.Operation, onDispatched func(), insecure ...bool) (*schemas.TaskMonitorInfo, error) {
+	ins := s.Insecure
+	if len(insecure) > 0 {
+		ins = ins || insecure[0]
+	}
+	return power.ResetOperationWithHook(ctx, s.crawlableNode(uri, systemID, ins), op, onDispatched)
+}
+
 // PowerTransition performs and confirms a vendor-neutral power operation.
 func (s *Service) PowerTransition(ctx context.Context, uri, systemID string, op bmc.Operation, opts bmc.TransitionOptions, insecure ...bool) (*bmc.TransitionResult, error) {
 	ins := s.Insecure
@@ -140,6 +160,16 @@ func (s *Service) PowerTransition(ctx context.Context, uri, systemID string, op 
 		ins = ins || insecure[0]
 	}
 	return power.PowerTransition(ctx, s.crawlableNode(uri, systemID, ins), op, opts)
+}
+
+// PowerTransitionWithHook is PowerTransition with an onDispatched callback
+// fired after the BMC accepts each reset, including escalations.
+func (s *Service) PowerTransitionWithHook(ctx context.Context, uri, systemID string, op bmc.Operation, opts bmc.TransitionOptions, onDispatched func(), insecure ...bool) (*bmc.TransitionResult, error) {
+	ins := s.Insecure
+	if len(insecure) > 0 {
+		ins = ins || insecure[0]
+	}
+	return power.PowerTransitionWithHook(ctx, s.crawlableNode(uri, systemID, ins), op, opts, onDispatched)
 }
 
 // Close releases any cached BMC sessions held by the manager.

@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,10 +12,11 @@ import (
 	"strings"
 	"time"
 
+	"github.com/go-chi/chi/v5"
 	"github.com/openchami/magellan/internal/format"
+	"github.com/openchami/magellan/internal/poweractions"
 	magellan "github.com/openchami/magellan/pkg"
 	"github.com/openchami/magellan/pkg/bmc"
-	"github.com/stmcginnis/gofish/schemas"
 )
 
 func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
@@ -211,10 +213,23 @@ type powerActionRequest struct {
 	// only; not valid with a raw ResetType).
 	Wait           bool `json:"wait,omitempty"`
 	TimeoutSeconds int  `json:"timeoutSeconds,omitempty"`
+	// OnConflict selects "queue" (default) or "reject" when another action on
+	// the same BMC/system is already executing.
+	OnConflict string `json:"onConflict,omitempty"`
 }
 
-// handlePowerAction issues a power operation or raw reset, optionally confirming
-// the resulting power state.
+// abandonGrace bounds how long an HTTP handler waits for the worker to record
+// its terminal verdict after the client request ends. The worker converges
+// fast (the dispatch context is cancelled), so this stays well below typical
+// proxy timeouts while still letting the immediate response carry the
+// final conclusion.
+const abandonGrace = 2 * time.Second
+
+// handlePowerAction records a power action under a stable request ID, executes
+// it through the action manager, and returns the ID plus its current
+// conclusion. The same ID can be queried later via GET
+// /v1/power/actions/{id}; repeated queries always return the same terminal
+// verdict.
 func (s *Server) handlePowerAction(w http.ResponseWriter, r *http.Request) {
 	var req powerActionRequest
 	if !decodeJSON(w, r, &req) {
@@ -228,62 +243,197 @@ func (s *Server) handlePowerAction(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "exactly one of 'operation' or 'resetType' is required")
 		return
 	}
-	ctx := r.Context()
-
-	insecure := s.svc.Insecure || isInsecureRequest(r)
-	// Raw reset type: passed through unresolved; confirmation is not supported
-	// because a raw reset has no vendor-neutral target state.
-	if req.ResetType != "" {
-		if req.Wait {
-			writeError(w, http.StatusBadRequest, "'wait' is only supported with 'operation', not raw 'resetType'")
-			return
-		}
-		if _, err := s.svc.Reset(ctx, req.BMC, req.System, schemas.ResetType(req.ResetType), insecure); err != nil {
-			writeError(w, http.StatusBadGateway, err.Error())
-			return
-		}
-		writeJSON(w, http.StatusAccepted, map[string]any{"issued": true, "resetType": req.ResetType})
+	if req.ResetType != "" && req.Wait {
+		writeError(w, http.StatusBadRequest, "'wait' is only supported with 'operation', not raw 'resetType'")
 		return
 	}
-
-	// Vendor-neutral operation.
-	op := bmc.Operation(req.Operation)
-	if !bmc.KnownOperation(op) {
+	if req.Operation != "" && !bmc.KnownOperation(bmc.Operation(req.Operation)) {
 		writeError(w, http.StatusBadRequest, "unknown operation; known: "+operationsList())
 		return
 	}
 
-	if req.Wait {
-		opts := bmc.DefaultTransitionOptions()
-		if req.TimeoutSeconds > 0 {
-			opts.Timeout = time.Duration(req.TimeoutSeconds) * time.Second
-		}
-		res, err := s.svc.PowerTransition(ctx, req.BMC, req.System, op, opts, insecure)
-		if err != nil {
-			writePowerError(w, err)
+	insecure := s.svc.Insecure || isInsecureRequest(r)
+	actionReq := poweractions.Request{
+		BMC:            req.BMC,
+		System:         req.System,
+		Operation:      req.Operation,
+		ResetType:      req.ResetType,
+		Wait:           req.Wait,
+		Insecure:       insecure,
+		Policy:         poweractions.ParseConflictPolicy(req.OnConflict),
+		ConfirmTimeout: time.Duration(req.TimeoutSeconds) * time.Second,
+	}
+
+	rec, err := s.actions.Submit(actionReq)
+	if err != nil {
+		if errors.Is(err, poweractions.ErrShuttingDown) {
+			writeError(w, http.StatusServiceUnavailable, err.Error())
 			return
 		}
-		status := http.StatusOK
-		if !res.Confirmed() {
-			// Issued but not confirmed (timed-out / unconfirmable): 202 conveys
-			// "accepted, outcome not (yet) confirmed".
-			status = http.StatusAccepted
-		}
-		writeJSON(w, status, map[string]any{
-			"operation":   res.Operation,
-			"status":      res.Status,
-			"finalState":  res.FinalState,
-			"escalated":   res.Escalated,
-			"escalatedTo": res.EscalatedTo,
-		})
+		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 
-	if _, err := s.svc.ResetOperation(ctx, req.BMC, req.System, op, insecure); err != nil {
-		writePowerError(w, err)
+	// Follow the action until it terminates or this HTTP request ends. The
+	// manager's own execution context is independent of r.Context(), so a
+	// client disconnect stops the wait without killing BMC work unrecorded.
+	rec, awaitErr := s.actions.Await(r.Context(), rec.ID)
+	if awaitErr != nil && r.Context().Err() != nil {
+		// The request was cancelled or hit the server timeout. Stop waiting and
+		// let the worker converge, then report the distinguishable verdict.
+		reason := poweractions.KindClientCancelled
+		if errors.Is(r.Context().Err(), context.DeadlineExceeded) {
+			reason = poweractions.KindClientTimeout
+		}
+		s.actions.MarkAbandoned(rec.ID, reason)
+		rec = s.awaitAbandoned(rec.ID)
+	}
+
+	w.Header().Set("Location", "/v1/power/actions/"+rec.ID)
+	writeJSON(w, statusForRecord(rec), actionResponse(rec))
+}
+
+// awaitAbandoned gives the worker a short, request-independent window to record
+// its terminal verdict after abandonment, so the immediate response is usually
+// final rather than an intermediate state.
+func (s *Server) awaitAbandoned(id string) *poweractions.Record {
+	ctx, cancel := context.WithTimeout(context.Background(), abandonGrace)
+	defer cancel()
+	rec, err := s.actions.Await(ctx, id)
+	if err != nil {
+		// Not terminal within the grace window: return the latest state. It
+		// remains queryable and will reach a terminal verdict shortly.
+		rec, err = s.actions.Get(context.Background(), id)
+		if err != nil {
+			return &poweractions.Record{ID: id, Status: poweractions.StatusIssued,
+				Kind: poweractions.KindClientCancelled, Reason: "request ended; conclusion pending"}
+		}
+	}
+	return rec
+}
+
+// handlePowerActionGet returns the (immutable-once-terminal) conclusion of one
+// action. Optional ?wait=true long-polls until termination.
+func (s *Server) handlePowerActionGet(w http.ResponseWriter, r *http.Request) {
+	id := chi.URLParam(r, "id")
+	if id == "" {
+		writeError(w, http.StatusBadRequest, "action id is required")
 		return
 	}
-	writeJSON(w, http.StatusAccepted, map[string]any{"issued": true, "operation": req.Operation})
+
+	rec, err := s.actions.Get(r.Context(), id)
+	if err != nil {
+		if errors.Is(err, poweractions.ErrRecordNotFound) {
+			writeError(w, http.StatusNotFound, "no power action with id "+id)
+			return
+		}
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	if truthy(r.URL.Query().Get("wait")) && !rec.Status.Terminal() {
+		rec, err = s.actions.Await(r.Context(), id)
+		if err != nil && r.Context().Err() != nil {
+			// Long-poll window elapsed: return the current state, not an error.
+			rec, _ = s.actions.Get(context.Background(), id)
+		}
+	}
+	// A successful lookup is always 200; the action's own conclusion lives in
+	// the body's status/kind fields so terminal verdicts remain stable and
+	// cache-friendly regardless of which conclusion was reached.
+	writeJSON(w, http.StatusOK, actionResponse(rec))
+}
+
+// handlePowerActionList returns recent action records, newest first. Reads do
+// not create records, so repeated queries never grow the history.
+func (s *Server) handlePowerActionList(w http.ResponseWriter, r *http.Request) {
+	limit := 100
+	if raw := r.URL.Query().Get("limit"); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n > 0 {
+			limit = n
+		}
+	}
+	recs, err := s.actions.List(r.Context(), limit)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	responses := make([]map[string]any, 0, len(recs))
+	for _, rec := range recs {
+		responses = append(responses, actionResponse(rec))
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"actions": responses})
+}
+
+// actionResponse renders one record as the stable public JSON shape.
+func actionResponse(rec *poweractions.Record) map[string]any {
+	resp := map[string]any{
+		"id":        rec.ID,
+		"bmc":       rec.BMC,
+		"system":    rec.System,
+		"status":    string(rec.Status),
+		"terminal":  rec.Status.Terminal(),
+		"createdAt": rec.CreatedAt.UTC().Format(time.RFC3339Nano),
+		"updatedAt": rec.UpdatedAt.UTC().Format(time.RFC3339Nano),
+	}
+	if rec.Operation != "" {
+		resp["operation"] = rec.Operation
+	}
+	if rec.ResetType != "" {
+		resp["resetType"] = rec.ResetType
+	}
+	if rec.Wait {
+		resp["wait"] = true
+	}
+	if rec.Kind != "" {
+		resp["kind"] = rec.Kind
+	}
+	if rec.Reason != "" {
+		resp["reason"] = rec.Reason
+	}
+	if rec.FinalState != "" {
+		resp["finalState"] = rec.FinalState
+	}
+	if rec.Escalated {
+		resp["escalated"] = true
+		resp["escalatedTo"] = rec.EscalatedTo
+	}
+	if rec.DispatchedAt != nil {
+		resp["dispatchedAt"] = rec.DispatchedAt.UTC().Format(time.RFC3339Nano)
+	}
+	if rec.TerminalAt != nil {
+		resp["terminalAt"] = rec.TerminalAt.UTC().Format(time.RFC3339Nano)
+	}
+	return resp
+}
+
+// statusForRecord maps an action record to an HTTP status code. Terminal
+// conclusions are always retrievable with 200 on GET; the codes below apply to
+// the POST response and long-polled GETs.
+func statusForRecord(rec *poweractions.Record) int {
+	switch rec.Status {
+	case poweractions.StatusConfirmed:
+		return http.StatusOK
+	case poweractions.StatusQueued, poweractions.StatusRunning, poweractions.StatusIssued:
+		return http.StatusAccepted
+	case poweractions.StatusRejected:
+		switch rec.Kind {
+		case poweractions.KindConflict:
+			return http.StatusConflict
+		case poweractions.KindUnsupported:
+			return http.StatusUnprocessableEntity
+		default:
+			return http.StatusBadGateway
+		}
+	case poweractions.StatusCancelled:
+		// 499 is the conventional "client closed request" code; the canonical
+		// distinction lives in the body's kind field regardless of proxy support.
+		return 499
+	case poweractions.StatusNotExecuted:
+		return http.StatusServiceUnavailable
+	default:
+		return http.StatusAccepted
+	}
 }
 
 // powerTarget extracts and validates the bmc/system query parameters shared by
@@ -322,18 +472,6 @@ func truthy(v string) bool {
 	default:
 		return false
 	}
-}
-
-// writePowerError maps service-layer power errors to HTTP status codes,
-// distinguishing an unsupported operation (a client/target mismatch) from a
-// generic BMC failure.
-func writePowerError(w http.ResponseWriter, err error) {
-	var unsupported *bmc.ErrUnsupportedOperation
-	if errors.As(err, &unsupported) {
-		writeError(w, http.StatusUnprocessableEntity, err.Error())
-		return
-	}
-	writeError(w, http.StatusBadGateway, err.Error())
 }
 
 func operationsList() string {

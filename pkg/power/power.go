@@ -110,6 +110,13 @@ func ResetOperation(ctx context.Context, node CrawlableNode, op bmc.Operation) (
 // PowerTransition performs a vendor-neutral power operation and confirms it
 // took effect, polling the BMC until the configured deadline.
 func PowerTransition(ctx context.Context, node CrawlableNode, op bmc.Operation, opts bmc.TransitionOptions) (*bmc.TransitionResult, error) {
+	return PowerTransitionWithHook(ctx, node, op, opts, nil)
+}
+
+// PowerTransitionWithHook is PowerTransition with an onDispatched callback
+// fired immediately after the BMC accepts the reset (including after a forced
+// escalation). A nil hook makes it equivalent to PowerTransition.
+func PowerTransitionWithHook(ctx context.Context, node CrawlableNode, op bmc.Operation, opts bmc.TransitionOptions, onDispatched func()) (*bmc.TransitionResult, error) {
 	log.Debug().Msgf("performing confirmed power operation %q on computer system %s", op, node.ClusterID)
 
 	client, err := bmc.DefaultManager.Client(ctx, node.ConnConfig)
@@ -118,7 +125,50 @@ func PowerTransition(ctx context.Context, node CrawlableNode, op bmc.Operation, 
 	}
 	defer client.Logout()
 
-	return bmc.ResetAndConfirm(ctx, client, node.NodeID, op, opts)
+	return bmc.ResetAndConfirmWithHook(ctx, client, node.NodeID, op, opts, onDispatched)
+}
+
+// ResetOperationWithHook issues a vendor-neutral operation and fires
+// onDispatched once the BMC accepts the reset. It is the no-confirmation
+// counterpart to PowerTransitionWithHook.
+func ResetOperationWithHook(ctx context.Context, node CrawlableNode, op bmc.Operation, onDispatched func()) (*schemas.TaskMonitorInfo, error) {
+	log.Debug().Msgf("performing power operation %q on computer system %s", op, node.ClusterID)
+
+	client, err := bmc.DefaultManager.Client(ctx, node.ConnConfig)
+	if err != nil {
+		return nil, err
+	}
+	defer client.Logout()
+
+	task, err := client.ResetOperation(ctx, node.NodeID, op)
+	if err != nil {
+		return nil, err
+	}
+	if onDispatched != nil {
+		onDispatched()
+	}
+	return task, nil
+}
+
+// ResetComputerSystemWithHook issues a raw Redfish reset and fires
+// onDispatched once the BMC accepts it.
+func ResetComputerSystemWithHook(ctx context.Context, node CrawlableNode, resetType schemas.ResetType, onDispatched func()) (*schemas.TaskMonitorInfo, error) {
+	log.Debug().Msgf("resetting computer system %s: %s", node.ClusterID, resetType)
+
+	client, err := bmc.DefaultManager.Client(ctx, node.ConnConfig)
+	if err != nil {
+		return nil, err
+	}
+	defer client.Logout()
+
+	task, err := client.Reset(ctx, node.NodeID, resetType)
+	if err != nil {
+		return nil, err
+	}
+	if onDispatched != nil {
+		onDispatched()
+	}
+	return task, nil
 }
 
 // GetBMCSession returns an already-active gofish BMC client, creating a new one if necessary.

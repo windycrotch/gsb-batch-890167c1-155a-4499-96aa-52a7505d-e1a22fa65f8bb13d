@@ -138,6 +138,16 @@ func forcedEscalation(op Operation) (Operation, bool) {
 // returned only when the operation could not be issued at all (e.g. an
 // unsupported operation or a connection failure).
 func ResetAndConfirm(ctx context.Context, c Client, systemID string, op Operation, opts TransitionOptions) (*TransitionResult, error) {
+	return ResetAndConfirmWithHook(ctx, c, systemID, op, opts, nil)
+}
+
+// ResetAndConfirmWithHook is ResetAndConfirm with an onDispatched callback
+// invoked immediately after each reset request is accepted by the BMC (once
+// for the primary operation, again after a forced escalation), before any
+// confirmation polling. It lets callers distinguish a reset that reached the
+// BMC from one whose outcome is merely unconfirmed. A nil hook behaves
+// identically to ResetAndConfirm.
+func ResetAndConfirmWithHook(ctx context.Context, c Client, systemID string, op Operation, opts TransitionOptions, onDispatched func()) (*TransitionResult, error) {
 	opts = opts.withDefaults()
 	result := &TransitionResult{Operation: op}
 
@@ -146,6 +156,9 @@ func ResetAndConfirm(ctx context.Context, c Client, systemID string, op Operatio
 		return result, err
 	}
 	result.Task = task
+	if onDispatched != nil {
+		onDispatched()
+	}
 
 	status, state := confirm(ctx, c, systemID, op, task, opts)
 	result.Status = status
@@ -165,6 +178,9 @@ func ResetAndConfirm(ctx context.Context, c Client, systemID string, op Operatio
 				return result, err
 			}
 			result.Task = task2
+			if onDispatched != nil {
+				onDispatched()
+			}
 
 			status2, state2 := confirm(ctx, c, systemID, escOp, task2, opts)
 			result.Status = status2
