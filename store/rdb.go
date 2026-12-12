@@ -37,12 +37,16 @@ type rdbEntry struct {
 // format (see package docs). It iterates over shards progressively, acquiring
 // a read lock on one shard at a time to avoid blocking writers across the
 // entire store. Expired entries are skipped.
+//
+// The snapshot is written to a temporary file, fsynced to disk and then
+// atomically renamed into place, so a crash or kill can never leave a
+// half-written RDB at the target path.
 func (s *Store) SaveRDB(filename string) error {
-	file, err := os.Create(filename)
+	tmp := filename + ".tmp"
+	file, err := os.Create(tmp)
 	if err != nil {
 		return fmt.Errorf("failed to create RDB file: %w", err)
 	}
-	defer file.Close()
 
 	// Write header: magic bytes + version byte
 	if _, err := file.Write([]byte(rdbMagic)); err != nil {
@@ -58,8 +62,9 @@ func (s *Store) SaveRDB(filename string) error {
 		shard := s.shards[i]
 		shard.mu.RLock()
 		entries := make([]rdbEntry, 0, len(shard.data))
+		now := time.Now()
 		for key, entry := range shard.data {
-			if isExpired(entry.ExpiresAt) {
+			if entry.ExpiresAt != nil && now.After(*entry.ExpiresAt) {
 				continue
 			}
 			entries = append(entries, rdbEntry{key: key, entry: entry})
@@ -71,8 +76,27 @@ func (s *Store) SaveRDB(filename string) error {
 	// Encode all entries
 	for _, e := range allEntries {
 		if err := writeEntry(file, e.key, e.entry); err != nil {
+			file.Close()
+			os.Remove(tmp)
 			return fmt.Errorf("failed to write RDB entry: %w", err)
 		}
+	}
+
+	// Flush and fsync before the rename so the on-disk snapshot is complete
+	// and durable the instant it becomes visible.
+	if err := file.Sync(); err != nil {
+		file.Close()
+		os.Remove(tmp)
+		return fmt.Errorf("failed to fsync RDB file: %w", err)
+	}
+	if err := file.Close(); err != nil {
+		os.Remove(tmp)
+		return fmt.Errorf("failed to close RDB file: %w", err)
+	}
+
+	if err := os.Rename(tmp, filename); err != nil {
+		os.Remove(tmp)
+		return fmt.Errorf("failed to finalize RDB file: %w", err)
 	}
 
 	slog.Info("rdb snapshot saved", "keys", len(allEntries), "path", filename, "component", "rdb")
@@ -227,13 +251,15 @@ func (s *Store) LoadRDB(filename string) error {
 			break
 		}
 
-		if isExpired(entry.ExpiresAt) {
+		if !entryIsLive(entry) {
 			continue
 		}
 
 		shard := s.getShard(key)
 		shard.mu.Lock()
-		shard.data[key] = entry
+		// put also registers the entry in the shard's expiry heap so active
+		// expiry works immediately after a restart.
+		shard.put(key, entry)
 		shard.mu.Unlock()
 		keyCount++
 	}

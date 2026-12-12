@@ -42,18 +42,46 @@ type Metrics struct {
 	memoryUsage      prometheus.Gauge
 	cacheHitRatio    prometheus.Gauge
 	errorRate        *prometheus.CounterVec
-	keyspaceSize     prometheus.Gauge
+	keyspaceSize     *keyspaceCollector
+}
+
+// keyspaceCollector reports the number of currently visible keys at scrape
+// time. Computing the value on scrape (instead of caching a gauge updated by
+// every write) keeps /metrics consistent with the live keyspace and avoids
+// an O(n) KEYS scan on every mutation.
+type keyspaceCollector struct {
+	desc  *prometheus.Desc
+	store *store.Store
+}
+
+func newKeyspaceCollector(st *store.Store) *keyspaceCollector {
+	return &keyspaceCollector{
+		desc: prometheus.NewDesc(
+			"redis_clone_keyspace_size",
+			"Total number of currently visible (non-expired) keys in the database",
+			nil, nil,
+		),
+		store: st,
+	}
+}
+
+func (c *keyspaceCollector) Describe(ch chan<- *prometheus.Desc) {
+	ch <- c.desc
+}
+
+func (c *keyspaceCollector) Collect(ch chan<- prometheus.Metric) {
+	ch <- prometheus.MustNewConstMetric(c.desc, prometheus.GaugeValue, float64(c.store.Count()))
 }
 
 // NewHTTPServer creates and returns a new HTTPServer backed by the given store.
 // The authToken is required via the Authorization header for all mutating routes.
-func NewHTTPServer(store *store.Store, authToken string) *HTTPServer {
+func NewHTTPServer(st *store.Store, authToken string) *HTTPServer {
 	gin.SetMode(gin.ReleaseMode)
 	registry := prometheus.NewRegistry()
-	metrics := newMetrics()
+	metrics := newMetrics(st)
 
 	s := &HTTPServer{
-		store:     store,
+		store:     st,
 		engine:    gin.New(),
 		authToken: authToken,
 		metrics:   metrics,
@@ -86,7 +114,7 @@ func NewHTTPServer(store *store.Store, authToken string) *HTTPServer {
 	return s
 }
 
-func newMetrics() *Metrics {
+func newMetrics(st *store.Store) *Metrics {
 	return &Metrics{
 		commandsTotal: prometheus.NewCounterVec(
 			prometheus.CounterOpts{
@@ -128,12 +156,7 @@ func newMetrics() *Metrics {
 			},
 			[]string{"type"},
 		),
-		keyspaceSize: prometheus.NewGauge(
-			prometheus.GaugeOpts{
-				Name: "redis_clone_keyspace_size",
-				Help: "Total number of keys in the database",
-			},
-		),
+		keyspaceSize: newKeyspaceCollector(st),
 	}
 }
 
@@ -245,15 +268,8 @@ func (s *HTTPServer) setValue(c *gin.Context) {
 
 	s.metrics.commandsTotal.WithLabelValues("set", "success").Inc()
 	s.metrics.commandLatency.WithLabelValues("set").Observe(time.Since(start).Seconds())
-	s.updateKeyspaceSize()
 
 	c.JSON(http.StatusOK, gin.H{"status": "ok"})
-}
-
-// updateKeyspaceSize updates the keyspace size metric
-func (s *HTTPServer) updateKeyspaceSize() {
-	keys := s.store.Keys("*")
-	s.metrics.keyspaceSize.Set(float64(len(keys)))
 }
 
 func (s *HTTPServer) getValue(c *gin.Context) {
@@ -295,7 +311,6 @@ func (s *HTTPServer) deleteValue(c *gin.Context) {
 	}
 
 	s.metrics.commandsTotal.WithLabelValues("del", "success").Inc()
-	s.updateKeyspaceSize()
 	c.JSON(http.StatusOK, gin.H{"deleted": count})
 }
 
@@ -389,7 +404,6 @@ func (s *HTTPServer) lpushValue(c *gin.Context) {
 	}
 
 	s.metrics.commandsTotal.WithLabelValues("lpush", "success").Inc()
-	s.updateKeyspaceSize()
 	c.JSON(http.StatusOK, gin.H{"length": length})
 }
 
@@ -416,7 +430,6 @@ func (s *HTTPServer) rpushValue(c *gin.Context) {
 	}
 
 	s.metrics.commandsTotal.WithLabelValues("rpush", "success").Inc()
-	s.updateKeyspaceSize()
 	c.JSON(http.StatusOK, gin.H{"length": length})
 }
 
@@ -439,7 +452,6 @@ func (s *HTTPServer) lpopValue(c *gin.Context) {
 	}
 
 	s.metrics.commandsTotal.WithLabelValues("lpop", "success").Inc()
-	s.updateKeyspaceSize()
 	c.JSON(http.StatusOK, gin.H{"value": val})
 }
 
@@ -462,7 +474,6 @@ func (s *HTTPServer) rpopValue(c *gin.Context) {
 	}
 
 	s.metrics.commandsTotal.WithLabelValues("rpop", "success").Inc()
-	s.updateKeyspaceSize()
 	c.JSON(http.StatusOK, gin.H{"value": val})
 }
 
@@ -535,18 +546,18 @@ func (s *HTTPServer) getStats(c *gin.Context) {
 	runtime.ReadMemStats(&mem)
 	s.metrics.memoryUsage.Set(float64(mem.Alloc))
 
-	// Update keyspace size
-	s.updateKeyspaceSize()
-
 	// Count connections (simplified since we don't track clients)
 	connectionCount := 1 // Just a placeholder value
 	s.metrics.connectedClients.Set(float64(connectionCount))
 
-	// Simplified statistics without replication info
+	// A single Count() call is the same predicate used by KEYS and the
+	// /metrics collector, so every entry point reports the same keyspace.
+	keyspaceSize := s.store.Count()
+
 	stats := map[string]interface{}{
 		"uptime":            time.Since(s.startTime).Seconds(),
 		"connected_clients": connectionCount,
-		"keyspace_size":     len(s.store.Keys("*")),
+		"keyspace_size":     keyspaceSize,
 		"memory_usage":      mem.Alloc,
 	}
 

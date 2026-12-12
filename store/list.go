@@ -64,23 +64,24 @@ func clamp(index, length int) int {
 }
 
 // LPush prepends one or more values to the list stored at key. If the key
-// does not exist, a new list is created. It returns the length of the list
-// after the push. It is safe for concurrent use by multiple goroutines.
+// does not exist, or its entry has expired, a new list is created. It returns
+// the length of the list after the push. It is safe for concurrent use by
+// multiple goroutines.
 func (s *Store) LPush(key string, values ...string) (int, error) {
 	shard := s.getShard(key)
 	shard.mu.Lock()
 	defer shard.mu.Unlock()
 
 	entry, ok := shard.data[key]
-	if !ok {
+	if !ok || !entryIsLive(entry) {
 		list := NewList()
 		// Prepend values so first arg ends up closest to head
 		for _, v := range values {
 			list.elements = append([]string{v}, list.elements...)
 		}
-		shard.data[key] = &Entry{
+		shard.put(key, &Entry{
 			Value: list,
-		}
+		})
 
 		s.logAOF(append([]string{"LPUSH", key}, values...))
 
@@ -106,20 +107,21 @@ func (s *Store) LPush(key string, values ...string) (int, error) {
 }
 
 // RPush appends one or more values to the list stored at key. If the key
-// does not exist, a new list is created. It returns the length of the list
-// after the push. It is safe for concurrent use by multiple goroutines.
+// does not exist, or its entry has expired, a new list is created. It returns
+// the length of the list after the push. It is safe for concurrent use by
+// multiple goroutines.
 func (s *Store) RPush(key string, values ...string) (int, error) {
 	shard := s.getShard(key)
 	shard.mu.Lock()
 	defer shard.mu.Unlock()
 
 	entry, ok := shard.data[key]
-	if !ok {
+	if !ok || !entryIsLive(entry) {
 		list := NewList()
 		list.elements = append(list.elements, values...)
-		shard.data[key] = &Entry{
+		shard.put(key, &Entry{
 			Value: list,
-		}
+		})
 
 		s.logAOF(append([]string{"RPUSH", key}, values...))
 
@@ -142,16 +144,15 @@ func (s *Store) RPush(key string, values ...string) (int, error) {
 }
 
 // LPop removes and returns the first element of the list stored at key.
-// If the list becomes empty, the key is deleted. It returns ErrKeyNotFound
-// if the key does not exist or the list is empty.
-// It is safe for concurrent use by multiple goroutines.
+// If the list becomes empty, the key is deleted. An expired key behaves as
+// a missing key. It is safe for concurrent use by multiple goroutines.
 func (s *Store) LPop(key string) (string, error) {
 	shard := s.getShard(key)
 	shard.mu.Lock()
 	defer shard.mu.Unlock()
 
 	entry, ok := shard.data[key]
-	if !ok {
+	if !ok || !entryIsLive(entry) {
 		return "", ErrKeyNotFound
 	}
 
@@ -181,16 +182,15 @@ func (s *Store) LPop(key string) (string, error) {
 }
 
 // RPop removes and returns the last element of the list stored at key.
-// If the list becomes empty, the key is deleted. It returns ErrKeyNotFound
-// if the key does not exist or the list is empty.
-// It is safe for concurrent use by multiple goroutines.
+// If the list becomes empty, the key is deleted. An expired key behaves as
+// a missing key. It is safe for concurrent use by multiple goroutines.
 func (s *Store) RPop(key string) (string, error) {
 	shard := s.getShard(key)
 	shard.mu.Lock()
 	defer shard.mu.Unlock()
 
 	entry, ok := shard.data[key]
-	if !ok {
+	if !ok || !entryIsLive(entry) {
 		return "", ErrKeyNotFound
 	}
 
@@ -219,44 +219,60 @@ func (s *Store) RPop(key string) (string, error) {
 	return value, nil
 }
 
-// LLen returns the length of the list stored at key.
+// LLen returns the length of the list stored at key. An expired key is
+// lazily removed and reported as not found.
 // It is safe for concurrent use by multiple goroutines.
 func (s *Store) LLen(key string) (int, error) {
 	shard := s.getShard(key)
 	shard.mu.RLock()
-	defer shard.mu.RUnlock()
 
 	entry, ok := shard.data[key]
 	if !ok {
+		shard.mu.RUnlock()
+		return 0, nil
+	}
+
+	if !entryIsLive(entry) {
+		shard.purgeExpiredRLocked(key)
 		return 0, nil
 	}
 
 	list, ok := entry.Value.(*List)
 	if !ok {
+		shard.mu.RUnlock()
 		return 0, ErrWrongType
 	}
 
 	list.mu.RLock()
 	defer list.mu.RUnlock()
+	n := len(list.elements)
+	shard.mu.RUnlock()
 
-	return len(list.elements), nil
+	return n, nil
 }
 
 // LRange returns the elements in the inclusive range [start, stop] from the
-// list stored at key. Negative indices count from the end of the list.
+// list stored at key. Negative indices count from the end of the list. An
+// expired key is lazily removed and reported as an empty result.
 // It is safe for concurrent use by multiple goroutines.
 func (s *Store) LRange(key string, start, stop int) ([]string, error) {
 	shard := s.getShard(key)
 	shard.mu.RLock()
-	defer shard.mu.RUnlock()
 
 	entry, ok := shard.data[key]
 	if !ok {
+		shard.mu.RUnlock()
+		return []string{}, nil
+	}
+
+	if !entryIsLive(entry) {
+		shard.purgeExpiredRLocked(key)
 		return []string{}, nil
 	}
 
 	list, ok := entry.Value.(*List)
 	if !ok {
+		shard.mu.RUnlock()
 		return nil, ErrWrongType
 	}
 
@@ -265,6 +281,7 @@ func (s *Store) LRange(key string, start, stop int) ([]string, error) {
 
 	length := len(list.elements)
 	if length == 0 {
+		shard.mu.RUnlock()
 		return []string{}, nil
 	}
 
@@ -275,30 +292,38 @@ func (s *Store) LRange(key string, start, stop int) ([]string, error) {
 	stop = clamp(stop, length)
 
 	if start > stop {
+		shard.mu.RUnlock()
 		return []string{}, nil
 	}
 
 	result := make([]string, stop-start+1)
 	copy(result, list.elements[start:stop+1])
+	shard.mu.RUnlock()
 	return result, nil
 }
 
 // LIndex returns the element at the given index in the list stored at key.
 // Negative indices count from the end of the list. It returns ErrKeyNotFound
-// if the key does not exist or the index is out of range.
+// if the key does not exist (or has expired) or the index is out of range.
 // It is safe for concurrent use by multiple goroutines.
 func (s *Store) LIndex(key string, index int) (string, error) {
 	shard := s.getShard(key)
 	shard.mu.RLock()
-	defer shard.mu.RUnlock()
 
 	entry, ok := shard.data[key]
 	if !ok {
+		shard.mu.RUnlock()
+		return "", ErrKeyNotFound
+	}
+
+	if !entryIsLive(entry) {
+		shard.purgeExpiredRLocked(key)
 		return "", ErrKeyNotFound
 	}
 
 	list, ok := entry.Value.(*List)
 	if !ok {
+		shard.mu.RUnlock()
 		return "", ErrWrongType
 	}
 
@@ -307,28 +332,33 @@ func (s *Store) LIndex(key string, index int) (string, error) {
 
 	length := len(list.elements)
 	if length == 0 {
+		shard.mu.RUnlock()
 		return "", ErrKeyNotFound
 	}
 
 	index = normalizeIndex(index, length)
 	if index < 0 || index >= length {
+		shard.mu.RUnlock()
 		return "", ErrKeyNotFound
 	}
 
-	return list.elements[index], nil
+	value := list.elements[index]
+	shard.mu.RUnlock()
+	return value, nil
 }
 
 // LTrim trims the list stored at key so that it contains only the elements
 // in the inclusive range [start, stop]. If the range is empty, the key is
-// deleted. Negative indices count from the end of the list.
-// It is safe for concurrent use by multiple goroutines.
+// deleted. An expired key behaves as a missing key. Negative indices count
+// from the end of the list. It is safe for concurrent use by multiple
+// goroutines.
 func (s *Store) LTrim(key string, start, stop int) error {
 	shard := s.getShard(key)
 	shard.mu.Lock()
 	defer shard.mu.Unlock()
 
 	entry, ok := shard.data[key]
-	if !ok {
+	if !ok || !entryIsLive(entry) {
 		return nil
 	}
 

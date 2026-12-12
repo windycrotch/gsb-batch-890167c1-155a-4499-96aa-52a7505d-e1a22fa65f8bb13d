@@ -163,24 +163,36 @@ func runServer(cmd *cobra.Command, args []string) error {
 
 	// Graceful shutdown
 	slog.Info("shutting down")
+
+	// 1. Stop accepting new connections and requests. tcpServer.Stop closes
+	//    the listener and all client connections; httpServer.Shutdown waits
+	//    for in-flight HTTP handlers to finish.
 	if err := tcpServer.Stop(); err != nil {
 		slog.Warn("tcp server stop error", "error", err)
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	if err := httpServer.Shutdown(ctx); err != nil {
 		slog.Warn("http server shutdown error", "error", err)
 	}
 
-	s.Stop()
+	// 2. Let any in-progress background snapshot or AOF rewrite finish so a
+	//    termination signal never cuts a persistence operation in half.
+	s.WaitForBackgroundTasks()
 
-	// Save data to disk if enabled
+	// 3. Take a final, atomic snapshot of the visible keyspace. SaveRDB
+	//    writes a temp file and renames it into place, so an interrupted save
+	//    can never corrupt the previously good snapshot.
 	if viper.GetBool("rdb-enabled") {
 		if err := s.SaveRDB(viper.GetString("rdb-path")); err != nil {
 			slog.Warn("failed to save RDB", "error", err, "path", viper.GetString("rdb-path"))
 		}
 	}
+
+	// 4. Stop the active-expiry goroutine and flush/close the AOF last, once
+	//    all writers have quiesced. No half-written state survives a restart.
+	s.Shutdown()
 
 	return nil
 }

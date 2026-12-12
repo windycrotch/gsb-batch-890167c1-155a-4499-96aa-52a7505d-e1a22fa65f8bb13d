@@ -14,6 +14,7 @@ import (
 	"log/slog"
 	"os"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -53,6 +54,7 @@ type AOFWriter struct {
 	filename    string
 	mu          sync.Mutex
 	fsyncPolicy FsyncPolicy
+	closed      bool
 }
 
 // NewAOFWriter creates a new AOF writer for the given file with the specified
@@ -88,6 +90,10 @@ func (w *AOFWriter) backgroundFsync() {
 			return
 		case <-ticker.C:
 			w.mu.Lock()
+			if w.closed {
+				w.mu.Unlock()
+				return
+			}
 			if err := w.writer.Flush(); err != nil {
 				slog.Warn("aof background fsync: failed to flush", "error", err)
 			}
@@ -107,6 +113,10 @@ func (w *AOFWriter) LogOperation(cmd []string) error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
+	if w.closed {
+		return fmt.Errorf("aof writer is closed")
+	}
+
 	data := resp.FormatCommand(cmd)
 	if _, err := w.writer.Write(data); err != nil {
 		return fmt.Errorf("failed to write operation: %w", err)
@@ -124,17 +134,24 @@ func (w *AOFWriter) LogOperation(cmd []string) error {
 }
 
 // Close flushes any buffered data, stops the background fsync goroutine,
-// and closes the underlying file.
+// and closes the underlying file. It is safe to call more than once;
+// subsequent calls return nil.
 func (w *AOFWriter) Close() error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	if w.closed {
+		return nil
+	}
+	w.closed = true
+
 	if w.done != nil {
 		close(w.done)
 		w.done = nil
 	}
 
-	w.mu.Lock()
-	defer w.mu.Unlock()
-
 	if err := w.writer.Flush(); err != nil {
+		_ = w.file.Close()
 		return err
 	}
 	return w.file.Close()
@@ -172,7 +189,11 @@ func (s *Store) LoadAOF(filename string) error {
 			break
 		}
 		if err != nil {
-			return fmt.Errorf("failed to parse AOF entry: %w", err)
+			// A crash can leave a partial command at the tail of the AOF.
+			// Everything before it replayed correctly, so stop here rather
+			// than discarding the whole dataset.
+			slog.Warn("aof replay: ignoring truncated or corrupt tail", "error", err, "path", filename)
+			break
 		}
 
 		if value.Type != resp.Array {
@@ -198,13 +219,15 @@ func (s *Store) LoadAOF(filename string) error {
 
 		switch args[0] {
 		case "SET":
-			if len(args) >= 5 && args[3] == "EX" {
-				seconds, _ := strconv.Atoi(args[4])
-				expiry := time.Now().Add(time.Duration(seconds) * time.Second)
-				replay("SET", func() error { return s.Set(args[1], args[2], &expiry) })
-			} else if len(args) >= 3 {
-				replay("SET", func() error { return s.Set(args[1], args[2], nil) })
+			if len(args) < 3 {
+				continue
 			}
+			expiry, ok := parseSetExpiry(args[3:])
+			if !ok {
+				slog.Warn("aof replay: ignoring SET with invalid expiry options", "args", args)
+				continue
+			}
+			replay("SET", func() error { return s.Set(args[1], args[2], expiry) })
 		case "DEL":
 			if len(args) >= 2 {
 				replay("DEL", func() error { _, err := s.Del(args[1:]...); return err })
@@ -243,11 +266,85 @@ func (s *Store) LoadAOF(filename string) error {
 				stop, _ := strconv.Atoi(args[3])
 				replay("LTRIM", func() error { return s.LTrim(args[1], start, stop) })
 			}
+		case "EXPIREAT":
+			// Absolute expiry in whole seconds (Unix timestamp).
+			if len(args) >= 3 {
+				sec, err := strconv.ParseInt(args[2], 10, 64)
+				if err == nil {
+					t := time.Unix(sec, 0)
+					replay("EXPIREAT", func() error { s.setAbsoluteExpiry(args[1], t); return nil })
+				}
+			}
+		case "PEXPIREAT":
+			// Absolute expiry in milliseconds (Unix timestamp). This is what
+			// current writes produce, so replay preserves the exact instant.
+			if len(args) >= 3 {
+				ms, err := strconv.ParseInt(args[2], 10, 64)
+				if err == nil {
+					t := time.UnixMilli(ms)
+					replay("PEXPIREAT", func() error { s.setAbsoluteExpiry(args[1], t); return nil })
+				}
+			}
 		}
+	}
+
+	// Entries already past their expiry instant at startup must not linger:
+	// drop them now so the first query after restart sees a clean keyspace.
+	if removed := s.GC(); removed > 0 {
+		slog.Info("aof replay: removed entries already expired at startup", "removed", removed)
 	}
 
 	slog.Info("aof file loaded", "commands", count, "path", filename, "component", "aof")
 	return nil
+}
+
+// parseSetExpiry parses the expiry options trailing a SET command and returns
+// the absolute expiry instant. It accepts both legacy relative forms
+// (EX seconds, PX milliseconds) and absolute forms (EXAT seconds,
+// PXAT milliseconds). An empty option list means the key never expires.
+func parseSetExpiry(opts []string) (*time.Time, bool) {
+	now := time.Now()
+	for i := 0; i+1 < len(opts); i += 2 {
+		option := strings.ToUpper(opts[i])
+		value, err := strconv.ParseInt(opts[i+1], 10, 64)
+		if err != nil {
+			return nil, false
+		}
+		var t time.Time
+		switch option {
+		case "EX":
+			t = now.Add(time.Duration(value) * time.Second)
+		case "PX":
+			t = now.Add(time.Duration(value) * time.Millisecond)
+		case "EXAT":
+			t = time.Unix(value, 0)
+		case "PXAT":
+			t = time.UnixMilli(value)
+		default:
+			return nil, false
+		}
+		return &t, true
+	}
+	if len(opts) == 0 {
+		return nil, true
+	}
+	return nil, false
+}
+
+// setAbsoluteExpiry applies an absolute expiry instant to a live key without
+// journaling (used while replaying the AOF). Missing or already-expired keys
+// are ignored.
+func (s *Store) setAbsoluteExpiry(key string, expiresAt time.Time) {
+	shard := s.getShard(key)
+	shard.mu.Lock()
+	defer shard.mu.Unlock()
+
+	entry, ok := shard.data[key]
+	if !ok {
+		return
+	}
+	entry.ExpiresAt = &expiresAt
+	shard.scheduleExpiry(key, expiresAt)
 }
 
 // EnableAOF creates a new AOFWriter and attaches it to the store.
@@ -271,4 +368,211 @@ func (s *Store) DisableAOF() error {
 		s.aof = nil
 	}
 	return nil
+}
+
+// appendExpiry appends an absolute millisecond expiry option to a journal
+// command. The caller must ensure entry.ExpiresAt is non-nil.
+func appendExpiry(cmd []string, expiresAt *time.Time) []string {
+	return append(cmd, "PXAT", strconv.FormatInt(expiresAt.UnixMilli(), 10))
+}
+
+// RewriteAOF compacts the AOF so that replaying it reconstructs exactly the
+// set of keys visible at the swap instant, including their TTLs.
+//
+// Lock ordering matters: ordinary writers take a shard lock and then aofMu
+// (via logAOF), so the rewrite must never hold aofMu while taking a shard
+// lock, or the two would deadlock. aofMu is therefore held only in two short
+// critical sections — to enable buffering up front and to swap the writer at
+// the end. The shard snapshot runs without aofMu.
+//
+// Correctness under concurrent writes:
+//   - While the compacted file is built and swapped in, logAOF mirrors every
+//     mutating command into a buffer. After the swap the buffered commands are
+//     appended to the new file, so no mutation during the rewrite is lost.
+//   - All aof pointer/buffer transitions happen under aofMu, which also
+//     serializes logAOF, so writers never observe a nil or closed writer.
+func (s *Store) RewriteAOF() error {
+	// Phase 1: claim the rewrite and turn on command buffering.
+	s.aofMu.Lock()
+	if s.rewriteInProgress || s.aof == nil {
+		s.aofMu.Unlock()
+		return nil
+	}
+	filename := s.aof.Filename()
+	policy := s.aof.FsyncPolicy()
+	s.rewriteInProgress = true
+	s.rewriting = true
+	s.rewriteBuf = s.rewriteBuf[:0]
+	s.aofMu.Unlock()
+
+	abort := func() {
+		s.aofMu.Lock()
+		s.rewriting = false
+		s.rewriteInProgress = false
+		s.rewriteBuf = nil
+		s.aofMu.Unlock()
+	}
+
+	tmpFile := filename + ".tmp"
+	f, err := os.Create(tmpFile)
+	if err != nil {
+		abort()
+		return fmt.Errorf("failed to create temp AOF file: %w", err)
+	}
+
+	bw := bufio.NewWriter(f)
+	now := time.Now()
+
+	// Snapshot every visible entry. One shard is read-locked at a time so
+	// writers on other shards are unaffected. No aofMu is held here.
+	for _, shard := range s.shards {
+		shard.mu.RLock()
+		var writeErr error
+		for key, entry := range shard.data {
+			if entry.ExpiresAt != nil && now.After(*entry.ExpiresAt) {
+				continue
+			}
+			entryRewriteCommands(key, entry, func(cmd []string) bool {
+				if _, werr := bw.Write(resp.FormatCommand(cmd)); werr != nil {
+					writeErr = werr
+					return false
+				}
+				return true
+			})
+			if writeErr != nil {
+				break
+			}
+		}
+		shard.mu.RUnlock()
+		if writeErr != nil {
+			f.Close()
+			os.Remove(tmpFile)
+			abort()
+			return fmt.Errorf("failed to write AOF entry: %w", writeErr)
+		}
+	}
+
+	if err := bw.Flush(); err != nil {
+		f.Close()
+		os.Remove(tmpFile)
+		abort()
+		return fmt.Errorf("failed to flush temp AOF file: %w", err)
+	}
+	if err := f.Sync(); err != nil {
+		f.Close()
+		os.Remove(tmpFile)
+		abort()
+		return fmt.Errorf("failed to sync temp AOF file: %w", err)
+	}
+	if err := f.Close(); err != nil {
+		os.Remove(tmpFile)
+		abort()
+		return fmt.Errorf("failed to close temp AOF file: %w", err)
+	}
+
+	// Phase 2: swap the writer under aofMu. The buffering flag stays on until
+	// the new writer is installed, so every concurrent logAOF keeps mirroring.
+	s.aofMu.Lock()
+
+	// AOF may have been disabled while the temp file was being built.
+	if s.aof == nil {
+		s.rewriting = false
+		s.rewriteInProgress = false
+		s.rewriteBuf = nil
+		s.aofMu.Unlock()
+		os.Remove(tmpFile)
+		return nil
+	}
+
+	if err := s.aof.Close(); err != nil {
+		s.rewriting = false
+		s.rewriteInProgress = false
+		s.rewriteBuf = nil
+		s.aofMu.Unlock()
+		os.Remove(tmpFile)
+		return fmt.Errorf("failed to close current AOF: %w", err)
+	}
+
+	if err := os.Rename(tmpFile, filename); err != nil {
+		s.rewriting = false
+		s.rewriteInProgress = false
+		s.rewriteBuf = nil
+		s.aofMu.Unlock()
+		os.Remove(tmpFile)
+		return fmt.Errorf("failed to rename temp AOF file: %w", err)
+	}
+
+	newAof, err := NewAOFWriter(filename, policy)
+	if err != nil {
+		s.rewriting = false
+		s.rewriteInProgress = false
+		s.rewriteBuf = nil
+		s.aofMu.Unlock()
+		return fmt.Errorf("failed to reopen AOF file: %w", err)
+	}
+
+	// Replay every command logged during the rewrite onto the new writer.
+	buffered := s.rewriteBuf
+	for _, cmd := range buffered {
+		if err := newAof.LogOperation(cmd); err != nil {
+			slog.Error("aof rewrite: failed to append buffered command", "error", err)
+		}
+	}
+
+	s.aof = newAof
+	s.rewriting = false
+	s.rewriteInProgress = false
+	s.rewriteBuf = nil
+	s.aofMu.Unlock()
+
+	slog.Info("aof rewrite complete", "path", filename, "buffered_commands", len(buffered), "component", "aof")
+	return nil
+}
+
+// entryRewriteCommands emits the journal command(s) needed to reconstruct one
+// entry. TTLs are preserved for every type using an absolute PXAT/PEXPIREAT
+// instant. The emit callback is invoked once per command; rewriting stops
+// early if it returns false.
+func entryRewriteCommands(key string, entry *Entry, emit func([]string) bool) {
+	switch v := entry.Value.(type) {
+	case string:
+		cmd := []string{"SET", key, v}
+		if entry.ExpiresAt != nil {
+			cmd = appendExpiry(cmd, entry.ExpiresAt)
+		}
+		emit(cmd)
+	case int64:
+		cmd := []string{"SET", key, strconv.FormatInt(v, 10)}
+		if entry.ExpiresAt != nil {
+			cmd = appendExpiry(cmd, entry.ExpiresAt)
+		}
+		emit(cmd)
+	case float64:
+		cmd := []string{"SET", key, strconv.FormatFloat(v, 'f', -1, 64)}
+		if entry.ExpiresAt != nil {
+			cmd = appendExpiry(cmd, entry.ExpiresAt)
+		}
+		emit(cmd)
+	case *Hash:
+		// A hash is reconstructed with one HSET per field; its key-level TTL
+		// is emitted as a separate absolute expiry command.
+		fields := v.GetFields()
+		for field, val := range fields {
+			if !emit([]string{"HSET", key, field, val}) {
+				return
+			}
+		}
+		if entry.ExpiresAt != nil {
+			emit([]string{"PEXPIREAT", key, strconv.FormatInt(entry.ExpiresAt.UnixMilli(), 10)})
+		}
+	case *List:
+		elements := v.GetElements()
+		if len(elements) > 0 {
+			cmd := append([]string{"RPUSH", key}, elements...)
+			if entry.ExpiresAt != nil {
+				cmd = appendExpiry(cmd, entry.ExpiresAt)
+			}
+			emit(cmd)
+		}
+	}
 }
