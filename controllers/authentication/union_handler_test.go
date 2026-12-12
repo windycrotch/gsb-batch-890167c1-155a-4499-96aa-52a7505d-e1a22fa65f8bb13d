@@ -22,21 +22,26 @@ var _ = Describe("OpenidconnectWebhook", func() {
 	)
 
 	verifyHandler := func(u *unionAuthTokenHandler, issuer string, handlerKey string, auth *authenticatorInfo) {
-		m, ok := u.issuerHandlers[issuer]
+		snapshot := u.snapshot.Load()
+		m, ok := snapshot.issuerHandlers[issuer]
 		Expect(ok).To(BeTrue())
 
 		handler, ok := m[handlerKey]
 		Expect(ok).To(BeTrue())
 		Expect(handler).To(Equal(auth))
 
-		url, ok := u.nameIssuerMapping[handlerKey]
+		url, ok := snapshot.nameIssuerMapping[handlerKey]
 		Expect(ok).To(BeTrue())
 		Expect(url).To(Equal(issuer))
 	}
 
 	verifyHandlerDoesNotExist := func(u *unionAuthTokenHandler, issuer string, handlerKey string) {
-		m, ok := u.issuerHandlers[issuer]
-		Expect(ok).To(BeTrue())
+		snapshot := u.snapshot.Load()
+		m, ok := snapshot.issuerHandlers[issuer]
+		if !ok {
+			// the whole issuer bucket is removed once its last handler is gone
+			return
+		}
 
 		_, ok = m[handlerKey]
 		Expect(ok).To(BeFalse())
@@ -59,10 +64,11 @@ var _ = Describe("OpenidconnectWebhook", func() {
 				}(i)
 			}
 			wg.Wait()
-			length := len(unionHandler.nameIssuerMapping)
+			snapshot := unionHandler.snapshot.Load()
+			length := len(snapshot.nameIssuerMapping)
 			Expect(length).To(Equal(iterations))
 
-			handlers, ok := unionHandler.issuerHandlers["test"]
+			handlers, ok := snapshot.issuerHandlers["test"]
 			Expect(ok).To(BeTrue())
 
 			length = len(handlers)

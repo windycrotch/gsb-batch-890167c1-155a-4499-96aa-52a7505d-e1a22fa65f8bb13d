@@ -519,9 +519,15 @@ var _ = Describe("OpenIDConnect controller", func() {
 			}
 
 			setIssuer1ExtraClaims := func(extra []string) {
-				unionHandler.mutex.Lock()
-				defer unionHandler.mutex.Unlock()
-				unionHandler.issuerHandlers[issuer1URL]["1"].extraClaims = extra
+				// Re-publish a new snapshot so the configuration change is
+				// applied atomically, exactly like a real reconciliation
+				// would do. authenticatorInfo values are treated as
+				// immutable, so the update is published as a new object.
+				info, _, ok := unionHandler.getHandler("1")
+				Expect(ok).To(BeTrue())
+				updated := *info
+				updated.extraClaims = extra
+				unionHandler.registerHandler(issuer1URL, "1", &updated)
 			}
 
 			It("Authentication should succeed and extra claims be empty", func() {
@@ -774,7 +780,7 @@ var _ = Describe("OpenIDConnect controller", func() {
 					}
 
 					Eventually(func() bool {
-						keySet, err := remoteKeySet(ctx, log, fmt.Sprintf("https://localhost:%v", idp.ServerSecurePort), nil)
+						keySet, _, err := remoteKeySet(ctx, log, fmt.Sprintf("https://localhost:%v", idp.ServerSecurePort), nil)
 						if err == nil {
 							return false
 						}
@@ -790,7 +796,7 @@ var _ = Describe("OpenIDConnect controller", func() {
 				It("request should succeed", func() {
 					serverURL := fmt.Sprintf("https://localhost:%v", idp.ServerSecurePort)
 					Eventually(func() bool {
-						keySet, err := remoteKeySet(ctx, log, serverURL, idp.CA())
+						keySet, _, err := remoteKeySet(ctx, log, serverURL, idp.CA())
 						if err != nil {
 							return false
 						}
@@ -801,7 +807,7 @@ var _ = Describe("OpenIDConnect controller", func() {
 				It("request should succeed and token should be verified without errors", func() {
 					serverURL := fmt.Sprintf("https://localhost:%v", idp.ServerSecurePort)
 					Eventually(func() bool {
-						keySet, err := remoteKeySet(ctx, log, serverURL, idp.CA())
+						keySet, _, err := remoteKeySet(ctx, log, serverURL, idp.CA())
 						if err != nil {
 							return false
 						}
@@ -830,7 +836,7 @@ var _ = Describe("OpenIDConnect controller", func() {
 					requestedURL := fmt.Sprintf("https://localhost:%v/", idp.ServerSecurePort)
 					serverURL := fmt.Sprintf("https://localhost:%v", idp.ServerSecurePort)
 					Eventually(func() bool {
-						keySet, err := remoteKeySet(ctx, log, requestedURL, idp.CA())
+						keySet, _, err := remoteKeySet(ctx, log, requestedURL, idp.CA())
 						if err != nil {
 							expectedError := fmt.Sprintf(`oidc: issuer did not match the issuer returned by provider, expected "%s/" got "%s"`, serverURL, serverURL)
 							return keySet == nil && err.Error() == expectedError
@@ -955,7 +961,7 @@ var _ = Describe("OpenIDConnect controller", func() {
 
 			serverURL := fmt.Sprintf("https://localhost:%v", idp.ServerSecurePort)
 			Eventually(func() bool {
-				keySet, err := remoteKeySet(ctx, log, serverURL, idp.CA())
+				keySet, _, err := remoteKeySet(ctx, log, serverURL, idp.CA())
 				if err != nil {
 					expectedError := fmt.Sprintf(`Get "%s/.well-known/openid-configuration": remote error: tls: protocol version not supported`, serverURL)
 					return keySet == nil && err.Error() == expectedError
@@ -973,7 +979,7 @@ var _ = Describe("OpenIDConnect controller", func() {
 
 			serverURL := fmt.Sprintf("https://localhost:%v", idp.ServerSecurePort)
 			Eventually(func() bool {
-				keySet, err := remoteKeySet(ctx, log, serverURL, idp.CA())
+				keySet, _, err := remoteKeySet(ctx, log, serverURL, idp.CA())
 				if err != nil {
 					return false
 				}

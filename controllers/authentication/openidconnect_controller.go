@@ -14,7 +14,6 @@ import (
 	"mime"
 	"net/http"
 	"strings"
-	"sync"
 	"time"
 
 	gooidc "github.com/coreos/go-oidc/v3/oidc"
@@ -24,11 +23,8 @@ import (
 	"golang.org/x/time/rate"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/runtime"
-	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/net"
 	"k8s.io/apiserver/pkg/apis/apiserver"
-	"k8s.io/apiserver/pkg/authentication/authenticator"
-	"k8s.io/apiserver/pkg/authentication/user"
 	"k8s.io/apiserver/pkg/server/dynamiccertificates"
 	"k8s.io/apiserver/plugin/pkg/authenticator/token/oidc"
 	"k8s.io/client-go/util/workqueue"
@@ -38,6 +34,12 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 )
+
+// transientFailureRetryInterval bounds the time between retries when an
+// identity provider is temporarily unreachable or returns an invalid
+// response. It must be small enough for a recovered provider to become
+// effective again within 30 seconds (at most three retries).
+const transientFailureRetryInterval = 10 * time.Second
 
 // OpenIDConnectReconciler reconciles an OpenIDConnect object
 type OpenIDConnectReconciler struct {
@@ -50,15 +52,36 @@ type OpenIDConnectReconciler struct {
 
 // +kubebuilder:rbac:groups=authentication.gardener.cloud,resources=openidconnects,verbs=get;list;watch
 
+// IsReady reports whether the initial registration load has completed. It is
+// used by the /readyz endpoint.
+func (r *OpenIDConnectReconciler) IsReady() (bool, error) {
+	if r.unionAuthTokenHandler == nil || r.readiness == nil {
+		return false, fmt.Errorf("reconciler is not initialized")
+	}
+	return r.readiness.IsReady()
+}
+
+// MarkShuttingDown flips readiness to false as soon as the termination signal
+// is received so that no new traffic is routed to the process while in-flight
+// token reviews are drained.
+func (r *OpenIDConnectReconciler) MarkShuttingDown() {
+	if r.unionAuthTokenHandler != nil && r.readiness != nil {
+		r.readiness.markShuttingDown()
+	}
+}
+
 // Reconcile reconciles an OIDC object and registers the corresponding authenticator.
-func (r *OpenIDConnectReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+func (r *OpenIDConnectReconciler) Reconcile(ctx context.Context, req ctrl.Request) (result ctrl.Result, err error) {
 	log := r.Log.WithValues("openidconnect", req.Name)
 
 	log.Info("Reconciling")
-	defer log.Info("Reconcile finished")
+	defer func() {
+		r.reconciliationFinished(req.NamespacedName)
+		log.Info("Reconcile finished", "requeueAfter", result.RequeueAfter, "error", err)
+	}()
 
 	config := &authenticationv1alpha1.OpenIDConnect{}
-	err := r.Get(ctx, req.NamespacedName, config)
+	err = r.Get(ctx, req.NamespacedName, config)
 	if err != nil {
 		if apierrors.IsNotFound(err) {
 			log.Info("not found - removing OIDC authenticator handler from store")
@@ -108,15 +131,37 @@ func (r *OpenIDConnectReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 			return reconcile.Result{}, nil
 		}
 	} else {
-		// retrieve the JWKS keySet from the jwksURL endpoint
-		keySet, err = remoteKeySet(ctx, r.log, config.Spec.IssuerURL, config.Spec.CABundle)
-		if err != nil {
-			log.Error(err, "Invalid remote JWKS KeySet")
-
-			r.deleteHandler(req.Name)
-
-			return reconcile.Result{RequeueAfter: 10 * time.Second}, nil
+		// On a periodic resync of an already healthy registration there is no
+		// need to perform discovery again: the existing RemoteKeySet keeps
+		// refreshing the JWKS in the background and tolerates temporary
+		// provider outages by keeping its last successfully fetched keys.
+		// Rebuilding it would discard that cache and, while the provider is
+		// unreachable, force us onto the error path below.
+		if info, issuerURL, ok := r.getHandler(req.Name); ok &&
+			issuerURL == config.Spec.IssuerURL &&
+			info.generation == config.Generation &&
+			info.remoteKeySet != nil {
+			log.V(1).Info("keeping last successfully registered authenticator on periodic resync")
+			return reconcile.Result{RequeueAfter: r.ResyncPeriod}, nil
 		}
+
+		// retrieve the JWKS keySet from the jwksURL endpoint
+		var discoveredKeySet *gooidc.RemoteKeySet
+		discoveredKeySet, _, err = remoteKeySet(ctx, r.log, config.Spec.IssuerURL, config.Spec.CABundle)
+		if err != nil {
+			// The identity provider is temporarily unreachable or returned an
+			// invalid response. Keep authenticating with the last
+			// successfully registered configuration instead of dropping the
+			// identity, and retry shortly so recovery takes effect within 30s.
+			if info, issuerURL, ok := r.getHandler(req.Name); ok && issuerURL == config.Spec.IssuerURL && info != nil {
+				log.Error(err, "unable to refresh remote JWKS KeySet, keeping last successfully registered authenticator")
+				return reconcile.Result{RequeueAfter: transientFailureRetryInterval}, nil
+			}
+
+			log.Error(err, "Invalid remote JWKS KeySet and no previously registered authenticator available")
+			return reconcile.Result{RequeueAfter: transientFailureRetryInterval}, nil
+		}
+		keySet = discoveredKeySet
 	}
 
 	var (
@@ -193,20 +238,35 @@ func (r *OpenIDConnectReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 
 	auth, err := oidc.New(ctx, opts)
 	if err != nil {
+		// Building the authenticator from a freshly discovered configuration
+		// failed. When a previous complete version for the same issuer
+		// exists, keep serving it instead of dropping the identity and retry
+		// shortly so a recovered provider becomes effective within 30s.
+		if info, issuerURL, ok := r.getHandler(req.Name); ok && issuerURL == config.Spec.IssuerURL && info != nil {
+			log.Error(err, "unable to build OIDC authenticator, keeping last successfully registered authenticator")
+			return reconcile.Result{RequeueAfter: transientFailureRetryInterval}, nil
+		}
+
 		log.Error(err, "Invalid OIDC authenticator, removing it from store")
 
 		r.deleteHandler(req.Name)
 
-		return reconcile.Result{}, err
+		return reconcile.Result{RequeueAfter: transientFailureRetryInterval}, nil
 	}
 
-	r.registerHandler(config.Spec.IssuerURL, req.Name, &authenticatorInfo{
+	info := &authenticatorInfo{
 		Token:                   auth,
 		name:                    req.Name,
 		uid:                     config.UID,
+		generation:              config.Generation,
 		maxTokenValiditySeconds: config.Spec.MaxTokenExpirationSeconds,
 		extraClaims:             config.Spec.ExtraClaims,
-	})
+	}
+	if rks, ok := keySet.(*gooidc.RemoteKeySet); ok {
+		info.remoteKeySet = rks
+	}
+
+	r.registerHandler(config.Spec.IssuerURL, req.Name, info)
 
 	return ctrl.Result{RequeueAfter: r.ResyncPeriod}, nil
 }
@@ -214,7 +274,11 @@ func (r *OpenIDConnectReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 // SetupWithManager specifies how the controller is built to watch custom resources of kind OpenIDConnect
 func (r *OpenIDConnectReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	if r.unionAuthTokenHandler == nil {
-		r.unionAuthTokenHandler = newUnionAuthTokenHandler()
+		r.unionAuthTokenHandler = NewUnionAuthTokenHandler()
+	}
+
+	if err := r.readiness.SetupWithManager(mgr); err != nil {
+		return err
 	}
 
 	return ctrl.NewControllerManagedBy(mgr).
@@ -228,153 +292,6 @@ func (r *OpenIDConnectReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		}).
 		WithEventFilter(predicate.GenerationChangedPredicate{}).
 		Complete(r)
-}
-
-// unionAuthTokenHandler authenticates tokens using a chain of authenticator.Token objects
-type unionAuthTokenHandler struct {
-	mutex             sync.RWMutex
-	issuerHandlers    map[string]map[string]*authenticatorInfo
-	nameIssuerMapping map[string]string
-	log               logr.Logger
-}
-
-func newUnionAuthTokenHandler() *unionAuthTokenHandler {
-	return &unionAuthTokenHandler{
-		mutex:             sync.RWMutex{},
-		issuerHandlers:    map[string]map[string]*authenticatorInfo{},
-		nameIssuerMapping: map[string]string{},
-		log:               ctrl.Log.WithName("unionAuthTokenHandler"),
-	}
-}
-
-// AuthenticateToken authenticates the token using a chain of authenticator.Token objects.
-func (u *unionAuthTokenHandler) AuthenticateToken(ctx context.Context, token string) (*authenticator.Response, bool, error) {
-	iss, err := getIssuerURL(token)
-	if err != nil {
-		u.log.V(10).Info("Failed retrieving issuer URL from token", "error", err)
-		return nil, false, err
-	}
-
-	u.mutex.RLock()
-	defer u.mutex.RUnlock()
-
-	handlers, ok := u.issuerHandlers[iss]
-	if !ok {
-		u.log.V(10).Info(fmt.Sprintf("No available handlers for issuer %s", iss))
-		return nil, false, nil
-	}
-
-	for _, h := range handlers {
-		fulfilled, err := areExpirationRequirementsFulfilled(token, h.maxTokenValiditySeconds)
-		if err != nil {
-			// keep iterating over the handlers
-			// since the requirements can be met for a different handler
-			u.log.V(10).Info("Token expiration requirements are not fulfilled", "error", err)
-			continue
-		}
-		if !fulfilled {
-			// keep iterating over the handlers
-			// since the requirements can be met for a different handler
-			u.log.V(10).Info("Token expiration requirements are not fulfilled")
-			continue
-		}
-
-		resp, authenticated, err := h.AuthenticateToken(ctx, token)
-
-		if !authenticated && err != nil {
-			u.log.V(10).Info("Authentication error", "error", err)
-		}
-
-		if err == nil && authenticated {
-			userName := resp.User.GetName()
-			// Mark token as invalid when userName has "system:" prefix.
-			if strings.HasPrefix(userName, authenticationv1alpha1.SystemPrefix) {
-				// TODO add logging
-
-				return nil, false, nil
-			}
-
-			filteredGroups := []string{}
-			for _, group := range resp.User.GetGroups() {
-				// ignore groups with "system:" prefix
-				if !strings.HasPrefix(group, authenticationv1alpha1.SystemPrefix) {
-					filteredGroups = append(filteredGroups, group)
-				}
-			}
-
-			extra := map[string][]string{
-				"gardener.cloud/authenticator/name": {h.name},
-				"gardener.cloud/authenticator/uid":  {string(h.uid)},
-			}
-
-			extraClaims, err := extractClaims(token, h.extraClaims)
-			if err != nil {
-				u.log.V(10).Info("Loading extra claims failed", "error", err)
-				continue
-			}
-
-			for key, val := range extraClaims {
-				extra["gardener.cloud/user/"+strings.ToLower(key)] = val
-			}
-
-			info := &authenticator.Response{
-				User: &user.DefaultInfo{
-					Name:   userName,
-					Extra:  extra,
-					Groups: filteredGroups,
-					UID:    resp.User.GetUID(),
-				},
-			}
-
-			return info, true, nil
-		}
-	}
-
-	return nil, false, nil
-}
-
-func (u *unionAuthTokenHandler) registerHandler(issuerURL string, handlerKey string, authInfo *authenticatorInfo) {
-	u.mutex.Lock()
-	defer u.mutex.Unlock()
-	// remove previous location of the handler if issuer url differs
-	if url, ok := u.nameIssuerMapping[handlerKey]; ok {
-		if url != issuerURL {
-			if m, ok := u.issuerHandlers[url]; ok {
-				delete(m, handlerKey)
-			}
-		}
-	}
-
-	if m, ok := u.issuerHandlers[issuerURL]; ok {
-		// conversions should be safe
-		m[handlerKey] = authInfo
-		u.nameIssuerMapping[handlerKey] = issuerURL
-	} else {
-		issuerHandlers := map[string]*authenticatorInfo{}
-		issuerHandlers[handlerKey] = authInfo
-		u.issuerHandlers[issuerURL] = issuerHandlers
-		u.nameIssuerMapping[handlerKey] = issuerURL
-	}
-}
-
-func (u *unionAuthTokenHandler) deleteHandler(handlerKey string) {
-	u.mutex.Lock()
-	defer u.mutex.Unlock()
-	if url, ok := u.nameIssuerMapping[handlerKey]; ok {
-		if m, ok := u.issuerHandlers[url]; ok {
-			delete(m, handlerKey)
-		}
-
-		delete(u.nameIssuerMapping, handlerKey)
-	}
-}
-
-type authenticatorInfo struct {
-	authenticator.Token
-	name                    string
-	uid                     types.UID
-	maxTokenValiditySeconds *int64
-	extraClaims             []string
 }
 
 type providerJSON struct {
@@ -422,7 +339,11 @@ func (s staticKeySet) VerifySignature(_ context.Context, jwt string) (payload []
 // remoteKeySet uses HTTP GET to discover the JWKs URL of the issuer
 // and returns a KeySet that can validate JSON web tokens by fetching
 // JSON web token sets hosted at that remote URL.
-func remoteKeySet(ctx context.Context, log logr.Logger, issuer string, cabundle []byte) (gooidc.KeySet, error) {
+//
+// The returned http.Client is the client used for discovery; the
+// RemoteKeySet uses the same transport configuration for its background JWKS
+// refreshes.
+func remoteKeySet(ctx context.Context, log logr.Logger, issuer string, cabundle []byte) (*gooidc.RemoteKeySet, *http.Client, error) {
 	wellKnown := strings.TrimSuffix(issuer, "/") + "/.well-known/openid-configuration"
 
 	var caCertPool *x509.CertPool
@@ -433,7 +354,7 @@ func remoteKeySet(ctx context.Context, log logr.Logger, issuer string, cabundle 
 	} else {
 		pool, err := x509.SystemCertPool()
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		caCertPool = pool
 	}
@@ -449,12 +370,12 @@ func remoteKeySet(ctx context.Context, log logr.Logger, issuer string, cabundle 
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, wellKnown, nil)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer func() {
 		if err := resp.Body.Close(); err != nil {
@@ -464,25 +385,25 @@ func remoteKeySet(ctx context.Context, log logr.Logger, issuer string, cabundle 
 
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return nil, fmt.Errorf("unable to read response body: %v", err)
+		return nil, nil, fmt.Errorf("unable to read response body: %v", err)
 	}
 
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("%s: %s", resp.Status, body)
+		return nil, nil, fmt.Errorf("%s: %s", resp.Status, body)
 	}
 
 	var p providerJSON
 	err = unmarshalResp(resp, body, &p)
 	if err != nil {
-		return nil, fmt.Errorf("oidc: failed to decode provider discovery object: %v", err)
+		return nil, nil, fmt.Errorf("oidc: failed to decode provider discovery object: %v", err)
 	}
 
 	if p.Issuer != issuer {
-		return nil, fmt.Errorf("oidc: issuer did not match the issuer returned by provider, expected %q got %q", issuer, p.Issuer)
+		return nil, nil, fmt.Errorf("oidc: issuer did not match the issuer returned by provider, expected %q got %q", issuer, p.Issuer)
 	}
 
 	neverCanceledContext := gooidc.ClientContext(ctx, client)
-	return gooidc.NewRemoteKeySet(neverCanceledContext, p.JWKSURL), nil
+	return gooidc.NewRemoteKeySet(neverCanceledContext, p.JWKSURL), client, nil
 }
 
 // newStaticKeySet returns a KeySet that can validate JSON web tokens.

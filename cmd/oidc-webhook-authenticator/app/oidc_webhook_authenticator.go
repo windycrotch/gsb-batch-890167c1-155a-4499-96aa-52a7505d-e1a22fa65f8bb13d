@@ -42,6 +42,10 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 )
 
+// gracefulShutdownTimeout bounds how long in-flight token reviews may take
+// once the termination signal has been received.
+const gracefulShutdownTimeout = 10 * time.Second
+
 // NewOIDCWebhookAuthenticatorCommand is the root command for OIDC webhook authenticator.
 func NewOIDCWebhookAuthenticatorCommand(ctx context.Context) *cobra.Command {
 	opt := options.NewOptions()
@@ -141,7 +145,7 @@ func run(ctx context.Context, opts *options.Config, setupLog logr.Logger) error 
 		Log:           ctrl.Log.WithName("webhooks").WithName("TokenReview"),
 	}
 
-	handler, err := newHandler(opts, authWH, mgr.GetScheme())
+	handler, err := newHandler(opts, authWH, mgr.GetScheme(), authReconciler)
 	if err != nil {
 		setupLog.Error(err, "problem initializing handler")
 		return err
@@ -168,7 +172,7 @@ func run(ctx context.Context, opts *options.Config, setupLog logr.Logger) error 
 
 	go func(ch chan<- error) {
 		defer cancelMgr()
-		ch <- runServer(serverCtx, srv)
+		ch <- runServer(serverCtx, srv, authReconciler)
 	}(srvCh)
 
 	select {
@@ -179,7 +183,7 @@ func run(ctx context.Context, opts *options.Config, setupLog logr.Logger) error 
 	}
 }
 
-func newHandler(opts *options.Config, authWH *authentication.Webhook, scheme *runtime.Scheme) (http.Handler, error) {
+func newHandler(opts *options.Config, authWH *authentication.Webhook, scheme *runtime.Scheme, readinessChecker generichandlers.ReadinessChecker) (http.Handler, error) {
 	const (
 		authPath       = "/validate-token"
 		defaultingPath = "/webhooks/mutating"
@@ -210,7 +214,7 @@ func newHandler(opts *options.Config, authWH *authentication.Webhook, scheme *ru
 		validatingPath: filters.WithAllowedMethod(http.MethodPost, genericapifilters.WithCacheControl(validatingWebhook)),
 		metricsPath:    filters.WithAllowedMethod(http.MethodGet, genericapifilters.WithCacheControl(promhttp.Handler())),
 		livezPath:      filters.WithAllowedMethod(http.MethodGet, generichandlers.Ping()),
-		readyzPath:     filters.WithAllowedMethod(http.MethodGet, generichandlers.Ping()),
+		readyzPath:     filters.WithAllowedMethod(http.MethodGet, generichandlers.Readyz(readinessChecker)),
 		healthzPath:    filters.WithAllowedMethod(http.MethodGet, generichandlers.Ping()),
 	}
 
@@ -256,8 +260,14 @@ func (a *noOpAuthenticator) AuthenticateRequest(_ *http.Request) (*authenticator
 	return nil, true, nil
 }
 
+// shutdownNotifier is the subset of the reconciler API the server needs
+// while draining in-flight requests.
+type shutdownNotifier interface {
+	MarkShuttingDown()
+}
+
 // runServer starts the webhook server. It returns if context is canceled or the server cannot start initially.
-func runServer(ctx context.Context, srv *http.Server) error {
+func runServer(ctx context.Context, srv *http.Server, notifier shutdownNotifier) error {
 	errCh := make(chan error)
 	l := ctrl.Log.WithName("authentication-server")
 	go func(errCh chan<- error) {
@@ -275,13 +285,30 @@ func runServer(ctx context.Context, srv *http.Server) error {
 		return err
 	case <-ctx.Done():
 		l.Info("shutting down")
-		cancelCtx, cancel := context.WithTimeout(context.Background(), time.Second*10)
-		defer cancel()
-		err := srv.Shutdown(cancelCtx)
-		if err != nil {
-			return fmt.Errorf("authentication server failed graceful shutdown: %w", err)
-		}
-		l.Info("shutdown successful")
-		return nil
+		return gracefulShutdown(srv, notifier, gracefulShutdownTimeout, l)
 	}
+}
+
+// gracefulShutdown marks the process as shutting down, stops accepting new
+// connections and waits up to shutdownTimeout for requests already being
+// processed to complete. It returns an error when the timeout elapses before
+// every active request has finished.
+func gracefulShutdown(srv *http.Server, notifier shutdownNotifier, shutdownTimeout time.Duration, l logr.Logger) error {
+	// Stop answering readiness probes immediately so that the load balancer
+	// stops routing new connections while in-flight requests are drained.
+	if notifier != nil {
+		notifier.MarkShuttingDown()
+	}
+
+	// Give requests already being processed up to shutdownTimeout to finish.
+	// http.Server.Shutdown closes all listeners first, so no new connections
+	// are accepted while it waits for active requests.
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
+	defer cancel()
+
+	if err := srv.Shutdown(shutdownCtx); err != nil {
+		return fmt.Errorf("authentication server failed graceful shutdown: %w", err)
+	}
+	l.Info("shutdown successful")
+	return nil
 }
