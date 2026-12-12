@@ -129,21 +129,26 @@ func getMySpace(ctx context.Context, uid int64) (*space.GetMySpaceResp, error) {
 		return nil, err
 	}
 
+	// One batched lookup for the whole space keeps getMySpace at a constant
+	// number of queries regardless of entry count. Revoked/deleted links are
+	// simply absent from the result and become placeholders; real database
+	// failures abort the request instead of silently returning half a list.
+	briefs, err := dal.Page.GetPageBriefsByIds(ctx, pageIds)
+	if err != nil {
+		return nil, err
+	}
+
 	for _, pageId := range pageIds {
-		page, err0 := dal.Page.GetPageBrief(ctx, uid, pageId)
-		if err0 != nil {
-			if common.IsErrNotFound(err0) {
-				resp.PageBriefs = append(resp.PageBriefs, &space.PageBrief{
-					PageId:     pageId,
-					IsNotFound: true,
-					PageConf:   &space.PageConf{},
-				})
-				continue
-			}
-			return nil, err0
+		page, ok := briefs[pageId]
+		if !ok {
+			resp.PageBriefs = append(resp.PageBriefs, &space.PageBrief{
+				PageId:     pageId,
+				IsNotFound: true,
+				PageConf:   &space.PageConf{},
+			})
+			continue
 		}
-		pageResp := toPageBrief(uid, pageId, page)
-		resp.PageBriefs = append(resp.PageBriefs, pageResp)
+		resp.PageBriefs = append(resp.PageBriefs, toPageBrief(uid, pageId, page))
 	}
 
 	return resp, nil

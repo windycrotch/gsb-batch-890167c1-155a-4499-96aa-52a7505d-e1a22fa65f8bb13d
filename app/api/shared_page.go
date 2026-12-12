@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"slices"
 
 	"forgeturl-server/api/common"
 	"forgeturl-server/api/space"
@@ -77,11 +78,25 @@ func removeSharedPage(ctx context.Context, uid int64, id string) (*space.RemoveS
 		if err == nil && page.UID == uid {
 			return common.ErrBadRequest("owned pages cannot be removed as a shared entry")
 		}
+		// Resolve membership from the stored list rather than trusting the
+		// request: an id the space never held must not delete anything, and the
+		// returned list always reflects the rows actually committed.
+		resp.PageIds, err = dal.UserPage.GetUserPageIds(ctx, uid, tx)
+		if err != nil {
+			return err
+		}
+		if !slices.Contains(resp.PageIds, id) {
+			// Idempotent: removing a revoked placeholder twice, or an id that
+			// was never in this space, leaves the current list untouched.
+			return nil
+		}
 		if _, err = dal.UserPage.DeleteUserPageId(ctx, uid, id, tx); err != nil {
 			return err
 		}
-		resp.PageIds, err = dal.UserPage.GetUserPageIds(ctx, uid, tx)
-		return err
+		resp.PageIds = slices.DeleteFunc(append([]string(nil), resp.PageIds...), func(existing string) bool {
+			return existing == id
+		})
+		return nil
 	})
 	if err != nil {
 		return nil, err

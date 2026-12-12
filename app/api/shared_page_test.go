@@ -111,7 +111,8 @@ func TestRevokedShareCannotJoinButCanBeRemovedFromEmptySpace(t *testing.T) {
 	for range 2 {
 		lockSpace(mock)
 		mock.ExpectQuery("SELECT .* FROM `page` .*FOR UPDATE").WithArgs("Eabc", 1).WillReturnRows(sqlmock.NewRows([]string{"pid"}))
-		mock.ExpectExec("DELETE FROM `user_page` WHERE .*uid.*pid").WithArgs(int64(42), "Eabc").WillReturnResult(sqlmock.NewResult(0, 0))
+		// Membership is read before any delete; an id absent from the space
+		// (including an already removed placeholder) produces no write at all.
 		mock.ExpectQuery("SELECT .* FROM `user_page` .*ORDER BY").WithArgs(int64(42)).WillReturnRows(sqlmock.NewRows([]string{"pid"}))
 		mock.ExpectCommit()
 		resp, err := removeSharedPage(context.Background(), 42, "Eabc")
@@ -127,12 +128,18 @@ func TestMySpaceMissingShareIsPlaceholderButDatabaseFailurePropagates(t *testing
 			mock := sharedPageDB(t)
 			mock.ExpectQuery("SELECT .* FROM `user` ").WithArgs(int64(42), 1).WillReturnRows(sqlmock.NewRows([]string{"id", "display_name"}).AddRow(42, "B"))
 			mock.ExpectQuery("SELECT .* FROM `user_page` .*ORDER BY").WithArgs(int64(42)).WillReturnRows(sqlmock.NewRows([]string{"pid"}).AddRow("Eabc").AddRow("Rabc"))
-			first := mock.ExpectQuery("SELECT .* FROM `page` ").WithArgs("Eabc", 1)
+			// One batched page lookup covers every entry: N+1 queries would
+			// blow the latency budget once a space reaches hundreds of entries.
+			briefQuery := mock.ExpectQuery("SELECT .* FROM `page` WHERE").
+				WithArgs(sqlmock.AnyArg(), sqlmock.AnyArg())
 			if brokenDB {
-				first.WillReturnError(errors.New("database offline"))
+				briefQuery.WillReturnError(errors.New("database offline"))
 			} else {
-				first.WillReturnRows(sqlmock.NewRows([]string{"pid"}))
-				mock.ExpectQuery("SELECT .* FROM `page` ").WithArgs("Rabc", 1).WillReturnRows(sharedRow(7))
+				// Only Rabc still resolves; Eabc was revoked and becomes a
+				// placeholder rather than leaking stale title/permissions.
+				briefQuery.WillReturnRows(sqlmock.NewRows(
+					[]string{"uid", "pid", "readonly_pid", "title", "created_at", "updated_at"},
+				).AddRow(7, "Oabc", "Rabc", "Original", time.Unix(100, 0), time.Unix(100, 0)))
 			}
 			resp, err := getMySpace(context.Background(), 42)
 			if brokenDB {

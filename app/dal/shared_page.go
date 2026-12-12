@@ -3,6 +3,7 @@ package dal
 import (
 	"context"
 	"slices"
+	"sync"
 
 	"forgeturl-server/api/common"
 	"forgeturl-server/dal/model"
@@ -10,9 +11,23 @@ import (
 	"gorm.io/gorm/clause"
 )
 
+// spaceMutexes serializes every membership/order mutation of one user inside
+// this process. The database row lock taken in WithUserPageLock remains the
+// guarantee across multiple server instances; this lock additionally removes
+// in-process interleaving windows (and makes the same guarantee observable on
+// databases without SELECT ... FOR UPDATE, e.g. the SQLite test harness).
+var spaceMutexes sync.Map // map[int64]*sync.Mutex
+
+func spaceLockOf(uid int64) *sync.Mutex {
+	lock, _ := spaceMutexes.LoadOrStore(uid, &sync.Mutex{})
+	return lock.(*sync.Mutex)
+}
+
 // Lock a stable user row, including when the space has no associations. Every
 // operation which rewrites membership/order must acquire this lock first.
 func WithUserPageLock(ctx context.Context, uid int64, action func(*query.Query) error) error {
+	spaceLockOf(uid).Lock()
+	defer spaceLockOf(uid).Unlock()
 	return Q.Transaction(func(tx *query.Query) error {
 		u := tx.User
 		if _, err := u.WithContext(ctx).Select(u.ID).Where(u.ID.Eq(uid)).Clauses(clause.Locking{Strength: "UPDATE"}).First(); err != nil {

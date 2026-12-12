@@ -118,6 +118,68 @@ func (*pageImpl) GetPageBrief(ctx context.Context, uid int64, pageId string, tx 
 	return page, nil
 }
 
+// GetPageBriefsByIds resolves many space entries in a single query instead of
+// one lookup per entry. Each id is matched through the column implied by its
+// type prefix, so revoked links (whose column no longer equals the id) simply
+// do not come back and become placeholders. Any other database failure is
+// returned to the caller — callers must never substitute an empty list.
+func (*pageImpl) GetPageBriefsByIds(ctx context.Context, pageIds []string, tx ...*query.Query) (map[string]*model.Page, error) {
+	result := make(map[string]*model.Page, len(pageIds))
+	if len(pageIds) == 0 {
+		return result, nil
+	}
+	u := Q.Page
+	if len(tx) > 0 {
+		u = tx[0].Page
+	}
+	var owner, readonly, edit, admin []string
+	for _, id := range pageIds {
+		switch conf.ParseIdType(id) {
+		case conf.OwnerPage:
+			owner = append(owner, id)
+		case conf.ReadOnlyPage:
+			readonly = append(readonly, id)
+		case conf.EditPage:
+			edit = append(edit, id)
+		case conf.AdminPage:
+			admin = append(admin, id)
+		default:
+			return nil, common.ErrBadRequest("invalid page id type")
+		}
+	}
+	do := u.WithContext(ctx).Omit(u.Content)
+	if len(owner) > 0 {
+		do = do.Or(u.Pid.In(owner...))
+	}
+	if len(readonly) > 0 {
+		do = do.Or(u.ReadonlyPid.In(readonly...))
+	}
+	if len(edit) > 0 {
+		do = do.Or(u.EditPid.In(edit...))
+	}
+	if len(admin) > 0 {
+		do = do.Or(u.AdminPid.In(admin...))
+	}
+	pages, err := do.Find()
+	if err != nil {
+		return nil, transGormErr(err)
+	}
+	lookup := make(map[string]bool, len(pageIds))
+	for _, id := range pageIds {
+		lookup[id] = true
+	}
+	for _, page := range pages {
+		// Map through every entry id this row can answer. Different id types
+		// for the same page may both sit in one space and must share one row.
+		for _, id := range []string{page.Pid, page.ReadonlyPid, page.EditPid, page.AdminPid} {
+			if lookup[id] {
+				result[id] = page
+			}
+		}
+	}
+	return result, nil
+}
+
 func (*pageImpl) MustBeYourPage(ctx context.Context, uid int64, pageIds []string, tx ...*query.Query) error {
 	u := Q.Page
 	if len(tx) > 0 {
@@ -295,8 +357,10 @@ func (*pageImpl) UnlinkPageByType(ctx context.Context, uid int64, ownerPid strin
 		u = tx[0].Page
 	}
 
-	// 首先验证所有权并获取页面
-	page, err := u.WithContext(ctx).Where(u.UID.Eq(uid), u.Pid.Eq(ownerPid)).First()
+	// 首先验证所有权并获取页面。锁行与并发加入时的 GetPageBrief FOR UPDATE
+	// 互斥：撤销提交前开始的加入会在锁释放后重新读到失效链接，撤销提交后
+	// 开始的加入直接查不到，任何入口都不可能在撤销后仍解析出页面内容。
+	page, err := u.WithContext(ctx).Clauses(clause.Locking{Strength: "UPDATE"}).Where(u.UID.Eq(uid), u.Pid.Eq(ownerPid)).First()
 	if err != nil {
 		return "", transGormErr(err)
 	}
