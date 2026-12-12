@@ -29,8 +29,8 @@ const (
 	DefaultPendingStatus = "pending"
 	DefaultSettledStatus = "settled"
 
-	batchStatusRunning     = "running"
-	batchStatusCompleted   = "completed"
+	batchStatusRunning    = "running"
+	batchStatusCompleted  = "completed"
 	batchStatusRolledBack = "rolled_back"
 
 	batchNotifPending = "pending"
@@ -63,14 +63,14 @@ var (
 
 // Batch error codes surfaced on *BatchSettleError.Code.
 const (
-	BatchCodeInvalidRequest    = "invalid_request"
-	BatchCodeTooLarge          = "too_large"
-	BatchCodeConflict          = "conflict"
-	BatchCodeDatabase          = "database_error"
-	BatchCodeNotification      = "notification_failed"
-	BatchCodeCanceled          = "canceled"
-	BatchCodeRollbackFailed    = "rollback_failed"
-	BatchCodeResumeFailed      = "resume_failed"
+	BatchCodeInvalidRequest = "invalid_request"
+	BatchCodeTooLarge       = "too_large"
+	BatchCodeConflict       = "conflict"
+	BatchCodeDatabase       = "database_error"
+	BatchCodeNotification   = "notification_failed"
+	BatchCodeCanceled       = "canceled"
+	BatchCodeRollbackFailed = "rollback_failed"
+	BatchCodeResumeFailed   = "resume_failed"
 )
 
 var (
@@ -195,13 +195,13 @@ type BatchOrderResult struct {
 
 // BatchSettleResult is the outcome of a batch settlement.
 type BatchSettleResult struct {
-	BatchID           string              `json:"batch_id"`
-	Status            string              `json:"status"`
-	Total             int                 `json:"total"`
-	Settled           int                 `json:"settled"`
-	EmailsSent        int                 `json:"emails_sent"`
-	EmailsAlreadySent int                 `json:"emails_already_sent"`
-	Replayed          bool                `json:"replayed"`
+	BatchID           string             `json:"batch_id"`
+	Status            string             `json:"status"`
+	Total             int                `json:"total"`
+	Settled           int                `json:"settled"`
+	EmailsSent        int                `json:"emails_sent"`
+	EmailsAlreadySent int                `json:"emails_already_sent"`
+	Replayed          bool               `json:"replayed"`
 	Orders            []BatchOrderResult `json:"orders"`
 }
 
@@ -412,7 +412,7 @@ func (s *BatchSettler) Settle(ctx context.Context, req BatchSettleRequest) (resu
 					items[i].OriginalAmount = v
 				}
 			}
-			items[i].SettledAmount = roundMoney(items[i].OriginalAmount*(1-cfg.DiscountRate))
+			items[i].SettledAmount = roundMoney(items[i].OriginalAmount * (1 - cfg.DiscountRate))
 			items[i].SettledAmountText = formatMoney(items[i].SettledAmount)
 		}
 		if err := s.applySettlementWrite(ctx, cfg, batchID, items, req.TenantConfig); err != nil {
@@ -557,12 +557,12 @@ func sendSettlementNotification(ctx context.Context, deps *StepDeps, cfg BatchSe
 	}
 	pCtx := NewPipelineContext()
 	pCtx.Set("order", map[string]any{
-		"id":               it.OrderID,
-		"email":            it.Email,
-		"original_amount":  formatMoney(it.OriginalAmount),
-		"settled_amount":   formatMoney(it.SettledAmount),
-		"discount_rate":    cfg.DiscountRate,
-		"amount":           formatMoney(it.SettledAmount),
+		"id":              it.OrderID,
+		"email":           it.Email,
+		"original_amount": formatMoney(it.OriginalAmount),
+		"settled_amount":  formatMoney(it.SettledAmount),
+		"discount_rate":   cfg.DiscountRate,
+		"amount":          formatMoney(it.SettledAmount),
 	})
 	if err := ExecuteEmailSend(ctx, step, pCtx, deps); err != nil {
 		return err
@@ -611,10 +611,10 @@ func (s *BatchSettler) planAndWriteNewBatch(ctx context.Context, cfg BatchSettle
 			return nil, fmt.Errorf("order %s amount: %w", id, err)
 		}
 		items = append(items, batchItem{
-			OrderID:        id,
-			Email:          email,
-			OriginalStatus: status,
-			OriginalAmount: original,
+			OrderID:            id,
+			Email:              email,
+			OriginalStatus:     status,
+			OriginalAmount:     original,
 			OriginalAmountText: strconv.FormatFloat(original, 'g', -1, 64),
 		})
 	}
