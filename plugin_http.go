@@ -2,6 +2,7 @@ package betterauth
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -180,14 +181,20 @@ func (s *Server) executePluginPipeline(
 			}
 		}
 	}
-	if response, err := s.runRequestHooks(s.plugins.before, hookContext); response != nil || err != nil {
-		return hookContext, response, false, err
+	// Core session transitions (refresh/sign-out) defer their before-hooks to
+	// the per-token lane, where the snapshot they read is the same state the
+	// endpoint commits. The hooks therefore cannot observe a session that a
+	// concurrent lane holder is about to rotate or revoke.
+	if !(core && isSessionTransitionPath(relative)) {
+		if response, err := s.runRequestHooks(s.plugins.before, hookContext); response != nil || err != nil {
+			return hookContext, response, false, err
+		}
 	}
 	if err := syncHookRequest(hookContext, bodyWasJSON); err != nil {
 		return hookContext, nil, false, err
 	}
 	if core {
-		s.serveCoreHTTP(capture, r)
+		s.serveCoreHTTP(capture, r.WithContext(withHookContext(r.Context(), hookContext)))
 		return hookContext, capture.response(), true, nil
 	}
 	hookContext.PluginID = pluginEndpoint.pluginID
@@ -295,8 +302,13 @@ func (s *Server) newHookContext(
 		},
 		MaxPasswordBytes: s.cfg.MaxPasswordBytes,
 	}
-	if session, user, _, err := s.sessionFromRequest(r.Context(), r); err == nil {
-		context.Session, context.User = &session, &user
+	// Core session transitions resolve the session inside the per-token lane
+	// immediately before their before-hooks run, so an eager resolution here
+	// would only duplicate the read and could go stale under concurrency.
+	if !isSessionTransitionPath(path) {
+		if session, user, _, err := s.sessionFromRequest(r.Context(), r); err == nil {
+			context.Session, context.User = &session, &user
+		}
 	}
 	contentType := strings.ToLower(strings.TrimSpace(strings.Split(r.Header.Get("Content-Type"), ";")[0]))
 	if r.Body == nil ||
@@ -349,18 +361,20 @@ func syncHookRequest(context *HookContext, bodyWasJSON bool) error {
 
 func (s *Server) runRequestHooks(
 	hooks []compiledRequestHook,
-	context *HookContext,
+	hookContext *HookContext,
 ) (*PluginResponse, error) {
 	for _, hook := range hooks {
-		matched, err := callHookMatcher(hook.pluginID, hook.matcher, context)
+		matched, err := callHookMatcher(hook.pluginID, hook.matcher, hookContext)
 		if err != nil {
 			return nil, err
 		}
 		if !matched {
 			continue
 		}
-		context.PluginID = hook.pluginID
-		response, err := callRequestHook(hook, context)
+		hookContext.PluginID = hook.pluginID
+		response, err := s.withHookTimeout(hookContext, func() (*PluginResponse, error) {
+			return callRequestHook(hook, hookContext)
+		})
 		if err != nil || response != nil {
 			return response, err
 		}
@@ -370,20 +384,22 @@ func (s *Server) runRequestHooks(
 
 func (s *Server) runResponseHooks(
 	hooks []compiledResponseHook,
-	context *HookContext,
+	hookContext *HookContext,
 	response *PluginResponse,
 ) error {
 	for _, hook := range hooks {
-		matched, err := callHookMatcher(hook.pluginID, hook.matcher, context)
+		matched, err := callHookMatcher(hook.pluginID, hook.matcher, hookContext)
 		if err != nil {
 			return err
 		}
 		if !matched {
 			continue
 		}
-		context.PluginID = hook.pluginID
-		context.Response = response
-		if err := callResponseHook(hook, context, response); err != nil {
+		hookContext.PluginID = hook.pluginID
+		hookContext.Response = response
+		if err := s.withHookTimeoutResponse(hookContext, func() error {
+			return callResponseHook(hook, hookContext, response)
+		}); err != nil {
 			return err
 		}
 		if err := s.validatePluginResponse(response); err != nil {
@@ -391,6 +407,54 @@ func (s *Server) runResponseHooks(
 		}
 	}
 	return nil
+}
+
+// withHookTimeout bounds a request hook so a hanging plugin cannot keep the
+// request's session transition open indefinitely. A deadline failure aborts
+// the request; storage work already committed by a core handler is not rolled
+// back, and the response pipeline reconciles the hook snapshot with the
+// committed state instead of leaving a half-rotated session.
+func (s *Server) withHookTimeout(
+	hookContext *HookContext,
+	invoke func() (*PluginResponse, error),
+) (*PluginResponse, error) {
+	original := hookContext.Context
+	timeout, cancel := context.WithTimeout(original, s.cfg.PluginHookTimeout)
+	hookContext.Context = timeout
+	defer func() {
+		cancel()
+		hookContext.Context = original
+	}()
+	response, err := invoke()
+	if isHookDeadlineExceeded(timeout, err) {
+		return nil, fmt.Errorf("betterauth: plugin request hook timed out: %w", err)
+	}
+	return response, err
+}
+
+func (s *Server) withHookTimeoutResponse(
+	hookContext *HookContext,
+	invoke func() error,
+) error {
+	original := hookContext.Context
+	timeout, cancel := context.WithTimeout(original, s.cfg.PluginHookTimeout)
+	hookContext.Context = timeout
+	defer func() {
+		cancel()
+		hookContext.Context = original
+	}()
+	err := invoke()
+	if isHookDeadlineExceeded(timeout, err) {
+		return fmt.Errorf("betterauth: plugin response hook timed out: %w", err)
+	}
+	return err
+}
+
+func isHookDeadlineExceeded(timeout context.Context, err error) bool {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	return timeout.Err() == context.DeadlineExceeded
 }
 
 func (s *Server) runPluginRateLimits(context *HookContext) error {

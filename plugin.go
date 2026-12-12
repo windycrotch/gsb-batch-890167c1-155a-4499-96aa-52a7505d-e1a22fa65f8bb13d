@@ -202,6 +202,17 @@ type HookContext struct {
 	AccountProviderInUse func(string) (bool, error)
 	BackgroundTasks      BackgroundTaskRunner
 	bodyDecodeError      error
+	// sessionTransition records the durably committed session transition of
+	// the current core request (refresh rotation). It is request-scoped and
+	// unexported: plugins only observe its result through Session and User.
+	sessionTransition *SessionResult
+}
+
+// publishSessionTransition records the committed transition so response hooks
+// read the new session and user rather than the token presented on the wire.
+func (ctx *HookContext) publishSessionTransition(result SessionResult) {
+	copyResult := result
+	ctx.sessionTransition = &copyResult
 }
 
 // CheckPasswordNotTooLong returns the PASSWORD_TOO_LONG error when password is

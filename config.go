@@ -139,9 +139,14 @@ type Config struct {
 	DeleteUserTTL           time.Duration
 	OAuthStateTTL           time.Duration
 	ProviderTimeout         time.Duration
-	MaxRequestBytes         int64
-	MinPasswordBytes        int
-	MaxPasswordBytes        int
+	// PluginHookTimeout bounds a single plugin request or response hook
+	// invocation. A hook that exceeds the deadline fails its request but can
+	// never interrupt an already-committed storage transaction, so session
+	// rotations cannot stay half-applied. Zero selects the default.
+	PluginHookTimeout time.Duration
+	MaxRequestBytes   int64
+	MinPasswordBytes  int
+	MaxPasswordBytes  int
 	// TrustProxyHeaders permits X-Forwarded-For only for rate-limit/audit IP
 	// attribution. PublicURL, callback URLs, cookies, and origin authority are
 	// always derived from explicit configuration, never forwarded host/proto.
@@ -321,6 +326,12 @@ func (cfg Config) normalized() (Config, trustedOriginPolicy, map[string]struct{}
 	}
 	if cfg.ProviderTimeout < time.Second || cfg.ProviderTimeout > time.Minute {
 		return cfg, trustedOriginPolicy{}, nil, fmt.Errorf("betterauth: provider timeout is out of bounds")
+	}
+	if cfg.PluginHookTimeout == 0 {
+		cfg.PluginHookTimeout = 5 * time.Second
+	}
+	if cfg.PluginHookTimeout < 50*time.Millisecond || cfg.PluginHookTimeout > 30*time.Second {
+		return cfg, trustedOriginPolicy{}, nil, fmt.Errorf("betterauth: plugin hook timeout is out of bounds")
 	}
 	for name, value := range map[string]time.Duration{
 		"password reset TTL":     cfg.PasswordResetTTL,

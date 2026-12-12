@@ -23,6 +23,7 @@ type Server struct {
 	handler        http.Handler
 	schemaChecker  SchemaChecker
 	schemaGate     schemaGate
+	lanes          *sessionLanes
 }
 
 func New(cfg Config) (*Server, error) {
@@ -44,6 +45,7 @@ func New(cfg Config) (*Server, error) {
 		allowedReturns: returns,
 		plugins:        plugins,
 		schemaChecker:  checker,
+		lanes:          newSessionLanes(),
 	}
 	server.handler = http.HandlerFunc(server.serveHTTP)
 	return server, nil
@@ -140,6 +142,9 @@ func (s *Server) serveCoreHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if err := handler(w, r); err != nil {
+		if errors.Is(err, errHookShortCircuit) {
+			return
+		}
 		writeError(w, requestID, err)
 	}
 }

@@ -4,6 +4,24 @@ All notable changes are documented here. Releases follow Semantic Versioning.
 
 ## [Unreleased]
 
+### Changed
+
+- Concurrent session refresh and sign-out requests carrying the same token
+  now serialize through fixed per-token lanes so they converge to one terminal
+  state: a refresh race allows exactly one rotation, losers receive the
+  generic unauthorized result and leave no orphan session, and a sign-out
+  against an already-invalid session still succeeds and clears the cookie.
+  Third-party end-session discovery can no longer block local revocation.
+  Plugin before/after hooks observe the session, user and failure reason that
+  match the request's finally persisted state, and hook execution is bounded
+  by the new `Config.PluginHookTimeout`. See ADR 0023.
+
+### Added
+
+- `Config.PluginHookTimeout` bounds individual plugin hook invocations
+  (default 5s, allowed range 50ms–30s); a hook deadline aborts the request
+  without leaving a session half-rotated.
+
 ## [1.1.0] - 2026-10-12
 
 This release tracks Better Auth TypeScript **1.7.7**. It adds the
