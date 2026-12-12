@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -18,11 +19,32 @@ const (
 	updateInterval = time.Second * 5
 )
 
+// ErrCancelled is returned by Run when the encoder process was stopped because
+// the job generation was cancelled.
+var ErrCancelled = errors.New("ffmpeg cancelled")
+
+// ProgressSnapshot is a concurrency-safe copy of the latest parsed encoder
+// progress counters.
+type ProgressSnapshot struct {
+	Frame   int
+	FPS     float64
+	Speed   string
+	OutTime string
+}
+
 // FFmpeg struct.
 type FFmpeg struct {
 	Progress    progress
 	cmd         *exec.Cmd
 	isCancelled bool
+
+	// mu guards Progress counters, cmd and isCancelled, which are written by
+	// the stdout scanner and the Cancel call and read by progress samplers.
+	mu sync.RWMutex
+
+	// finishOnce makes stopping the internal progress ticker idempotent across
+	// all Run return paths (including cancellation).
+	finishOnce sync.Once
 }
 
 type progress struct {
@@ -126,6 +148,11 @@ func (f *FFmpeg) Run(input, output, data string) error {
 		return err
 	}
 
+	// The internal ticker only logs; its quit channel is owned here and always
+	// closed exactly once when Run returns, including the cancel path.
+	f.Progress.quit = make(chan struct{})
+	defer f.finish()
+
 	// Send progress updates.
 	go f.trackProgress()
 
@@ -134,22 +161,45 @@ func (f *FFmpeg) Run(input, output, data string) error {
 
 	err = f.cmd.Wait()
 	if err != nil {
-		if f.isCancelled {
-			return errors.New("cancelled")
+		if f.wasCancelled() {
+			return ErrCancelled
 		}
-		f.finish()
 		return err
 	}
-	f.finish()
 	return nil
+}
+
+// wasCancelled reports whether Cancel was requested.
+func (f *FFmpeg) wasCancelled() bool {
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	return f.isCancelled
+}
+
+// Snapshot returns a consistent copy of the parsed progress counters.
+func (f *FFmpeg) Snapshot() ProgressSnapshot {
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	return ProgressSnapshot{
+		Frame:   f.Progress.Frame,
+		FPS:     f.Progress.FPS,
+		Speed:   f.Progress.Speed,
+		OutTime: f.Progress.OutTime,
+	}
 }
 
 // Cancel stops an FFmpeg job from running.
 func (f *FFmpeg) Cancel() {
 	log.Warn("killing ffmpeg process")
+	f.mu.Lock()
 	f.isCancelled = true
-	if err := f.cmd.Process.Kill(); err != nil {
-		log.Warn("failed to kill process: ", err)
+	cmd := f.cmd
+	f.mu.Unlock()
+
+	if cmd != nil && cmd.Process != nil {
+		if err := cmd.Process.Kill(); err != nil {
+			log.Warn("failed to kill process: ", err)
+		}
 	}
 	log.Warn("killed ffmpeg process")
 }
@@ -173,8 +223,13 @@ func (f *FFmpeg) updateProgress(stdout io.ReadCloser) {
 }
 
 func (f *FFmpeg) setProgressParts(parts []string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	for i := 0; i < len(parts); i++ {
 		progressSplit := strings.Split(parts[i], "=")
+		if len(progressSplit) < 2 {
+			continue
+		}
 		k := progressSplit[0]
 		v := progressSplit[1]
 
@@ -213,7 +268,6 @@ func (f *FFmpeg) setProgressParts(parts []string) {
 }
 
 func (f *FFmpeg) trackProgress() {
-	f.Progress.quit = make(chan struct{})
 	ticker := time.NewTicker(updateInterval)
 
 	for {
@@ -222,13 +276,17 @@ func (f *FFmpeg) trackProgress() {
 			ticker.Stop()
 			return
 		case <-ticker.C:
-			// log.Info((f.Progress)
+			// Progress is consumed via Snapshot() by the worker's sampler.
 		}
 	}
 }
 
 func (f *FFmpeg) finish() {
-	close(f.Progress.quit)
+	f.finishOnce.Do(func() {
+		if f.Progress.quit != nil {
+			close(f.Progress.quit)
+		}
+	})
 }
 
 // Utilities for parsing ffmpeg options.

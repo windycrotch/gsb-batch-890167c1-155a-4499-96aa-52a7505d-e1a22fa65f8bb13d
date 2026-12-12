@@ -10,6 +10,8 @@ database_port: 5432
 database_user: postgres
 database_password: postgres
 database_name: openencoder
+database_max_open_conns: 50
+database_max_idle_conns: 10
 worker_namespace: openencoder
 worker_job_name: encode
 worker_concurrency: 1

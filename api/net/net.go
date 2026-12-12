@@ -20,5 +20,4 @@ const (
 var (
 	EndpointDigitalOceanSpacesRegion = func(region string) string { return region + EndpointDigitalOceanSpaces }
 	EndpointAmazonAWSRegion          = func(region string) string { return "s3." + region + EndpointAmazonAWS }
-	progressCh                       chan struct{}
 )

@@ -71,6 +71,11 @@ func NewServer(serverCfg Config) {
 	}
 	enqueuer = work.NewEnqueuer(serverCfg.Namespace, redisPool)
 
+	// Wire the job lifecycle service to the shared PostgreSQL pool and the
+	// Redis queue. Handlers resolve the service through currentJobService so
+	// tests can replace it with an in-memory implementation.
+	SetJobService(NewProductionJobService(enqueuer, serverCfg.JobName))
+
 	// Setup server.
 	r := gin.New()
 	r.Use(gin.Logger())

@@ -1,7 +1,7 @@
 package net
 
 import (
-	"fmt"
+	"context"
 	"net/url"
 	"os"
 	"path"
@@ -53,7 +53,7 @@ func NewS3(config S3Config) *S3 {
 }
 
 // Download downloads source files from S3.
-func (s *S3) Download(job types.Job) error {
+func (s *S3) Download(ctx context.Context, job types.Job, report ProgressFunc) error {
 	log.Info("downloading from S3: ", job.Source)
 
 	// Open file for writing.
@@ -61,6 +61,7 @@ func (s *S3) Download(job types.Job) error {
 	if err != nil {
 		return err
 	}
+	defer file.Close()
 
 	// Create session and client.
 	sess, err := session.NewSession(&aws.Config{
@@ -69,7 +70,7 @@ func (s *S3) Download(job types.Job) error {
 		Credentials: credentials.NewStaticCredentials(s.Config.AccessKey, s.Config.SecretKey, ""),
 	})
 	if err != nil {
-		panic(err)
+		return err
 	}
 	s3Client := s3.New(sess)
 	downloader := s3manager.NewDownloader(sess)
@@ -79,7 +80,7 @@ func (s *S3) Download(job types.Job) error {
 
 	size, err := getFileSize(s3Client, s.Config.InboundBucket, key)
 	if err != nil {
-		panic(err)
+		return err
 	}
 	log.Println("starting download, size: ", byteCountDecimal(size))
 
@@ -90,78 +91,65 @@ func (s *S3) Download(job types.Job) error {
 		Key:    aws.String(key),
 	}
 
+	// Per-transfer progress sampler; stopped before the function returns so
+	// callbacks never outlive the transfer.
+	stopSampler := startProgressSampler(time.Second, func() float64 {
+		if s.Writer == nil || s.Writer.size <= 0 {
+			return 0
+		}
+		return float64(s.Writer.written) * 100 / float64(s.Writer.size)
+	}, report)
+	defer stopSampler()
+
 	// Download file to local.
-	go s.trackProgress("download")
 	if _, err = downloader.Download(s.Writer, &objInput); err != nil {
 		log.Printf("download failed! deleting file: %s", file.Name())
-		os.Remove(file.Name())
-		panic(err)
+		_ = os.Remove(file.Name())
+		return err
 	}
-	file.Close()
-
-	s.finish()
-	return err
-}
-
-func (s *S3) trackProgress(t string) {
-	s.Progress.quit = make(chan struct{})
-	ticker := time.NewTicker(1 * time.Second)
-
-	for {
-		select {
-		case <-s.Progress.quit:
-			ticker.Stop()
-			return
-		case <-ticker.C:
-			if t == "download" {
-				// Download progress.
-				s.Progress.Progress = float32(s.Writer.written*100) / float32(s.Writer.size)
-			} else if t == "upload" {
-				// Upload progress.
-				s.Progress.Progress = float32(s.Reader.read*100/2) / float32(s.Reader.size) // Upload.
-			}
-
-		}
-	}
-}
-
-func (s *S3) finish() {
-	close(s.Progress.quit)
+	_ = file.Sync()
+	return nil
 }
 
 // Upload uploads a file to S3.
-func (s *S3) Upload(job types.Job) error {
+func (s *S3) Upload(ctx context.Context, job types.Job, report ProgressFunc) error {
 	log.Info("uploading files to S3: ", job.Destination)
 	defer log.Info("upload complete")
 
 	// Get list of files in output dir.
 	filelist := []string{}
-	filepath.Walk(path.Dir(job.LocalSource)+"/dst", func(path string, f os.FileInfo, err error) error {
-		if isDirectory(path) {
+	_ = filepath.Walk(path.Dir(job.LocalSource)+"/dst", func(p string, f os.FileInfo, err error) error {
+		if err != nil || f == nil {
 			return nil
 		}
-		filelist = append(filelist, path)
+		if isDirectory(p) {
+			return nil
+		}
+		filelist = append(filelist, p)
 		return nil
 	})
 
-	s.uploadDir(filelist, job)
+	return s.uploadDir(ctx, filelist, job, report)
+}
+
+func (s *S3) uploadDir(ctx context.Context, filelist []string, job types.Job, report ProgressFunc) error {
+	for _, file := range filelist {
+		if err := s.uploadFile(ctx, file, job, report); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
-func (s *S3) uploadDir(filelist []string, job types.Job) {
-	for _, file := range filelist {
-		s.uploadFile(file, job)
-	}
-}
-
-func (s *S3) uploadFile(path string, job types.Job) error {
+func (s *S3) uploadFile(_ context.Context, filePath string, job types.Job, report ProgressFunc) error {
 	log.Info("uploading file to S3.", job.Destination)
 
 	// Open source path file.
-	file, err := os.Open(path)
+	file, err := os.Open(filePath)
 	if err != nil {
 		return err
 	}
+	defer file.Close()
 
 	fileInfo, err := file.Stat()
 	if err != nil {
@@ -171,20 +159,29 @@ func (s *S3) uploadFile(path string, job types.Job) error {
 
 	// Set key.
 	parsedURL, _ := url.Parse(job.Destination)
-	key := parsedURL.Path + filepath.Base(path)
+	key := parsedURL.Path + filepath.Base(filePath)
 
 	s.Reader = &ProgressReader{
 		fp:   file,
 		size: fileInfo.Size(),
 	}
 
-	go s.trackProgress("upload")
+	stopSampler := startProgressSampler(time.Second, func() float64 {
+		if s.Reader == nil || s.Reader.size <= 0 {
+			return 0
+		}
+		return float64(s.Reader.read) * 100 / float64(s.Reader.size)
+	}, report)
+	defer stopSampler()
 
 	sess, err := session.NewSession(&aws.Config{
 		Endpoint:    aws.String(s.Config.Endpoint),
 		Region:      aws.String(s.Config.Region),
 		Credentials: credentials.NewStaticCredentials(s.Config.AccessKey, s.Config.SecretKey, ""),
 	})
+	if err != nil {
+		return err
+	}
 	uploader := s3manager.NewUploader(sess, func(u *s3manager.Uploader) {
 		u.PartSize = 5 * 1024 * 1024
 		u.LeavePartsOnError = true
@@ -198,7 +195,6 @@ func (s *S3) uploadFile(path string, job types.Job) error {
 	if err != nil {
 		return err
 	}
-	file.Close()
 	return nil
 }
 
@@ -209,6 +205,9 @@ func (s *S3) S3ListFiles(prefix string) (*s3.ListObjectsV2Output, error) {
 		Region:      aws.String(s.Config.Region),
 		Credentials: credentials.NewStaticCredentials(s.Config.AccessKey, s.Config.SecretKey, ""),
 	})
+	if err != nil {
+		return nil, err
+	}
 	svc := s3.New(sess)
 
 	resp, err := svc.ListObjectsV2(
@@ -216,8 +215,7 @@ func (s *S3) S3ListFiles(prefix string) (*s3.ListObjectsV2Output, error) {
 			Bucket:    aws.String(s.Config.InboundBucket),
 			Delimiter: aws.String("/"),
 			Prefix:    aws.String(prefix),
-		},
-	)
+		})
 	return resp, err
 }
 
@@ -228,6 +226,9 @@ func (s *S3) GetPresignedURL(job types.Job) (string, error) {
 		Region:      aws.String(s.Config.Region),
 		Credentials: credentials.NewStaticCredentials(s.Config.AccessKey, s.Config.SecretKey, ""),
 	})
+	if err != nil {
+		return "", err
+	}
 	svc := s3.New(sess)
 
 	parsedURL, _ := url.Parse(job.Source)
@@ -244,26 +245,20 @@ func (s *S3) GetPresignedURL(job types.Job) (string, error) {
 	return urlStr, err
 }
 
-func isDirectory(path string) bool {
-	fd, err := os.Stat(path)
+func isDirectory(filePath string) bool {
+	fd, err := os.Stat(filePath)
 	if err != nil {
 		log.Error(err)
-		os.Exit(2)
-	}
-	switch mode := fd.Mode(); {
-	case mode.IsDir():
-		return true
-	case mode.IsRegular():
 		return false
 	}
-	return false
+	return fd.Mode().IsDir()
 }
 
 func getEndpoint(provider, region string) string {
 	if strings.ToUpper(provider) == types.Custom {
 		db := data.New()
 		endpoint, err := db.Settings.GetSetting(types.S3Endpoint)
-		if err != nil {
+		if err != nil || endpoint == nil {
 			return ""
 		}
 		return endpoint.Value
@@ -271,25 +266,4 @@ func getEndpoint(provider, region string) string {
 		return EndpointDigitalOceanSpacesRegion(region)
 	}
 	return EndpointAmazonAWSRegion(region)
-}
-
-func trackTransferProgress(encodeID int64, s3 *S3) {
-	db := data.New()
-	progressCh = make(chan struct{})
-	ticker := time.NewTicker(ProgressInterval)
-
-	for {
-		select {
-		case <-progressCh:
-			ticker.Stop()
-			return
-		case <-ticker.C:
-			log.Info("transfer progress: ", s3.Progress.Progress)
-			err := db.Jobs.UpdateTransferProgressByID(encodeID, float64(s3.Progress.Progress))
-			fmt.Println(float64(s3.Progress.Progress))
-			if err != nil {
-				log.Error(err)
-			}
-		}
-	}
 }

@@ -11,3 +11,7 @@ vendor/
 .vscode/
 examples/
 data/
+# The Go data-access package lives under api/data and must be shipped even
+# though the generic data/ rule ignores directories named data.
+!api/data/
+!api/data/**

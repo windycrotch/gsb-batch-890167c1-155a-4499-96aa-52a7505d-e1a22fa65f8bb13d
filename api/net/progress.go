@@ -5,10 +5,45 @@ import (
 	"io"
 	"os"
 	"sync/atomic"
+	"time"
 
 	"github.com/aws/aws-sdk-go/aws"
 	"github.com/aws/aws-sdk-go/service/s3"
 )
+
+// ProgressFunc receives stage-relative transfer progress in [0,100]. It is
+// invoked from a sampler goroutine and must be safe for concurrent use by the
+// caller (the worker's monotonic gate is mutex-protected).
+type ProgressFunc func(percent float64)
+
+// startProgressSampler periodically samples a 0..100 fraction and forwards it
+// to report. The returned stop function signals the sampler and blocks until
+// it has exited, so no callback can race with transfer teardown.
+func startProgressSampler(interval time.Duration, sample func() float64, report ProgressFunc) func() {
+	done := make(chan struct{})
+	stopped := make(chan struct{})
+
+	go func() {
+		defer close(stopped)
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-done:
+				return
+			case <-ticker.C:
+				if report != nil && sample != nil {
+					report(sample())
+				}
+			}
+		}
+	}()
+
+	return func() {
+		close(done)
+		<-stopped
+	}
+}
 
 // ProgressWriter tracks the download progress.
 type ProgressWriter struct {

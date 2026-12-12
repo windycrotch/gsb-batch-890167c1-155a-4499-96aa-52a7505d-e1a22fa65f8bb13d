@@ -27,16 +27,14 @@ func healthHandler(c *gin.Context) {
 		redisHealth = OK
 	)
 
-	// Check database health.
+	// Check database health. ConnectDB returns the process-wide shared pool;
+	// it must not be closed here.
 	db, err := data.ConnectDB()
-	if err != nil {
+	if err != nil || db == nil {
+		dbHealth = NOK
+	} else if err := db.Ping(); err != nil {
 		dbHealth = NOK
 	}
-	err = db.Ping()
-	if err != nil {
-		dbHealth = NOK
-	}
-	defer db.Close()
 
 	// Check Redis health.
 	conn, err := redis.Dial("tcp", fmt.Sprintf("%s:%d", config.Get().RedisHost, config.Get().RedisPort))

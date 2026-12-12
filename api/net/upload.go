@@ -1,38 +1,35 @@
 package net
 
 import (
+	"context"
 	"errors"
 
-	"github.com/alfg/openencoder/api/data"
 	"github.com/alfg/openencoder/api/types"
 )
 
 // Upload uploads a job based on the driver setting.
-func Upload(job types.Job) error {
-	db := data.New()
+//
+// report receives stage-relative transfer progress in [0,100]; the caller maps
+// it onto the job-wide monotonic scale and fences the write by generation.
+func Upload(ctx context.Context, job types.Job, report ProgressFunc) error {
+	db := newData()
 	driver, err := db.Settings.GetSetting(types.StorageDriver)
-	if err != nil {
+	if err != nil || driver == nil {
 		return errors.New("no driver set")
 	}
 
 	if driver.Value == "s3" {
-		if err := s3Upload(job); err != nil {
-			return err
-		}
-		return nil
+		return s3Upload(ctx, job, report)
 	} else if driver.Value == "ftp" {
-		if err := ftpUpload(job); err != nil {
-			return err
-		}
-		return nil
+		return ftpUpload(job)
 	}
 	return errors.New("no driver set")
 }
 
 // GetUploader gets the upload function.
-func s3Upload(job types.Job) error {
+func s3Upload(ctx context.Context, job types.Job, report ProgressFunc) error {
 	// Get credentials from settings.
-	db := data.New()
+	db := newData()
 	settings := db.Settings.GetSettings()
 
 	config := S3Config{
@@ -44,25 +41,13 @@ func s3Upload(job types.Job) error {
 		OutboundBucket: types.GetSetting(types.S3OutboundBucket, settings),
 	}
 
-	// Get job data.
-	j, err := db.Jobs.GetJobByGUID(job.GUID)
-	if err != nil {
-		log.Error(err)
-		return err
-	}
-	encodeID := j.EncodeID
-
 	s3 := NewS3(config)
-	go trackTransferProgress(encodeID, s3)
-	err = s3.Upload(job)
-	close(progressCh)
-
-	return err
+	return s3.Upload(ctx, job, report)
 }
 
 // GetFTPUploader sets the FTP upload function.
 func ftpUpload(job types.Job) error {
-	db := data.New()
+	db := newData()
 	settings := db.Settings.GetSettings()
 
 	addr := types.GetSetting(types.FTPAddr, settings)
@@ -70,6 +55,5 @@ func ftpUpload(job types.Job) error {
 	pass := types.GetSetting(types.FTPPassword, settings)
 
 	f := NewFTP(addr, user, pass)
-	err := f.Upload(job)
-	return err
+	return f.Upload(job)
 }

@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"syscall"
+	"time"
 
 	"github.com/alfg/openencoder/api/config"
 	"github.com/alfg/openencoder/api/data"
@@ -15,17 +17,27 @@ import (
 
 var log = logging.Log
 
+// StaleJobTimeout is how long an intermediate job may go without a heartbeat
+// before the periodic reaper considers its owner dead. Heartbeats are written
+// every CancelPollInterval while a run is alive, so this is deliberately much
+// larger.
+const StaleJobTimeout = 2 * time.Minute
+
+// RecoveryInterval controls how often the periodic stale sweep runs.
+const RecoveryInterval = 30 * time.Second
+
 // Context defines the job context to be passed to the worker.
 type Context struct {
 	GUID        string
 	Preset      string
 	Source      string
 	Destination string
+	Attempt     int64
 }
 
 // Log worker middleware for logging job.
 func (c *Context) Log(job *work.Job, next work.NextMiddlewareFunc) error {
-	log.Infof("worker: starting job %s\n", job.Name)
+	log.Infof("worker: starting job %s", job.Name)
 	return next()
 }
 
@@ -55,46 +67,42 @@ func (c *Context) FindJob(job *work.Job, next work.NextMiddlewareFunc) error {
 			return err
 		}
 	}
+	if _, ok := job.Args["attempt"]; ok {
+		c.Attempt = job.ArgInt64("attempt")
+		if err := job.ArgError(); err != nil {
+			return err
+		}
+	}
 	return next()
 }
 
-// SendJob worker handler for running job.
+// SendJob worker handler for running job. It always returns nil: all job
+// outcomes (including failures and cancellations) are persisted by the runner,
+// and returning an error would make the queue retry the message and risk a
+// second execution stream.
 func (c *Context) SendJob(job *work.Job) error {
 	guid := job.ArgString("guid")
 	preset := job.ArgString("preset")
 	source := job.ArgString("source")
 	destination := job.ArgString("destination")
+	attempt := int64(0)
+	if _, ok := job.Args["attempt"]; ok {
+		attempt = job.ArgInt64("attempt")
+	}
 
 	j := types.Job{
 		GUID:        guid,
 		Preset:      preset,
 		Source:      source,
 		Destination: destination,
+		Attempt:     attempt,
 	}
 
-	// Check if job is cancelled.
-	db := data.New()
-	jobStatus, _ := db.Jobs.GetJobStatusByGUID(guid)
-	if jobStatus == types.JobCancelled {
-		return nil
-	}
-
-	// Start job.
+	// Ownership claim and the full fenced pipeline happen inside runEncodeJob.
 	runEncodeJob(j)
-	log.Infof("worker: completed %s!\n", j.Preset)
+	log.Infof("worker: message handled guid=%s attempt=%d", guid, attempt)
 	return nil
 }
-
-func startJob(id int, j types.Job) {
-	log.Infof("worker: started %s\n", j.Preset)
-
-	// runWorkflow(j)
-	log.Infof("worker: completed %s!\n", j.Preset)
-}
-
-// func (c *Context) Export(job *work.Job) error {
-// 	return nil
-// }
 
 // Config defines configuration for creating a NewWorker.
 type Config struct {
@@ -109,8 +117,15 @@ type Config struct {
 
 // NewWorker creates a new worker instance to listen and process jobs in the queue.
 func NewWorker(workerCfg Config) {
+	store := dataPipelineStore{d: data.New()}
+	workDir := config.Get().WorkDirectory
 
-	// Make a redis pool
+	// Startup recovery: jobs left in an intermediate state by the previous
+	// process are moved to the restartable error state (never completed) and
+	// their leftover temp directories are removed.
+	recoverInterruptedJobs(store, workDir)
+
+	// Make a redis pool.
 	redisPool := &redis.Pool{
 		MaxActive: workerCfg.MaxActive,
 		MaxIdle:   workerCfg.MaxIdle,
@@ -125,24 +140,77 @@ func NewWorker(workerCfg Config) {
 	pool := work.NewWorkerPool(Context{},
 		workerCfg.Concurrency, workerCfg.Namespace, redisPool)
 
-	// Add middleware that will be executed for each job
+	// Add middleware that will be executed for each job.
 	pool.Middleware((*Context).Log)
 	pool.Middleware((*Context).FindJob)
 
-	// Map the name of jobs to handler functions
+	// Map the name of jobs to handler functions.
 	pool.Job(config.Get().WorkerJobName, (*Context).SendJob)
 
-	// Customize options:
-	// pool.JobWithOptions("export", work.JobOptions{Priority: 10, MaxFails: 1}, (*Context).Export)
-
-	// Start processing jobs
+	// Start processing jobs.
 	pool.Start()
 
-	// Wait for a signal to quit:
+	// Periodic recovery for jobs abandoned mid-flight while this worker runs
+	// (for example a worker host crashed without a clean restart).
+	stopRecovery := make(chan struct{})
+	go func() {
+		ticker := time.NewTicker(RecoveryInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-stopRecovery:
+				return
+			case <-ticker.C:
+				reapStaleJobs(store, workDir)
+			}
+		}
+	}()
+
+	// Wait for a signal to quit.
 	signalChan := make(chan os.Signal, 1)
-	signal.Notify(signalChan, os.Interrupt, os.Kill)
+	signal.Notify(signalChan, os.Interrupt, syscall.SIGTERM)
 	<-signalChan
 
-	// Stop the pool
+	close(stopRecovery)
 	pool.Stop()
 }
+
+// recoverInterruptedJobs performs the immediate startup sweep of all
+// intermediate jobs and cleans their working directories.
+func recoverInterruptedJobs(store pipelineStore, workDir string) {
+	reaped, err := store.ReapIntermediateJobs(
+		"worker restarted while job was in an intermediate state")
+	if err != nil {
+		log.Error("startup recovery sweep failed: ", err)
+		return
+	}
+	for _, r := range reaped {
+		log.Infof("worker: recovered interrupted job guid=%s attempt=%d from=%s -> error",
+			r.GUID, r.Attempt, r.FromStatus)
+		if err := CleanupJobDir(workDir, r.GUID); err != nil {
+			log.Warn("failed to clean recovered job dir: ", err)
+		}
+	}
+}
+
+// reapStaleJobs moves intermediate jobs without a recent heartbeat to error and
+// removes their temp directories.
+func reapStaleJobs(store pipelineStore, workDir string) {
+	reaped, err := store.ReapStaleJobs(
+		types.IntermediateJobStatuses,
+		StaleJobTimeout,
+		executionStoppedReason)
+	if err != nil {
+		log.Error("stale job sweep failed: ", err)
+		return
+	}
+	for _, r := range reaped {
+		log.Infof("worker: reaped stale job guid=%s attempt=%d from=%s -> error",
+			r.GUID, r.Attempt, r.FromStatus)
+		if err := CleanupJobDir(workDir, r.GUID); err != nil {
+			log.Warn("failed to clean reaped job dir: ", err)
+		}
+	}
+}
+
+const executionStoppedReason = "execution process stopped while job was in progress"
