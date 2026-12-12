@@ -69,11 +69,17 @@ func toDeliveryResponse(d models.WebhookDelivery) dto.WebhookDeliveryResponse {
 		Success:      d.Success,
 		ErrorMessage: d.ErrorMessage,
 		DeadLetter:   d.DeadLetter,
+		State:        d.State,
+		Origin:       d.Origin,
 		CreatedAt:    d.CreatedAt.UTC().Format("2006-01-02T15:04:05Z"),
 	}
 	if d.NextRetryAt != nil {
 		s := d.NextRetryAt.UTC().Format("2006-01-02T15:04:05Z")
 		r.NextRetryAt = &s
+	}
+	if d.SourceDeliveryID != nil {
+		s := d.SourceDeliveryID.String()
+		r.SourceDeliveryID = &s
 	}
 	return r
 }
@@ -448,6 +454,7 @@ func (h *Handler) AdminRedeliverDelivery(c *gin.Context) {
 
 	c.JSON(http.StatusAccepted, dto.WebhookRedeliverResponse{
 		Queued:          true,
+		AlreadyQueued:   queued.AlreadyQueued,
 		DeliveryID:      queued.Attempt.ID.String(),
 		RedeliveredFrom: queued.Source.ID.String(),
 		EndpointID:      queued.Attempt.EndpointID.String(),
@@ -476,15 +483,16 @@ func (h *Handler) AdminRedeliverFailedDeliveries(c *gin.Context) {
 		return
 	}
 
-	queued, svcErr := h.Service.RedeliverAllFailed(id, adminAPIActor)
+	result, svcErr := h.Service.RedeliverAllFailed(id, adminAPIActor)
 	if svcErr != nil {
 		writeRedeliverError(c, svcErr)
 		return
 	}
 
 	c.JSON(http.StatusAccepted, dto.WebhookBulkRedeliverResponse{
-		EndpointID: id.String(),
-		Queued:     queued,
+		EndpointID:    id.String(),
+		Queued:        result.Queued,
+		AlreadyQueued: result.AlreadyQueued,
 	})
 }
 

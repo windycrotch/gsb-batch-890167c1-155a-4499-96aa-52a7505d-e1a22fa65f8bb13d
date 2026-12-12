@@ -6703,14 +6703,17 @@ func (h *GUIHandler) WebhookRedeliverFailed(c *gin.Context) {
 		return
 	}
 
-	queued, svcErr := h.WebhookService.RedeliverAllFailed(endpointID, getAdminUsername(c))
+	result, svcErr := h.WebhookService.RedeliverAllFailed(endpointID, getAdminUsername(c))
 	if svcErr != nil {
 		h.renderWebhookDeliveries(c, endpointID, page, filter, redeliverErrorMessage(svcErr), true)
 		return
 	}
 
-	flash := fmt.Sprintf("Queued %d delivery attempt(s) for redelivery.", queued)
-	if queued == 0 {
+	flash := fmt.Sprintf("Queued %d delivery attempt(s) for redelivery.", result.Queued)
+	if result.AlreadyQueued > 0 {
+		flash += fmt.Sprintf(" %d event(s) already had a queued attempt and were not duplicated.", result.AlreadyQueued)
+	}
+	if result.Queued == 0 && result.AlreadyQueued == 0 {
 		flash = "Nothing to retry: this endpoint has no permanently failed deliveries."
 	}
 	h.renderWebhookDeliveries(c, endpointID, page, filter, flash, false)

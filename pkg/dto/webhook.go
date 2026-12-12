@@ -72,7 +72,13 @@ type WebhookDeliveryResponse struct {
 	ErrorMessage string  `json:"error_message,omitempty"`
 	NextRetryAt  *string `json:"next_retry_at,omitempty" example:"2024-01-01T00:05:00Z"`
 	DeadLetter   bool    `json:"dead_letter" example:"false"`
-	CreatedAt    string  `json:"created_at" example:"2024-01-01T00:00:00Z"`
+	// State is the lifecycle state: queued, sending or done.
+	State string `json:"state" example:"done"`
+	// Origin records what queued the attempt: dispatch, retry or manual.
+	Origin string `json:"origin" example:"manual"`
+	// SourceDeliveryID links a retry/manual attempt to the source attempt it came from.
+	SourceDeliveryID *string `json:"source_delivery_id,omitempty" example:"550e8400-e29b-41d4-a716-446655440001"`
+	CreatedAt        string  `json:"created_at" example:"2024-01-01T00:00:00Z"`
 }
 
 // WebhookDeliveryListResponse is the paginated list response for delivery logs.
@@ -89,9 +95,13 @@ type WebhookDeliveryListResponse struct {
 
 // WebhookRedeliverResponse reports the attempt queued by a manual redelivery.
 // The new attempt starts a fresh retry budget, so Attempt is 1 again.
+// AlreadyQueued is true when a concurrent/earlier trigger already queued the
+// same source attempt; DeliveryID then refers to that existing attempt and no
+// duplicate was created.
 type WebhookRedeliverResponse struct {
 	Queued          bool   `json:"queued" example:"true"`
-	DeliveryID      string `json:"delivery_id" example:"550e8400-e29b-41d4-a716-446655440000"`      // new attempt
+	AlreadyQueued   bool   `json:"already_queued" example:"false"`
+	DeliveryID      string `json:"delivery_id" example:"550e8400-e29b-41d4-a716-446655440000"`      // new or already-queued attempt
 	RedeliveredFrom string `json:"redelivered_from" example:"550e8400-e29b-41d4-a716-446655440001"` // source attempt
 	EndpointID      string `json:"endpoint_id" example:"550e8400-e29b-41d4-a716-446655440002"`
 	EventType       string `json:"event_type" example:"user.registered"`
@@ -99,7 +109,10 @@ type WebhookRedeliverResponse struct {
 }
 
 // WebhookBulkRedeliverResponse reports how many events a "retry all failed" call queued.
+// AlreadyQueued counts events that already had an open derived attempt from an
+// earlier trigger and were therefore not queued again.
 type WebhookBulkRedeliverResponse struct {
-	EndpointID string `json:"endpoint_id" example:"550e8400-e29b-41d4-a716-446655440000"`
-	Queued     int    `json:"queued" example:"3"`
+	EndpointID    string `json:"endpoint_id" example:"550e8400-e29b-41d4-a716-446655440000"`
+	Queued        int    `json:"queued" example:"3"`
+	AlreadyQueued int    `json:"already_queued" example:"1"`
 }
