@@ -3,6 +3,7 @@ package auth
 import (
 	"context"
 	"crypto/rsa"
+	"errors"
 	"time"
 
 	"github.com/afteracademy/gomicro/auth-service/api/auth/dto"
@@ -16,6 +17,7 @@ import (
 	"github.com/afteracademy/goserve/v2/utility"
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"golang.org/x/crypto/bcrypt"
 )
 
@@ -227,7 +229,7 @@ func (s *service) RenewToken(tokenRefreshDto *dto.TokenRefresh, accessToken stri
 
 	accessClaims, err := s.DecodeToken(accessToken)
 	if err != nil {
-		return nil, err
+		return nil, network.NewUnauthorizedError("permission denied: invalid access token", err)
 	}
 
 	valid := s.ValidateClaims(accessClaims)
@@ -237,7 +239,7 @@ func (s *service) RenewToken(tokenRefreshDto *dto.TokenRefresh, accessToken stri
 
 	refreshClaims, err := s.VerifyToken(tokenRefreshDto.RefreshToken)
 	if err != nil {
-		return nil, err
+		return nil, network.NewUnauthorizedError("permission denied: invalid refresh token", err)
 	}
 
 	valid = s.ValidateClaims(refreshClaims)
@@ -249,28 +251,116 @@ func (s *service) RenewToken(tokenRefreshDto *dto.TokenRefresh, accessToken stri
 		return nil, network.NewUnauthorizedError("permission denied: access and refresh claims mismatch", nil)
 	}
 
-	userId, _ := uuid.Parse(refreshClaims.Subject)
+	userId, err := uuid.Parse(refreshClaims.Subject)
+	if err != nil {
+		return nil, network.NewUnauthorizedError("permission denied: invalid refresh claims subject", err)
+	}
+
 	user, err := s.userService.FetchUserById(userId)
 	if err != nil {
-		return nil, network.NewUnauthorizedError("permission denied: invalid refresh claims subject", nil)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, network.NewUnauthorizedError("permission denied: invalid refresh claims subject", err)
+		}
+		return nil, network.NewInternalServerError("token refresh failed: user lookup error", err)
 	}
 
-	keystore, err := s.FindRefreshKeystore(ctx, user, accessClaims.ID, refreshClaims.ID)
+	// Build the new token pair up front (CPU-bound only) so the database
+	// transaction below stays as short as possible.
+	primaryKey, err := utility.GenerateRandomString(32)
 	if err != nil {
-		return nil, network.NewUnauthorizedError("permission denied: claims ids", nil)
+		return nil, network.NewInternalServerError("token refresh failed: key generation error", err)
 	}
-
-	err = s.SignOut(keystore)
+	secondaryKey, err := utility.GenerateRandomString(32)
 	if err != nil {
-		return nil, nil
+		return nil, network.NewInternalServerError("token refresh failed: key generation error", err)
 	}
 
-	accessToken, refreshToken, err := s.GenerateToken(user)
+	newAccessToken, newRefreshToken, err := s.signTokens(user, primaryKey, secondaryKey)
+	if err != nil {
+		return nil, network.NewInternalServerError("token refresh failed: token signing error", err)
+	}
+
+	// One-time rotation: the old session is invalidated and the new session is
+	// created atomically. Exactly one concurrent renewal of the same token pair
+	// succeeds; every other caller (including replays) is rejected, and a
+	// concurrent signout leaves the session invalidated either way.
+	err = s.rotateKeystore(ctx, user.ID, accessClaims.ID, refreshClaims.ID, primaryKey, secondaryKey)
 	if err != nil {
 		return nil, err
 	}
 
-	return dto.NewTokens(accessToken, refreshToken), nil
+	return dto.NewTokens(newAccessToken, newRefreshToken), nil
+}
+
+// rotateKeystore atomically deletes the session identified by
+// (userId, oldPrimaryKey, oldSecondaryKey) and inserts its replacement in a
+// single transaction. Under PostgreSQL's READ COMMITTED isolation, concurrent
+// rotations of the same row serialize on the row lock: the first transaction
+// to commit deletes the row, and every other transaction observes zero
+// deleted rows and is rejected with an unauthorized error. The same applies
+// to a signout racing a renewal — whichever delete commits first wins, so the
+// old session can never remain usable afterwards.
+func (s *service) rotateKeystore(
+	ctx context.Context,
+	userId uuid.UUID,
+	oldPrimaryKey string,
+	oldSecondaryKey string,
+	newPrimaryKey string,
+	newSecondaryKey string,
+) error {
+	tx, err := s.db.Pool().Begin(ctx)
+	if err != nil {
+		return network.NewInternalServerError("token refresh failed: database unavailable", err)
+	}
+	defer tx.Rollback(ctx)
+
+	var rotatedID uuid.UUID
+	err = tx.QueryRow(
+		ctx,
+		`
+			DELETE FROM keystore
+			WHERE user_id = $1
+			  AND p_key = $2
+			  AND s_key = $3
+			  AND status = TRUE
+			RETURNING id
+		`,
+		userId,
+		oldPrimaryKey,
+		oldSecondaryKey,
+	).Scan(&rotatedID)
+
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return network.NewUnauthorizedError("permission denied: session already rotated or revoked", nil)
+		}
+		return network.NewInternalServerError("token refresh failed: database error", err)
+	}
+
+	_, err = tx.Exec(
+		ctx,
+		`
+			INSERT INTO keystore (
+				user_id,
+				p_key,
+				s_key
+			)
+			VALUES ($1, $2, $3)
+		`,
+		userId,
+		newPrimaryKey,
+		newSecondaryKey,
+	)
+
+	if err != nil {
+		return network.NewInternalServerError("token refresh failed: database error", err)
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return network.NewInternalServerError("token refresh failed: database error", err)
+	}
+
+	return nil
 }
 
 func (s *service) GenerateToken(user *userModel.User) (string, string, error) {
@@ -289,6 +379,14 @@ func (s *service) GenerateToken(user *userModel.User) (string, string, error) {
 		return "", "", err
 	}
 
+	return s.signTokens(user, primaryKey, secondaryKey)
+}
+
+func (s *service) signTokens(
+	user *userModel.User,
+	primaryKey string,
+	secondaryKey string,
+) (string, string, error) {
 	now := jwt.NewNumericDate(time.Now())
 
 	accessTokenClaims := jwt.RegisteredClaims{
@@ -405,54 +503,6 @@ func (s *service) FetchKeystore(
 			&ks.CreatedAt,
 			&ks.UpdatedAt,
 		)
-
-	if err != nil {
-		return nil, err
-	}
-
-	return &ks, nil
-}
-
-func (s *service) FindRefreshKeystore(
-	ctx context.Context,
-	client *userModel.User,
-	primaryKey string,
-	secondaryKey string,
-) (*model.Keystore, error) {
-
-	query := `
-		SELECT
-			id,
-			user_id,
-			p_key,
-			s_key,
-			status,
-			created_at,
-			updated_at
-		FROM keystore
-		WHERE user_id = $1
-		  AND p_key = $2
-		  AND s_key = $3
-		  AND status = TRUE
-	`
-
-	var ks model.Keystore
-
-	err := s.db.Pool().QueryRow(
-		ctx,
-		query,
-		client.ID,
-		primaryKey,
-		secondaryKey,
-	).Scan(
-		&ks.ID,
-		&ks.UserID,
-		&ks.PrimaryKey,
-		&ks.SecondaryKey,
-		&ks.Status,
-		&ks.CreatedAt,
-		&ks.UpdatedAt,
-	)
 
 	if err != nil {
 		return nil, err
