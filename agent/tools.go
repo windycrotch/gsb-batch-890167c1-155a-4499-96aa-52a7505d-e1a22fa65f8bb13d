@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"runtime/debug"
 	"sync"
 	"time"
 
@@ -12,6 +13,24 @@ import (
 	"github.com/joakimcarlsson/ai/tracing"
 	"github.com/joakimcarlsson/ai/types"
 )
+
+// executeToolSafely runs a tool, converting a panic in tool code into an error
+// response so a misbehaving tool cannot crash the process, leave a parallel
+// tool goroutine dead, or leave a background task stuck in the running state.
+func executeToolSafely(
+	ctx context.Context,
+	registry *tool.Registry,
+	call tool.Call,
+) (resp tool.Response, err error) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			_ = debug.Stack()
+			err = fmt.Errorf("tool %q panicked: %v", call.Name, recovered)
+			resp = tool.NewTextErrorResponse(err.Error())
+		}
+	}()
+	return registry.Execute(ctx, call)
+}
 
 func (a *Agent) executeSingleTool(
 	ctx context.Context,
@@ -119,7 +138,7 @@ func (a *Agent) executeSingleTool(
 	}
 
 	start := time.Now()
-	resp, execErr := registry.Execute(execCtx, tool.Call{
+	resp, execErr := executeToolSafely(execCtx, registry, tool.Call{
 		ID:    tc.ID,
 		Name:  tc.Name,
 		Input: tc.Input,

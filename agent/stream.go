@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"fmt"
+	"runtime/debug"
 	"time"
 
 	"github.com/joakimcarlsson/ai/agent/team"
@@ -12,6 +13,18 @@ import (
 	"github.com/joakimcarlsson/ai/tracing"
 	"github.com/joakimcarlsson/ai/types"
 )
+
+// sendChatEvent delivers ev to ch, giving up if ctx is cancelled. Without the
+// ctx arm a producer could block forever on an abandoned consumer, which would
+// in turn make background-task cleanup hang.
+func sendChatEvent(ctx context.Context, ch chan<- ChatEvent, ev ChatEvent) bool {
+	select {
+	case ch <- ev:
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
 
 // ChatStream sends a message to the agent and returns a channel of streaming events.
 // Events include content deltas, tool calls, handoff notifications, and the final response.
@@ -31,6 +44,22 @@ func (a *Agent) ChatStream(
 
 		ctx, span := tracing.StartAgentSpan(ctx, agentName)
 		defer span.End()
+
+		// A panic anywhere in the stream pipeline (misbehaving LLM client,
+		// hook, or tool code) must surface as a single terminal EventError
+		// instead of crashing the process. The background task manager turns
+		// that event into the failed terminal state and cleanup still returns.
+		defer func() {
+			if r := recover(); r != nil {
+				_ = debug.Stack()
+				panicErr := fmt.Errorf("agent stream panicked: %v", r)
+				tracing.SetError(span, panicErr)
+				sendChatEvent(ctx, eventChan, ChatEvent{
+					Type:  types.EventError,
+					Error: panicErr,
+				})
+			}
+		}()
 
 		runBeforeRun(ctx, a.hooks, RunContext{
 			AgentName: agentName,
@@ -220,6 +249,18 @@ func (a *Agent) ContinueStream(
 
 		ctx, span := tracing.StartAgentSpan(ctx, agentName)
 		defer span.End()
+
+		defer func() {
+			if r := recover(); r != nil {
+				_ = debug.Stack()
+				panicErr := fmt.Errorf("agent continue stream panicked: %v", r)
+				tracing.SetError(span, panicErr)
+				sendChatEvent(ctx, eventChan, ChatEvent{
+					Type:  types.EventError,
+					Error: panicErr,
+				})
+			}
+		}()
 
 		runBeforeRun(ctx, a.hooks, RunContext{
 			AgentName: agentName,

@@ -112,16 +112,35 @@ func (t *stopTaskTool) Run(
 		), nil
 	}
 
+	// Read the settled snapshot so the tool response is self-consistent with
+	// the task's final state. Stopping an already terminal task is a no-op and
+	// the reported status is that existing terminal state.
+	bt, err := tm.GetResult(ctx, input.TaskID, false, 0)
+	if err != nil {
+		return tool.NewTextErrorResponse(
+			fmt.Sprintf("failed to get task result: %s", err.Error()),
+		), nil
+	}
+
 	type stopTaskOutput struct {
-		TaskID  string `json:"task_id"`
-		Status  string `json:"status"`
-		Message string `json:"message"`
+		TaskID  string     `json:"task_id"`
+		Status  TaskStatus `json:"status"`
+		Message string     `json:"message"`
+	}
+
+	message := fmt.Sprintf("Task %s has been cancelled.", input.TaskID)
+	if bt.Status != TaskCancelled {
+		message = fmt.Sprintf(
+			"Task %s had already reached terminal status %q; its final state was left unchanged.",
+			input.TaskID,
+			bt.Status,
+		)
 	}
 
 	return tool.NewJSONResponse(stopTaskOutput{
 		TaskID:  input.TaskID,
-		Status:  "cancelled",
-		Message: fmt.Sprintf("Task %s has been cancelled.", input.TaskID),
+		Status:  bt.Status,
+		Message: message,
 	}), nil
 }
 
