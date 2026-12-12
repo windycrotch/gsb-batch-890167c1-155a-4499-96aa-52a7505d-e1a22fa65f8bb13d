@@ -240,9 +240,19 @@ For `Ping` record, the server immidiently sends a `Pong` record to the client.
 
 
 
+## Session lifecycle guarantees
+
+Sessions and broadcast delivery share one consistent terminal state:
+
+* **Heartbeat expiration** — the garbage collector removes an expired session from *both* indexes (`sessions` by address, `clients` by id) and atomically marks the `Client` inactive. All map access is guarded by a read-write lock, so collection, handshake and broadcast can never race on the maps.
+* **Re-handshake** — registering the same address (or the same client id from a new address) retires the previous session inside the same critical section: the old `Client` is closed and removed before the new one is published. The old session id stops validating immediately and any in-flight send through a stale `Client` pointer is rejected with `ErrClientSessionIsClosed` before any socket write.
+* **Stop / restart** — `Stop` is idempotent, closes the per-cycle stop signal and record channel, and waits for every worker (record processor + garbage collector) to exit; no goroutine survives a restart. A stopped server rejects new registrations (`ErrServerIsNotRunning`), while registered, unexpired sessions remain in memory and keep working after `Serve` is started again, without a new handshake.
+* **Concurrent broadcast** — `BroadcastToClients` works on a point-in-time snapshot and re-checks each session under its own lock immediately before writing, so expired or replaced sessions are skipped rather than written to. Sending is synchronous (no per-client goroutine), bounding allocations under high-frequency broadcasts.
+
 ## TODO
 
-- [x] Update client lastHeartBeat to close the connection on timeout (delete the client to prevent sending message on the broadcast) 
+- [x] Update client lastHeartBeat to close the connection on timeout (delete the client to prevent sending message on the broadcast)
+- [x] Make session recycling, re-handshake, stop/restart and concurrent broadcast share one consistent terminal state
 - [ ] Check the client random bytes for all zero value
 - [x] Add tests
 - [ ] Check the client AES key strength
