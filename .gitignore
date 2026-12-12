@@ -28,3 +28,6 @@ go.work
 
 # Ignore kubeconfig
 .kube
+
+# Windows PowerShell module analysis cache (may be created by local shells)
+/Microsoft/

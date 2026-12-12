@@ -18,6 +18,22 @@ rules:
   - organizations
   verbs:
   - create
+  - get
+  - list
+  - update
+  - patch
+  - delete
+- apiGroups:
+  - resourcemanager.datumapis.com
+  resources:
+  - organizationmemberships
+  verbs:
+  - create
+  - get
+  - list
+  - update
+  - patch
+  - delete
 - apiGroups:
   - resourcemanager.datumapis.com
   resources:
@@ -29,3 +45,4 @@ rules:
   - patch
   - update
   - watch
+  - delete
