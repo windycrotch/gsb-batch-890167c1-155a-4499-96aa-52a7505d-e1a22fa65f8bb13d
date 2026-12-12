@@ -1,25 +1,48 @@
 package main
 
 import (
-	"container/list"
-	"github.com/widelands/widelands-metaserver/wlnr/relayinterface"
 	"log"
 	"net"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
+	"time"
+
+	"github.com/widelands/widelands-metaserver/wlnr/relayinterface"
 )
 
+// shutdownTimeout bounds how long the relay waits for its games to wind down
+// after a shutdown signal before forcing every remaining connection closed.
+const shutdownTimeout = 5 * time.Second
+
 type Server struct {
+	// Guards games, acceptedConnections lifecycle and the shutdown flags.
+	mu sync.RWMutex
+
 	acceptedConnections chan net.Conn
-	shutdownServer      chan bool
-	serverHasShutdown   chan bool
-	games               *list.List
-	wlms                relayinterface.Server
+	shutdownServer      chan struct{}
+	serverHasShutdown   chan struct{}
+	shutdownRequested   bool
+	shutdownDone        bool
+
+	games map[string]*Game
+	wlms  relayinterface.Server
+
+	// Tracks every accepted connection goroutine so shutdown can wait on them.
+	sessionWg sync.WaitGroup
 }
 
 func (s *Server) InitiateShutdown() error {
-	s.shutdownServer <- true
+	s.mu.Lock()
+	if s.shutdownRequested {
+		s.mu.Unlock()
+		return nil
+	}
+	s.shutdownRequested = true
+	ch := s.shutdownServer
+	s.mu.Unlock()
+	close(ch)
 	return nil
 }
 
@@ -27,62 +50,88 @@ func (s *Server) WaitTillShutdown() {
 	<-s.serverHasShutdown
 }
 
-func (s *Server) CreateGame(name, password string) bool {
+func (s *Server) IsShuttingDown() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.shutdownRequested
+}
 
-	// Check if the game already exists
-	for e := s.games.Front(); e != nil; e = e.Next() {
-		game := e.Value.(*Game)
-		if game.Name() == name {
-			log.Printf("Error: Ordered to create game '%v', but it already exists", name)
-			return false
-		}
+func (s *Server) HasShutdownCompleted() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.shutdownDone
+}
+
+func (s *Server) CreateGame(name, password string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.shutdownRequested {
+		return false
 	}
-	// It does not, add it
+	if _, exists := s.games[name]; exists {
+		log.Printf("Error: Ordered to create game '%v', but it already exists", name)
+		return false
+	}
 	game := NewGame(name, password, s)
 	log.Printf("Created game '%v'", name)
-	s.games.PushBack(game)
+	s.games[name] = game
 	return true
 }
 
 func (s *Server) RemoveGame(name string) bool {
-	for e := s.games.Front(); e != nil; e = e.Next() {
-		g := e.Value.(*Game)
-		if g.Name() == name {
-			log.Printf("Removing game '%v' as told by metaserver", name)
-			g.Shutdown()
-			return true
-		}
+	s.mu.Lock()
+	g, ok := s.games[name]
+	if ok {
+		delete(s.games, name)
 	}
-	log.Printf("Error: Did not find game '%v' to remove as told by metaserver", name)
-	return false
+	s.mu.Unlock()
+	if !ok {
+		log.Printf("Error: Did not find game '%v' to remove as told by metaserver", name)
+		return false
+	}
+	log.Printf("Removing game '%v' as told by metaserver", name)
+	g.Shutdown()
+	return true
 }
 
 func (s *Server) GameConnected(name string) {
 	s.wlms.GameConnected(name)
 }
 
-// Search for a game with the given name. If it exists but no host is connected, remove it
+// Search for a game with the given name. If it exists but no host is connected, remove it.
 func (s *Server) RemoveGameIfNoHostIsConnected(name string) {
-	for e := s.games.Front(); e != nil; e = e.Next() {
-		g := e.Value.(*Game)
-		if g.Name() == name && g.host == nil {
-			log.Printf("Removing game '%v' since no host connected to it", name)
-			s.wlms.GameClosed(name)
-			s.games.Remove(e)
-			return
-		}
+	s.mu.Lock()
+	g, ok := s.games[name]
+	if !ok {
+		s.mu.Unlock()
+		return
 	}
+	if g.hasHost() {
+		s.mu.Unlock()
+		return
+	}
+	delete(s.games, name)
+	s.mu.Unlock()
+
+	log.Printf("Removing game '%v' since no host connected to it", name)
+	s.wlms.GameClosed(name)
 }
 
+// RemoveGameObject unregisters a game that shut itself down.
 func (s *Server) RemoveGameObject(game *Game) {
-	for e := s.games.Front(); e != nil; e = e.Next() {
-		if e.Value.(*Game) == game {
-			s.wlms.GameClosed(game.Name())
-			s.games.Remove(e)
-			return
-		}
+	s.mu.Lock()
+	if current, ok := s.games[game.Name()]; ok && current == game {
+		delete(s.games, game.Name())
 	}
-	log.Printf("Error: Did not find game '%v' to remove!", game.Name())
+	s.mu.Unlock()
+	s.wlms.GameClosed(game.Name())
+}
+
+// lookupGame returns the named game while briefly holding the registry lock.
+func (s *Server) lookupGame(name string) *Game {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.games[name]
 }
 
 func RunServer() {
@@ -90,14 +139,13 @@ func RunServer() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	defer ln.Close()
 
-	C := make(chan net.Conn)
+	C := make(chan net.Conn, 64)
 	go func() {
 		for {
 			conn, err := ln.Accept()
 			if err != nil {
-				break
+				return
 			}
 			C <- conn
 		}
@@ -105,9 +153,9 @@ func RunServer() {
 
 	server := &Server{
 		acceptedConnections: C,
-		shutdownServer:      make(chan bool),
-		serverHasShutdown:   make(chan bool),
-		games:               list.New(),
+		shutdownServer:      make(chan struct{}),
+		serverHasShutdown:   make(chan struct{}),
+		games:               make(map[string]*Game),
 		wlms:                nil,
 	}
 	server.wlms = relayinterface.NewServerRPC(server)
@@ -126,7 +174,8 @@ func RunServer() {
 	}()
 
 	server.WaitTillShutdown()
-	return
+	// Stop accepting new TCP connections once shutdown has completed.
+	ln.Close()
 }
 
 func (s *Server) mainLoop() {
@@ -134,23 +183,85 @@ func (s *Server) mainLoop() {
 		select {
 		case conn, ok := <-s.acceptedConnections:
 			if !ok {
+				s.finishShutdown()
 				return
 			}
-			go s.dealWithNewConnection(New(conn))
-		case <-s.shutdownServer:
-			for s.games.Len() > 0 {
-				e := s.games.Front()
-				e.Value.(*Game).Shutdown()
-				// Game removes itself
+			if s.IsShuttingDown() {
+				conn.Close()
+				continue
 			}
-			close(s.acceptedConnections)
-			s.serverHasShutdown <- true
+			s.sessionWg.Add(1)
+			go func(c net.Conn) {
+				defer s.sessionWg.Done()
+				s.dealWithNewConnection(New(c))
+			}(conn)
+		case <-s.shutdownServer:
+			s.executeShutdown()
 			return
 		}
 	}
 }
 
+// executeShutdown tears every game down within shutdownTimeout and rejects all
+// further connections.
+func (s *Server) executeShutdown() {
+	log.Printf("Relay shutting down: closing all games")
+	deadline := time.Now().Add(shutdownTimeout)
+
+	s.mu.RLock()
+	games := make([]*Game, 0, len(s.games))
+	for _, g := range s.games {
+		games = append(games, g)
+	}
+	s.mu.RUnlock()
+
+	for _, g := range games {
+		g.Shutdown()
+	}
+
+	done := make(chan struct{})
+	go func() {
+		s.sessionWg.Wait()
+		close(done)
+	}()
+	if remaining := time.Until(deadline); remaining > 0 {
+		select {
+		case <-done:
+		case <-time.After(remaining):
+			log.Printf("Warning: relay shutdown deadline of %v reached", shutdownTimeout)
+		}
+	}
+
+	s.mu.Lock()
+	s.games = make(map[string]*Game)
+	s.shutdownDone = true
+	s.mu.Unlock()
+
+	close(s.acceptedConnections)
+	s.serverHasShutdown <- struct{}{}
+}
+
+func (s *Server) finishShutdown() {
+	s.mu.Lock()
+	if s.shutdownDone {
+		s.mu.Unlock()
+		return
+	}
+	s.shutdownRequested = true
+	for _, g := range s.games {
+		g.forceCloseAll()
+	}
+	s.games = make(map[string]*Game)
+	s.shutdownDone = true
+	s.mu.Unlock()
+	s.serverHasShutdown <- struct{}{}
+}
+
 func (s *Server) dealWithNewConnection(client *Client) {
+	if s.IsShuttingDown() {
+		client.Disconnect("SERVER_SHUTDOWN")
+		return
+	}
 	cmd, error := client.ReadUint8()
 	if error != nil || cmd != kHello {
 		client.Disconnect("PROTOCOL_VIOLATION")
@@ -176,14 +287,16 @@ func (s *Server) dealWithNewConnection(client *Client) {
 		client.Disconnect("PROTOCOL_VIOLATION")
 		return
 	}
-	// The game will handle the client
-	for e := s.games.Front(); e != nil; e = e.Next() {
-		game := e.Value.(*Game)
-		if game.Name() == name {
-			game.addClient(client, version, password)
-			return
-		}
+	// The game will handle the client. Re-check shutdown after the handshake:
+	// a shutdown may have started while we were reading.
+	if s.IsShuttingDown() {
+		client.Disconnect("SERVER_SHUTDOWN")
+		return
 	}
-	// Matching game not found, close connection
-	client.Disconnect("GAME_UNKNOWN")
+	game := s.lookupGame(name)
+	if game == nil {
+		client.Disconnect("GAME_UNKNOWN")
+		return
+	}
+	game.addClient(client, version, password)
 }

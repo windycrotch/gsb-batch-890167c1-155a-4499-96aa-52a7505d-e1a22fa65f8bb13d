@@ -1,7 +1,6 @@
 package main
 
 import (
-	"container/list"
 	"crypto/sha1"
 	"encoding/hex"
 	"github.com/widelands/widelands-metaserver/wlms/packet"
@@ -28,8 +27,40 @@ func SendPacket(f FakeConn, data ...interface{}) {
 	f.ServerWriter().Write(packet.New(data...))
 }
 
+// packetWait is how long a test waits for an expected packet. It deliberately
+// tolerates the scheduling granularity of the host OS (Windows timer ticks can
+// be ~15ms); logic that should respond instantly still does, this only makes
+// the assertion patient rather than racy.
+const packetWait = 2 * time.Second
+
 func ExpectClosed(c *C, f FakeConn) {
+	deadline := time.Now().Add(packetWait)
+	for time.Now().Before(deadline) {
+		if f.GotClosed() {
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
 	c.Assert(f.GotClosed(), Equals, true)
+}
+
+// testAnnounceDelay is the debounce used across tests, short enough to keep
+// them fast while still above the host scheduler granularity.
+const testAnnounceDelay = 20 * time.Millisecond
+
+// drainPackets discards every packet already queued for a connection after
+// letting pending debounced announcements settle. Tests use it at setup
+// boundaries so subsequent ExpectPacket calls see only packets produced by the
+// action under test, independent of announcement timing.
+func drainPackets(f FakeConn) {
+	time.Sleep(testAnnounceDelay + 10*time.Millisecond)
+	for {
+		select {
+		case <-f.Packets:
+		default:
+			return
+		}
+	}
 }
 
 type FakeRelay struct{}
@@ -48,7 +79,7 @@ func SetupServer(c *C, nClients int) (*Server, []FakeConn) {
 	db.AddUser("deleted", "deletedpw", REGISTERED)
 	db.SetAccountStatus("deleted", true, true)
 
-	acceptingConnections := make(chan ReadWriteCloserWithIp, 20)
+	acceptingConnections := make(chan ReadWriteCloserWithIp, 64)
 	cons := make([]FakeConn, nClients)
 	for i := range cons {
 		cons[i] = NewFakeConn(c)
@@ -56,23 +87,14 @@ func SetupServer(c *C, nClients int) (*Server, []FakeConn) {
 	}
 
 	// Not CreateServerUsing(): that resolves the own hostname and needs a running relay.
-	server := &Server{
-		acceptedConnections:    acceptingConnections,
-		shutdownServer:         make(chan bool),
-		serverHasShutdown:      make(chan bool),
-		clients:                list.New(),
-		games:                  list.New(),
-		user_db:                db,
-		gameInitialPingTimeout: time.Second * 10,
-		gamePingTimeout:        time.Second * 30,
-		pingCycleTime:          time.Second * 15,
-		clientSendingTimeout:   time.Minute * 2,
-		clientForgetTimeout:    time.Minute * 5,
-		irc:                    NewIRCBridgerChannels(),
-		relay:                  FakeRelay{},
-		relay_address:          AddressPair{"127.0.0.1", "::1"},
-		banned:                 list.New(),
-	}
+	server := newServer(db, NewIRCBridgerChannels())
+	server.acceptedConnections = acceptingConnections
+	server.relay = FakeRelay{}
+	server.relay_address = AddressPair{"127.0.0.1", "::1"}
+	// Coarse enough to be reliable on any host scheduler while keeping the
+	// tests fast. Production defaults (3s probe, 15s ping) are unchanged.
+	server.reconnectProbeTimeout = 100 * time.Millisecond
+	server.announceDelay = testAnnounceDelay
 	server.gamePingerFactory = RealGamePingerFactory{server}
 	go server.mainLoop()
 	return server, cons
@@ -81,7 +103,7 @@ func SetupServer(c *C, nClients int) (*Server, []FakeConn) {
 type Matching string
 
 func ExpectPacket(c *C, f FakeConn, expected ...interface{}) {
-	timer := time.NewTimer(20 * time.Millisecond)
+	timer := time.NewTimer(packetWait)
 	select {
 	case packet := <-f.Packets:
 		c.Check(len(packet.RawData), Equals, len(expected))
@@ -310,7 +332,8 @@ func (e *EndToEndSuite) TestReloginPingAndReply(c *C) {
 	server, clients := SetupServer(c, 2)
 	ExpectLoginAsUnregisteredWorks(c, clients[0], "bert")
 
-	SendPacket(clients[1], "RELOGIN", 0, "bert", "build-16", false)
+	// A modern RELOGIN carrying the same nonce as the live session.
+	SendPacket(clients[1], "RELOGIN", BUILD21, "bert", "build-16", false, "nonce-bert")
 
 	ExpectPacket(c, clients[0], "PING")
 	SendPacket(clients[0], "PONG")
@@ -326,13 +349,19 @@ func (e *EndToEndSuite) TestReloginForNonAnonymous(c *C) {
 	server, clients := SetupServer(c, 2)
 	ExpectLoginAsOttoWorks(c, clients[0])
 
-	server.SetPingCycleTime(5 * time.Millisecond)
+	// Clear the debounced login announcement before the reconnect sequence.
+	drainPackets(clients[0])
+	drainPackets(clients[1])
 
-	SendPacket(clients[1], "RELOGIN", 0, "otto", "build-17", true, "ottoiscool")
+	server.SetReconnectProbeTimeout(100 * time.Millisecond)
+
+	// The registered session's nonce is the downgraded nonce from the user DB.
+	nonce := server.UserDb().GenerateDowngradedUserNonce("otto", "otto")
+	SendPacket(clients[1], "RELOGIN", BUILD21, "otto", "build-17", true, nonce)
 	ExpectPacket(c, clients[0], "PING")
 
-	time.Sleep(6 * time.Millisecond)
-
+	// No PONG from the old client: the probe window elapses and the new
+	// connection inherits the identity.
 	ExpectPacket(c, clients[0], "DISCONNECT", "CLIENT_TIMEOUT")
 	ExpectClosed(c, clients[0])
 
@@ -345,21 +374,24 @@ func (e *EndToEndSuite) TestReloginForNonAnonymous(c *C) {
 
 func (e *EndToEndSuite) TestReloginPingAndNoReply(c *C) {
 	server, clients := SetupServer(c, 3)
-	server.SetPingCycleTime(5 * time.Millisecond)
+	server.SetReconnectProbeTimeout(100 * time.Millisecond)
 
 	ExpectLoginAsUnregisteredWorks(c, clients[0], "bert")
 	ExpectLoginAsUnregisteredWorks(c, clients[2], "ernie")
-	ExpectPacket(c, clients[0], "CLIENTS_UPDATE")
 
-	SendPacket(clients[1], "RELOGIN", 0, "bert", "build-16", false)
+	// Settle the debounced login announcements before the reconnect sequence.
+	drainPackets(clients[0])
+	drainPackets(clients[1])
+	drainPackets(clients[2])
 
-	time.Sleep(2 * time.Millisecond)
+	SendPacket(clients[1], "RELOGIN", BUILD21, "bert", "build-16", false, "nonce-bert")
+
 	ExpectPacket(c, clients[0], "PING")
 
+	// A PONG from the *other* client must not save bert's session.
 	SendPacket(clients[2], "PONG")
-	time.Sleep(6 * time.Millisecond) // No reply for client 0
 
-	// Connection terminated for old user.
+	// Connection terminated for old user after the probe window.
 	ExpectPacket(c, clients[0], "DISCONNECT", "CLIENT_TIMEOUT")
 	ExpectClosed(c, clients[0])
 
@@ -573,12 +605,21 @@ func (e *EndToEndSuite) TestDisconnect(c *C) {
 	ExpectLoginAsUnregisteredWorks(c, clients[0], "bert")
 	ExpectLoginAsOttoWorks(c, clients[1])
 
-	ExpectPacket(c, clients[0], "CLIENTS_UPDATE")
+	// Settle the debounced join announcements first.
+	drainPackets(clients[0])
+	drainPackets(clients[1])
+
 	SendPacket(clients[0], "DISCONNECT", "Gotta fly now!")
 	clients[0].Close()
 
+	// The departure is announced after the debounce window.
 	ExpectPacket(c, clients[1], "CLIENTS_UPDATE")
 
+	// Wait for the registry to converge rather than racing the removal.
+	deadline := time.Now().Add(packetWait)
+	for time.Now().Before(deadline) && server.NrActiveClients() != 1 {
+		time.Sleep(2 * time.Millisecond)
+	}
 	c.Assert(server.NrActiveClients(), Equals, 1)
 	ExpectServerToShutdownCleanly(c, server)
 }
@@ -591,7 +632,10 @@ func (e *EndToEndSuite) TestChat(c *C) {
 	ExpectLoginAsUnregisteredWorks(c, clients[0], "bert")
 	ExpectLoginAsUnregisteredWorks(c, clients[1], "ernie")
 
-	ExpectPacket(c, clients[0], "CLIENTS_UPDATE")
+	// Settle and discard the debounced join announcements; the chat assertions
+	// below must only observe the packets their own actions produce.
+	drainPackets(clients[0])
+	drainPackets(clients[1])
 
 	// Send public messages.
 	SendPacket(clients[0], "CHAT", "hello there", "")
@@ -656,31 +700,36 @@ func (s *EndToEndSuite) TestClientCanTimeout(c *C) {
 func (s *EndToEndSuite) TestRegularPingCycle(c *C) {
 	server, clients := SetupServer(c, 1)
 
-	server.SetPingCycleTime(5 * time.Millisecond)
+	// 50ms is comfortably above the host scheduler granularity while staying
+	// fast; the original used 5ms which is not reliably observable on Windows.
+	cycle := 50 * time.Millisecond
+	server.SetPingCycleTime(cycle)
 
 	ExpectLoginAsUnregisteredWorks(c, clients[0], "testuser")
 
+	// Discard the debounced login announcement so only PING packets follow.
+	drainPackets(clients[0])
+
 	// Regular Ping cycle
-	time.Sleep(6 * time.Millisecond)
+	time.Sleep(cycle + 25*time.Millisecond)
 	ExpectPacket(c, clients[0], "PING")
 	SendPacket(clients[0], "PONG")
-	time.Sleep(6 * time.Millisecond)
+	time.Sleep(cycle + 25*time.Millisecond)
 	ExpectPacket(c, clients[0], "PING")
 
 	// Regular packages are as good as a Pong.
 	SendPacket(clients[0], "CHAT", "hello there", "")
 	ExpectPacket(c, clients[0], "CHAT", "testuser", "hello there", "public")
-	time.Sleep(6 * time.Millisecond)
+	time.Sleep(cycle + 25*time.Millisecond)
 	ExpectPacket(c, clients[0], "PING")
 	SendPacket(clients[0], "CHAT", "hello there", "")
 	ExpectPacket(c, clients[0], "CHAT", "testuser", "hello there", "public")
-	time.Sleep(6 * time.Millisecond)
+	time.Sleep(cycle + 25*time.Millisecond)
 	ExpectPacket(c, clients[0], "PING")
 
-	// Timeout
-	time.Sleep(15 * time.Millisecond)
+	// Timeout: two cycles without a PONG.
+	time.Sleep(2*cycle + 25*time.Millisecond)
 	ExpectPacket(c, clients[0], "DISCONNECT", "CLIENT_TIMEOUT")
-	time.Sleep(1 * time.Millisecond)
 	ExpectClosed(c, clients[0])
 
 	c.Assert(server.NrActiveClients(), Equals, 0)
@@ -766,13 +815,16 @@ func gameTestSetup(c *C, loginThirdConnection bool) (*Server, []FakeConn, GamePi
 	ExpectLoginAsUnregisteredWorks(c, clients[0], "bert")
 	ExpectLoginAsOttoWorks(c, clients[1])
 
-	ExpectPacket(c, clients[0], "CLIENTS_UPDATE")
-
 	if loginThirdConnection {
 		ExpectLoginAsSirVerWorks(c, clients[2])
-		ExpectPacket(c, clients[0], "CLIENTS_UPDATE")
-		ExpectPacket(c, clients[1], "CLIENTS_UPDATE")
 	}
+
+	// Settle and discard the debounced login announcements so every game test
+	// starts with empty packet queues and observes only the packets its own
+	// game actions produce.
+	drainPackets(clients[0])
+	drainPackets(clients[1])
+	drainPackets(clients[2])
 
 	return server, clients, pinger
 }
@@ -965,9 +1017,9 @@ func (s *EndToEndSuite) TestJoinFullGame(c *C) {
 
 	SendPacket(clients[2], "CLIENTS")
 	ExpectPacket(c, clients[2], "CLIENTS", "3",
-		"bert", "build-16", "my cool game", "UNREGISTERED", "",
-		"otto", "build-17", "", "REGISTERED", "",
-		"SirVer", "build-18", "", "SUPERUSER", "")
+		"bert", "build-16", "my cool game", "UNREGISTERED",
+		"otto", "build-17", "", "REGISTERED",
+		"SirVer", "build-18", "", "SUPERUSER")
 
 	ExpectServerToShutdownCleanly(c, server)
 }
@@ -980,9 +1032,9 @@ func (s *EndToEndSuite) TestJoinNonexistingGame(c *C) {
 
 	SendPacket(clients[2], "CLIENTS")
 	ExpectPacket(c, clients[2], "CLIENTS", "3",
-		"bert", "build-16", "", "UNREGISTERED", "",
-		"otto", "build-17", "", "REGISTERED", "",
-		"SirVer", "build-18", "", "SUPERUSER", "")
+		"bert", "build-16", "", "UNREGISTERED",
+		"otto", "build-17", "", "REGISTERED",
+		"SirVer", "build-18", "", "SUPERUSER")
 
 	ExpectServerToShutdownCleanly(c, server)
 }

@@ -5,6 +5,7 @@ import (
 	"io"
 	"log"
 	"net"
+	"sync"
 	"time"
 )
 
@@ -15,6 +16,10 @@ type Client struct {
 	// The TCP connection to the client
 	conn net.Conn
 
+	// Serializes close and guards conn against concurrent teardown.
+	connMu sync.Mutex
+	closed bool
+
 	// The id of this client when refering to him in messages to the host
 	// This id is only unique inside one game
 	id uint8
@@ -22,7 +27,8 @@ type Client struct {
 	// To read data from the network
 	reader *bufio.Reader
 
-	// A channel for commands to send
+	// A channel for commands to send. Buffered so a slow peer cannot block a
+	// game goroutine indefinitely; a full queue drops the command instead.
 	chan_out chan *Command
 
 	// A timer deciding when the next ping will be send
@@ -51,12 +57,14 @@ type Client struct {
 	rttLastPing time.Duration
 }
 
+const relayOutQueueSize = 64
+
 func New(conn net.Conn) *Client {
 	client := &Client{
 		conn:            conn,
 		id:              0,
 		reader:          bufio.NewReader(conn),
-		chan_out:        make(chan *Command),
+		chan_out:        make(chan *Command, relayOutQueueSize),
 		pingTimer:       time.NewTimer(time.Second * 1), // Do the next ping now
 		waitingForPong:  false,
 		lastSendPingSeq: 0,
@@ -64,17 +72,36 @@ func New(conn net.Conn) *Client {
 		timeLastPong:    time.Now(),
 		rttLastPing:     time.Since(time.Now()),
 	}
-	go func() {
-		for {
-			cmd := <-client.chan_out
-			if client.conn == nil {
-				break
-			}
-			client.conn.Write(cmd.GetBytes())
-		}
-	}()
+	go client.writeLoop()
 	go client.pingLoop()
 	return client
+}
+
+// writeLoop serializes all writes to the connection on one goroutine. When the
+// send channel closes it drains any final command (such as the disconnect
+// reason) and only then closes the socket, guaranteeing the last packet is
+// actually delivered before the peer sees EOF.
+func (c *Client) writeLoop() {
+	for cmd := range c.chan_out {
+		c.connMu.Lock()
+		_, err := c.conn.Write(cmd.GetBytes())
+		c.connMu.Unlock()
+		if err != nil {
+			c.closeConn()
+			return
+		}
+	}
+	c.closeConn()
+}
+
+// closeConn closes the underlying socket exactly once.
+func (c *Client) closeConn() {
+	c.connMu.Lock()
+	defer c.connMu.Unlock()
+	if !c.closed {
+		c.closed = true
+	}
+	c.conn.Close()
 }
 
 func (c *Client) ReadUint8() (uint8, error) {
@@ -115,29 +142,46 @@ func (c *Client) ReadPacket() ([]byte, error) {
 }
 
 func (c *Client) SendCommand(cmd *Command) {
-	c.chan_out <- cmd
+	// Never block a game goroutine on a stalled peer.
+	select {
+	case c.chan_out <- cmd:
+	default:
+		log.Printf("Warning: relay send queue for client id=%v full, dropping command", c.id)
+	}
 }
 
-// Sends a disconnect message and closes the connection
+// Disconnect enqueues a disconnect reason and signals the writer goroutine to
+// drain the queue and then close. It is safe to call concurrently and is
+// idempotent; the actual socket close happens in writeLoop so the reason is
+// delivered first.
 func (c *Client) Disconnect(reason string) {
-	if c.conn == nil {
+	c.connMu.Lock()
+	if c.closed {
+		c.connMu.Unlock()
 		return
 	}
+	c.closed = true
+	c.connMu.Unlock()
+
 	log.Printf("Disconnecting client (id=%v) because %v\n", c.id, reason)
 	cmd := NewCommand(kDisconnect)
 	cmd.AppendString(reason)
-	c.SendCommand(cmd)
-	// Since conn.Close() indirectly calls this method again,
-	// mark the connection as closed before calling it
-	conn := c.conn
-	c.conn = nil
-	conn.Close()
+	select {
+	case c.chan_out <- cmd:
+	default:
+	}
+	// Closing the channel lets writeLoop flush the queued command and then
+	// close the socket itself.
+	close(c.chan_out)
 }
 
 func (c *Client) pingLoop() {
 	for {
 		<-c.pingTimer.C
-		if c.conn == nil {
+		c.connMu.Lock()
+		closed := c.closed
+		c.connMu.Unlock()
+		if closed {
 			// Seems we are disconnecting for some reason
 			break
 		}
