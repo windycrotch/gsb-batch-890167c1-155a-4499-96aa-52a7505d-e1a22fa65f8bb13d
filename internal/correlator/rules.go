@@ -32,9 +32,19 @@ func selectPrimary(candidate *v1alpha1.RemediationJob, matched []*v1alpha1.Remed
 	all := make([]*v1alpha1.RemediationJob, 0, len(matched)+1)
 	all = append(all, candidate)
 	all = append(all, matched...)
+	return SelectPrimary(all)
+}
 
-	primary := all[0]
-	for _, p := range all[1:] {
+// SelectPrimary applies the deterministic primary-selection rules to an
+// arbitrary set of group members. Exported so the controller's suppression
+// recovery path can elect a new primary from surviving members after the
+// original primary disappeared, using exactly the same ordering rules as the
+// correlation rules (kind rank, then oldest creation, then smallest name).
+//
+// The slice must be non-empty; callers guarantee at least one survivor.
+func SelectPrimary(members []*v1alpha1.RemediationJob) *v1alpha1.RemediationJob {
+	primary := members[0]
+	for _, p := range members[1:] {
 		pr := kindRank(p.Spec.Finding.Kind)
 		cr := kindRank(primary.Spec.Finding.Kind)
 		if pr > cr {

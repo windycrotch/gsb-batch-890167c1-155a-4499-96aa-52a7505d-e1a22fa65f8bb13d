@@ -742,8 +742,10 @@ func TestRemediationJobReconciler_Terminal_NoOp(t *testing.T) {
 			}
 
 			if tc.phase == v1alpha1.PhaseFailed {
-				if result.RequeueAfter != 0 || result.Requeue {
-					t.Errorf("Failed phase: expected zero Result, got %+v", result)
+				// A below-cap Failed job now schedules a re-dispatch round by
+				// resetting to Pending; it must not build a Job in this reconcile.
+				if result.RequeueAfter == 0 {
+					t.Errorf("Failed phase: expected a retry RequeueAfter, got %+v", result)
 				}
 			}
 

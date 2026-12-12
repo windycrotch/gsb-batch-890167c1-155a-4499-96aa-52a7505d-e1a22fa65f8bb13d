@@ -20,10 +20,23 @@ import (
 
 	v1alpha1 "github.com/lenaxia/k8s-mechanic/api/v1alpha1"
 	"github.com/lenaxia/k8s-mechanic/internal/config"
+	"github.com/lenaxia/k8s-mechanic/internal/coordinator"
 	"github.com/lenaxia/k8s-mechanic/internal/correlator"
 	"github.com/lenaxia/k8s-mechanic/internal/domain"
 	"github.com/lenaxia/k8s-mechanic/internal/metrics"
 )
+
+// RequeueAfterSuppressed is the interval at which a Suppressed RemediationJob
+// re-evaluates whether its primary is still alive. The bound is deliberately
+// short relative to the suppression grace period so that a vanished primary is
+// detected promptly without hammering the API server.
+const RequeueAfterSuppressed = 5 * time.Second
+
+// RequeueAfterFailedRetry is the backoff before a below-cap Failed
+// RemediationJob is re-dispatched. Bounding it inside the process (rather than
+// waiting for an external trigger) makes retry convergence self-driven and
+// independent of how often the source object changes.
+const RequeueAfterFailedRetry = 10 * time.Second
 
 //+kubebuilder:rbac:groups=remediation.mechanic.io,resources=remediationjobs,verbs=get;list;watch;create;update;patch;delete
 //+kubebuilder:rbac:groups=remediation.mechanic.io,resources=remediationjobs/status,verbs=get;update;patch
@@ -48,6 +61,12 @@ type RemediationJobReconciler struct {
 	// Correlator holds jobs for the correlation window before dispatching.
 	// nil disables correlation entirely (escape hatch).
 	Correlator *correlator.Correlator
+	// GroupCoordinator serializes the evaluate → suppress → dispatch critical
+	// section per correlation group across concurrent Reconcile workers, so a
+	// group can only ever produce one agent Job. It is in-process state; the
+	// API server (phases/labels) remains the durable source of truth across
+	// restarts. nil is tolerated and disables only the in-process locking.
+	GroupCoordinator *coordinator.GroupCoordinator
 }
 
 // Reconcile implements ctrl.Reconciler.
@@ -153,28 +172,40 @@ func (r *RemediationJobReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 				zap.Bool("prMerged", rjob.Status.PRMerged),
 			)
 		}
-		// CompletedAt is nil — the terminal status-patch for this job failed in a
-		// prior reconcile (the owned-jobs sync set Phase=Succeeded but couldn't write
-		// CompletedAt). Patch it now so the TTL clock can start on the next reconcile.
-		rjobCopy := rjob.DeepCopyObject().(*v1alpha1.RemediationJob)
-		now := metav1.Now()
-		rjob.Status.CompletedAt = &now
-		if err := r.Status().Patch(ctx, &rjob, client.MergeFrom(rjobCopy)); err != nil {
-			return ctrl.Result{}, err
-		}
-		return ctrl.Result{Requeue: true}, nil
+		return ctrl.Result{}, nil
 
 	case v1alpha1.PhaseFailed:
-		return ctrl.Result{}, nil
+		// Below the retry cap: drive the next dispatch round from this
+		// controller instead of relying on an external source-object trigger.
+		// RetryCount is preserved on the same object, so the cap is actually
+		// reachable across rounds (a delete-and-recreate loop would reset it to
+		// zero and retry forever). The phase reset lands in the normal
+		// Pending-style flow below on the next reconcile.
+		if rjob.Status.RetryCount >= r.effectiveMaxRetries(&rjob) {
+			// Defensive: a Failed object at/over the cap must be treated as a
+			// permanent tombstone; fall through to the terminal TTL handler.
+			return r.reconcileTerminalTTL(ctx, &rjob, ttl)
+		}
+		if _, err := r.resetFailedForRetry(ctx, &rjob); err != nil {
+			return ctrl.Result{}, err
+		}
+		return ctrl.Result{RequeueAfter: RequeueAfterFailedRetry}, nil
 
-	case v1alpha1.PhasePermanentlyFailed:
-		return ctrl.Result{}, nil
-
-	case v1alpha1.PhaseCancelled:
-		return ctrl.Result{}, nil
+	case v1alpha1.PhasePermanentlyFailed, v1alpha1.PhaseCancelled:
+		// Terminal tombstones never dispatch again, but they must not live
+		// forever: after the retention period they are deleted so the pending
+		// count converges and a future finding with the same fingerprint can be
+		// recreated cleanly.
+		return r.reconcileTerminalTTL(ctx, &rjob, ttl)
 
 	case v1alpha1.PhaseSuppressed:
-		return ctrl.Result{}, nil
+		// A suppressed member only exists while its group's primary is alive and
+		// has not reached a terminal state. Re-check primary liveness on every
+		// reconcile instead of parking here indefinitely: after the grace
+		// period the remaining members must be able to converge back to a
+		// dispatchable state. Suppressed jobs are never re-dispatched directly
+		// (they carry no owned Job); recovery always goes through Pending first.
+		return r.reconcileSuppressed(ctx, &rjob)
 
 	case v1alpha1.PhaseDispatched, v1alpha1.PhaseRunning:
 		// Fall through to Step 3 (owned-jobs sync). If the owned batch/v1 Job still
@@ -351,6 +382,10 @@ func (r *RemediationJobReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 				return ctrl.Result{RequeueAfter: window - age}, nil
 			}
 		}
+
+		// Pre-lock read: determine whether correlation applies at all and derive
+		// the lock key. No mutation happens here, so an uncontended job never
+		// serializes against other groups.
 		peers, peersErr := r.pendingPeers(ctx, &rjob)
 		if peersErr != nil {
 			return ctrl.Result{}, fmt.Errorf("listing pending peers: %w", peersErr)
@@ -359,117 +394,42 @@ func (r *RemediationJobReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 		if err != nil {
 			return ctrl.Result{}, fmt.Errorf("correlator evaluate: %w", err)
 		}
-		if found {
-			if group.PrimaryUID != rjob.UID {
-				var primaryJob v1alpha1.RemediationJob
-				primaryGone := true
-				var allInNS v1alpha1.RemediationJobList
-				if listErr := r.List(ctx, &allInNS,
-					client.InNamespace(r.Cfg.AgentNamespace),
-					client.MatchingLabels{"app.kubernetes.io/managed-by": "mechanic-watcher"},
-				); listErr != nil {
-					return ctrl.Result{}, fmt.Errorf("listing all jobs to check primary liveness: %w", listErr)
-				} else {
-					for i := range allInNS.Items {
-						if allInNS.Items[i].UID == group.PrimaryUID {
-							primaryJob = allInNS.Items[i]
-							primaryGone = false
-							break
-						}
-					}
-				}
-				_ = primaryJob
-				gracePeriod := 3 * time.Duration(r.Cfg.CorrelationWindowSeconds) * time.Second
-				waitedLongEnough := time.Since(rjob.CreationTimestamp.Time) > gracePeriod+window
-				if primaryGone && waitedLongEnough {
-					if r.Log != nil {
-						r.Log.Warn("correlation: primary disappeared after grace period; falling back to solo dispatch",
-							zap.String("remediationJob", rjob.Name),
-							zap.String("expectedPrimaryUID", string(group.PrimaryUID)),
-						)
-					}
-				} else {
-					return ctrl.Result{RequeueAfter: 5 * time.Second}, nil
-				}
-			}
 
-			if group.PrimaryUID == rjob.UID {
-				if existing := rjob.Status.CorrelationGroupID; existing != "" {
-					group.GroupID = existing
-				} else if existing := rjob.Labels[domain.CorrelationGroupIDLabel]; existing != "" {
-					group.GroupID = existing
-				}
-				if err := r.suppressCorrelatedPeers(ctx, peers, group); err != nil {
-					return ctrl.Result{}, err
-				}
-				rjobStatusCopy := rjob.DeepCopyObject().(*v1alpha1.RemediationJob)
-				rjob.Status.CorrelationGroupID = group.GroupID
-				if err := r.Status().Patch(ctx, &rjob, client.MergeFrom(rjobStatusCopy)); err != nil {
-					return ctrl.Result{}, err
-				}
-				rjobCopy := rjob.DeepCopyObject().(*v1alpha1.RemediationJob)
-				if rjob.Labels == nil {
-					rjob.Labels = make(map[string]string)
-				}
-				rjob.Labels[domain.CorrelationGroupIDLabel] = group.GroupID
-				rjob.Labels[domain.CorrelationGroupRoleLabel] = domain.CorrelationRolePrimary
-				if err := r.Patch(ctx, &rjob, client.MergeFrom(rjobCopy)); err != nil {
-					return ctrl.Result{}, err
-				}
-				if r.Log != nil {
-					r.Log.Info("dispatching correlated primary",
-						zap.String("remediationJob", rjob.Name),
-						zap.String("rule", group.Rule),
-						zap.String("groupID", group.GroupID),
-						zap.Int("correlatedPeers", len(group.CorrelatedUIDs)),
-					)
-				}
-				return ctrl.Result{}, r.dispatch(ctx, &rjob, group.AllFindings)
+		lockKey := r.correlationLockKey(&rjob, peers, &group, found)
+		if lockKey != "" {
+			if r.GroupCoordinator != nil {
+				unlock := r.GroupCoordinator.Lock(lockKey)
+				defer unlock()
 			}
-		}
-
-		if rjob.Status.CorrelationGroupID != "" && rjob.Status.Phase == v1alpha1.PhasePending {
-			var allPeers v1alpha1.RemediationJobList
-			if listErr := r.List(ctx, &allPeers,
-				client.InNamespace(r.Cfg.AgentNamespace),
-				client.MatchingLabels{"app.kubernetes.io/managed-by": "mechanic-watcher"},
-			); listErr != nil {
-				return ctrl.Result{}, fmt.Errorf("listing peers for correlation recovery: %w", listErr)
-			}
-			var recoveredFindings []v1alpha1.FindingSpec
-			for i := range allPeers.Items {
-				p := &allPeers.Items[i]
-				if p.UID == rjob.UID {
-					continue
+			// Re-fetch inside the lock so the decision is made on the latest
+			// committed state, not the stale snapshot another worker may have
+			// just mutated (e.g. suppressed this job or dispatched the primary).
+			if err := r.Get(ctx, client.ObjectKeyFromObject(&rjob), &rjob); err != nil {
+				if apierrors.IsNotFound(err) {
+					return ctrl.Result{}, nil
 				}
-				if p.Status.CorrelationGroupID == rjob.Status.CorrelationGroupID &&
-					p.Status.Phase == v1alpha1.PhaseSuppressed {
-					recoveredFindings = append(recoveredFindings, p.Spec.Finding)
-				}
-			}
-			if len(recoveredFindings) == 0 && r.Log != nil {
-				r.Log.Warn("correlation recovery: no suppressed peers found for group; dispatching primary as solo",
-					zap.String("remediationJob", rjob.Name),
-					zap.String("groupID", rjob.Status.CorrelationGroupID),
-				)
-			}
-			if rjob.Labels[domain.CorrelationGroupIDLabel] == "" {
-				rjobCopy := rjob.DeepCopyObject().(*v1alpha1.RemediationJob)
-				if rjob.Labels == nil {
-					rjob.Labels = make(map[string]string)
-				}
-				rjob.Labels[domain.CorrelationGroupIDLabel] = rjob.Status.CorrelationGroupID
-				rjob.Labels[domain.CorrelationGroupRoleLabel] = domain.CorrelationRolePrimary
-				if err := r.Patch(ctx, &rjob, client.MergeFrom(rjobCopy)); err != nil {
-					return ctrl.Result{}, err
-				}
-			}
-			if limited, result, err := r.concurrencyGate(ctx); err != nil {
 				return ctrl.Result{}, err
-			} else if limited {
+			}
+			// Another worker may have already suppressed this member. The
+			// Suppressed phase handler (reconcileSuppressed) owns the next step;
+			// never fall through to dispatch from a suppressed state, which is how
+			// a second agent Job for the group used to be created.
+			if rjob.Status.Phase == v1alpha1.PhaseSuppressed {
+				return r.reconcileSuppressed(ctx, &rjob)
+			}
+			if rjob.Status.Phase != v1alpha1.PhasePending {
+				// Dispatched/terminal in the meantime — the normal phase machinery
+				// above already handled it on the next reconcile.
+				return ctrl.Result{}, nil
+			}
+
+			handled, result, err := r.reconcileCorrelationLocked(ctx, &rjob, window)
+			if err != nil {
+				return ctrl.Result{}, err
+			}
+			if handled {
 				return result, nil
 			}
-			return ctrl.Result{}, r.dispatch(ctx, &rjob, recoveredFindings)
 		}
 	}
 
@@ -482,6 +442,644 @@ func (r *RemediationJobReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 
 	// Step 5+6+7: build, create, and dispatch the Job with no correlated findings.
 	return ctrl.Result{}, r.dispatch(ctx, &rjob, nil)
+}
+
+// correlationLockKey builds the GroupCoordinator key for this candidate. A
+// non-empty key means the candidate participates in a correlation group and
+// the caller must run the locked critical section; an empty key means the job
+// is a solo candidate and may dispatch without group serialization.
+//
+// Two inputs feed the key so that every reconcile path for one logical group
+// contends on the same lock:
+//   - the deterministic member set returned by the rules (fresh evaluation),
+//   - the already-persisted CorrelationGroupID (restart/recovery path where
+//     peers are no longer Pending and therefore invisible to the rules).
+func (r *RemediationJobReconciler) correlationLockKey(
+	candidate *v1alpha1.RemediationJob,
+	peers []*v1alpha1.RemediationJob,
+	group *correlator.CorrelationGroup,
+	found bool,
+) string {
+	// A persisted group ID is stable across reconciles and restarts, so it is
+	// the preferred key on the recovery path (peers may no longer be Pending
+	// and therefore invisible to the rules).
+	if candidate.Status.CorrelationGroupID != "" {
+		return coordinator.MemberKey(nil, candidate.Status.CorrelationGroupID)
+	}
+	if candidate.Labels != nil && candidate.Labels[domain.CorrelationGroupIDLabel] != "" {
+		return coordinator.MemberKey(nil, candidate.Labels[domain.CorrelationGroupIDLabel])
+	}
+	// Fresh evaluation: key off the deterministic member UID set only. The
+	// rule-generated GroupID is random per evaluation and must NOT participate,
+	// otherwise two members of the same logical group would derive different
+	// keys and fail to serialize.
+	if found {
+		members := make([]types.UID, 0, len(group.CorrelatedUIDs)+1)
+		members = append(members, group.PrimaryUID)
+		members = append(members, group.CorrelatedUIDs...)
+		return coordinator.MemberKey(members, "")
+	}
+	return ""
+}
+
+// reconcileCorrelationLocked runs the authoritative correlation decision while
+// the caller holds the group lock. It re-reads all group state inside the lock
+// and either:
+//   - suppresses this candidate (another live primary owns the group),
+//   - dispatches exactly one primary agent Job for the group,
+//   - re-evaluates after the grace period when the primary disappeared,
+//   - recovers a previously-persisted group (controller restart path),
+//   - returns handled=false when correlation no longer applies (solo dispatch).
+func (r *RemediationJobReconciler) reconcileCorrelationLocked(
+	ctx context.Context,
+	rjob *v1alpha1.RemediationJob,
+	window time.Duration,
+) (bool, ctrl.Result, error) {
+	peers, err := r.pendingPeers(ctx, rjob)
+	if err != nil {
+		return false, ctrl.Result{}, fmt.Errorf("listing pending peers: %w", err)
+	}
+	group, found, err := r.Correlator.Evaluate(ctx, rjob, peers, r.Client)
+	if err != nil {
+		return false, ctrl.Result{}, fmt.Errorf("correlator evaluate: %w", err)
+	}
+
+	// Prefer a group ID that was already persisted so re-evaluation never
+	// renames an in-flight group (the idempotency invariant relied on by the
+	// restart recovery path).
+	if rjob.Status.CorrelationGroupID != "" {
+		group.GroupID = rjob.Status.CorrelationGroupID
+	} else if rjob.Labels != nil && rjob.Labels[domain.CorrelationGroupIDLabel] != "" {
+		group.GroupID = rjob.Labels[domain.CorrelationGroupIDLabel]
+	}
+
+	if found {
+		// Hard invariant: a group that already has a dispatched agent Job must
+		// never get a second one, regardless of which member is reconciling.
+		if dispatched, dErr := r.groupAlreadyDispatched(ctx, group, rjob); dErr != nil {
+			return false, ctrl.Result{}, dErr
+		} else if dispatched {
+			if rjob.Status.Phase == v1alpha1.PhasePending {
+				if sErr := r.transitionSuppressed(ctx, rjob, group.GroupID, group.PrimaryUID); sErr != nil {
+					return false, ctrl.Result{}, sErr
+				}
+			}
+			return true, ctrl.Result{RequeueAfter: RequeueAfterSuppressed}, nil
+		}
+
+		if group.PrimaryUID != rjob.UID {
+			// Non-primary candidate: wait for the primary while it is alive.
+			live, lErr := r.primaryLive(ctx, group.PrimaryUID)
+			if lErr != nil {
+				return false, ctrl.Result{}, lErr
+			}
+			gracePeriod := 3 * time.Duration(r.Cfg.CorrelationWindowSeconds) * time.Second
+			waitedLongEnough := time.Since(rjob.CreationTimestamp.Time) > gracePeriod+window
+			if live || !waitedLongEnough {
+				// Stay Pending and let the primary suppress/dispatch. Do NOT
+				// self-suppress here: a Pending member is how the primary sees
+				// its peers in pendingPeers.
+				return true, ctrl.Result{RequeueAfter: RequeueAfterSuppressed}, nil
+			}
+			if r.Log != nil {
+				r.Log.Warn("correlation: primary disappeared after grace period; re-electing from survivors",
+					zap.String("remediationJob", rjob.Name),
+					zap.String("expectedPrimaryUID", string(group.PrimaryUID)),
+				)
+			}
+			// Deterministically elect one replacement primary among the
+			// surviving members instead of falling through to independent solo
+			// dispatches (which would create one Job per survivor).
+			return r.reelectFromMembers(ctx, rjob, peers, group)
+		}
+		// This candidate is the primary.
+		return r.dispatchAsPrimary(ctx, rjob, peers, group)
+	}
+
+	// Either no fresh rule match (peers may already be Suppressed after a
+	// restart) or the original primary vanished. Recover from persisted state.
+	if rjob.Status.CorrelationGroupID != "" {
+		return r.recoverCorrelationGroup(ctx, rjob, window)
+	}
+
+	// No group persisted and no fresh match: solo dispatch by the caller.
+	return false, ctrl.Result{}, nil
+}
+
+// reelectFromMembers chooses a single replacement primary deterministically
+// (same ranking rules as the correlation rules) among the surviving Pending
+// members after the original primary disappeared. Only the elected member
+// dispatches — and it does so while holding the group lock, so exactly one
+// agent Job is created for the group. Non-elected members requeue and are
+// suppressed by the new primary on its next reconcile.
+//
+// When any member already carries a persisted CorrelationGroupID (e.g. peers
+// that were suppressed before the primary vanished), the re-elected primary
+// reuses that stable ID instead of the rule's freshly-generated random one, so
+// the group identity, label set and coordinator lock key stay consistent.
+func (r *RemediationJobReconciler) reelectFromMembers(
+	ctx context.Context,
+	rjob *v1alpha1.RemediationJob,
+	peers []*v1alpha1.RemediationJob,
+	group correlator.CorrelationGroup,
+) (bool, ctrl.Result, error) {
+	members := make([]*v1alpha1.RemediationJob, 0, len(peers)+1)
+	members = append(members, rjob)
+	members = append(members, peers...)
+	elected := correlator.SelectPrimary(members)
+	if elected.UID != rjob.UID {
+		return true, ctrl.Result{RequeueAfter: RequeueAfterSuppressed}, nil
+	}
+	for _, m := range members {
+		if m.Status.CorrelationGroupID != "" {
+			group.GroupID = m.Status.CorrelationGroupID
+			break
+		}
+		if m.Labels != nil && m.Labels[domain.CorrelationGroupIDLabel] != "" {
+			group.GroupID = m.Labels[domain.CorrelationGroupIDLabel]
+			break
+		}
+	}
+	return r.dispatchAsPrimary(ctx, rjob, peers, group)
+}
+
+// dispatchAsPrimary runs the primary half of the critical section: suppress
+// every correlated peer, persist the group identity on the primary, pass the
+// concurrency gate, and create the single agent Job for the group.
+func (r *RemediationJobReconciler) dispatchAsPrimary(
+	ctx context.Context,
+	rjob *v1alpha1.RemediationJob,
+	peers []*v1alpha1.RemediationJob,
+	group correlator.CorrelationGroup,
+) (bool, ctrl.Result, error) {
+	if err := r.suppressCorrelatedPeers(ctx, peers, group); err != nil {
+		return false, ctrl.Result{}, err
+	}
+	rjobStatusCopy := rjob.DeepCopyObject().(*v1alpha1.RemediationJob)
+	rjob.Status.CorrelationGroupID = group.GroupID
+	if err := r.Status().Patch(ctx, rjob, client.MergeFrom(rjobStatusCopy)); err != nil {
+		return false, ctrl.Result{}, err
+	}
+	rjobCopy := rjob.DeepCopyObject().(*v1alpha1.RemediationJob)
+	if rjob.Labels == nil {
+		rjob.Labels = make(map[string]string)
+	}
+	rjob.Labels[domain.CorrelationGroupIDLabel] = group.GroupID
+	rjob.Labels[domain.CorrelationGroupRoleLabel] = domain.CorrelationRolePrimary
+	if err := r.Patch(ctx, rjob, client.MergeFrom(rjobCopy)); err != nil {
+		return false, ctrl.Result{}, err
+	}
+	if r.Log != nil {
+		r.Log.Info("dispatching correlated primary",
+			zap.String("remediationJob", rjob.Name),
+			zap.String("rule", group.Rule),
+			zap.String("groupID", group.GroupID),
+			zap.Int("correlatedPeers", len(group.CorrelatedUIDs)),
+		)
+	}
+	if limited, result, err := r.concurrencyGate(ctx); err != nil {
+		return false, ctrl.Result{}, err
+	} else if limited {
+		return true, result, nil
+	}
+	if err := r.dispatch(ctx, rjob, group.AllFindings); err != nil {
+		return false, ctrl.Result{}, err
+	}
+	return true, ctrl.Result{}, nil
+}
+
+// recoverCorrelationGroup handles a Pending job that already carries a
+// persisted CorrelationGroupID but has no live primary (controller restart or
+// primary deleted before dispatch). It reconstructs the surviving member set,
+// waits out the grace period, then deterministically elects one survivor as
+// the new primary and dispatches it — exactly once, under the group lock.
+func (r *RemediationJobReconciler) recoverCorrelationGroup(
+	ctx context.Context,
+	rjob *v1alpha1.RemediationJob,
+	window time.Duration,
+) (bool, ctrl.Result, error) {
+	var allInNS v1alpha1.RemediationJobList
+	if err := r.List(ctx, &allInNS,
+		client.InNamespace(r.Cfg.AgentNamespace),
+		client.MatchingLabels{"app.kubernetes.io/managed-by": "mechanic-watcher"},
+	); err != nil {
+		return false, ctrl.Result{}, fmt.Errorf("listing group members for recovery: %w", err)
+	}
+
+	groupID := rjob.Status.CorrelationGroupID
+	survivors := make([]*v1alpha1.RemediationJob, 0)
+	dispatchable := make([]*v1alpha1.RemediationJob, 0)
+	var recoveredFindings []v1alpha1.FindingSpec
+	var primary *v1alpha1.RemediationJob
+	for i := range allInNS.Items {
+		p := &allInNS.Items[i]
+		if p.Status.CorrelationGroupID != groupID &&
+			p.Labels[domain.CorrelationGroupIDLabel] != groupID {
+			continue
+		}
+		if p.Status.Phase == v1alpha1.PhaseCancelled {
+			continue
+		}
+		// A live primary that already dispatched means this member stays suppressed.
+		if p.Labels[domain.CorrelationGroupRoleLabel] == domain.CorrelationRolePrimary &&
+			(p.Status.Phase == v1alpha1.PhaseDispatched ||
+				p.Status.Phase == v1alpha1.PhaseRunning ||
+				p.Status.Phase == v1alpha1.PhaseSucceeded ||
+				p.Status.Phase == v1alpha1.PhaseFailed ||
+				p.Status.Phase == v1alpha1.PhasePermanentlyFailed) {
+			primary = p
+		}
+		survivors = append(survivors, p)
+		// Only Pending members can be elected as a replacement primary:
+		// Suppressed members reconcile through the liveness handler, not this
+		// path, so electing one would leave the group without a driving job.
+		if p.Status.Phase == v1alpha1.PhasePending {
+			dispatchable = append(dispatchable, p)
+		}
+		if p.UID != rjob.UID && p.Status.Phase == v1alpha1.PhaseSuppressed {
+			recoveredFindings = append(recoveredFindings, p.Spec.Finding)
+		}
+	}
+
+	if primary != nil {
+		// The group's primary is already running/terminal — no second dispatch.
+		if rjob.Status.Phase == v1alpha1.PhasePending {
+			if err := r.transitionSuppressed(ctx, rjob, groupID, primary.UID); err != nil {
+				return false, ctrl.Result{}, err
+			}
+		}
+		return true, ctrl.Result{RequeueAfter: RequeueAfterSuppressed}, nil
+	}
+
+	if len(survivors) == 0 {
+		// Group vanished entirely; let the caller treat this as solo.
+		return false, ctrl.Result{}, nil
+	}
+
+	gracePeriod := 3 * time.Duration(r.Cfg.CorrelationWindowSeconds) * time.Second
+	waitedLongEnough := time.Since(rjob.CreationTimestamp.Time) > gracePeriod+window
+	if !waitedLongEnough {
+		return true, ctrl.Result{RequeueAfter: RequeueAfterSuppressed}, nil
+	}
+
+	// Deterministic re-election among the Pending survivors only.
+	if len(dispatchable) == 0 {
+		// No member can currently drive a dispatch; retry on the next interval
+		// rather than dispatching from a non-Pending state.
+		return true, ctrl.Result{RequeueAfter: RequeueAfterSuppressed}, nil
+	}
+	elected := correlator.SelectPrimary(dispatchable)
+	if elected.UID != rjob.UID {
+		// Another survivor is the new primary; give it a chance to run.
+		return true, ctrl.Result{RequeueAfter: RequeueAfterSuppressed}, nil
+	}
+
+	if len(recoveredFindings) == 0 && r.Log != nil {
+		r.Log.Warn("correlation recovery: no suppressed peers found for group; dispatching primary as solo",
+			zap.String("remediationJob", rjob.Name),
+			zap.String("groupID", groupID),
+		)
+	}
+
+	rjobCopy := rjob.DeepCopyObject().(*v1alpha1.RemediationJob)
+	if rjob.Labels == nil {
+		rjob.Labels = make(map[string]string)
+	}
+	rjob.Labels[domain.CorrelationGroupIDLabel] = groupID
+	rjob.Labels[domain.CorrelationGroupRoleLabel] = domain.CorrelationRolePrimary
+	if err := r.Patch(ctx, rjob, client.MergeFrom(rjobCopy)); err != nil {
+		return false, ctrl.Result{}, err
+	}
+	if limited, result, err := r.concurrencyGate(ctx); err != nil {
+		return false, ctrl.Result{}, err
+	} else if limited {
+		return true, result, nil
+	}
+	if err := r.dispatch(ctx, rjob, recoveredFindings); err != nil {
+		return false, ctrl.Result{}, err
+	}
+	return true, ctrl.Result{}, nil
+}
+
+// primaryLive reports whether a RemediationJob with the given UID still exists
+// in the agent namespace in any phase. Existence in a terminal phase still
+// counts as "live" for liveness purposes — the suppression handler decides
+// what to do with terminal primaries; this check only answers "did the object
+// disappear".
+func (r *RemediationJobReconciler) primaryLive(ctx context.Context, uid types.UID) (bool, error) {
+	var allInNS v1alpha1.RemediationJobList
+	if err := r.List(ctx, &allInNS,
+		client.InNamespace(r.Cfg.AgentNamespace),
+		client.MatchingLabels{"app.kubernetes.io/managed-by": "mechanic-watcher"},
+	); err != nil {
+		return false, fmt.Errorf("listing all jobs to check primary liveness: %w", err)
+	}
+	for i := range allInNS.Items {
+		if allInNS.Items[i].UID == uid {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// groupAlreadyDispatched reports whether any member of the correlation group
+// has already created its agent Job (phase Dispatched/Running or a terminal
+// phase reached through a Job). It is the restart-safe backstop for the
+// one-Job-per-group invariant: the in-process lock serializes workers in one
+// process, this check serializes against state committed before a restart.
+func (r *RemediationJobReconciler) groupAlreadyDispatched(
+	ctx context.Context,
+	group correlator.CorrelationGroup,
+	candidate *v1alpha1.RemediationJob,
+) (bool, error) {
+	var allInNS v1alpha1.RemediationJobList
+	if err := r.List(ctx, &allInNS,
+		client.InNamespace(r.Cfg.AgentNamespace),
+		client.MatchingLabels{"app.kubernetes.io/managed-by": "mechanic-watcher"},
+	); err != nil {
+		return false, fmt.Errorf("listing group members for dispatch guard: %w", err)
+	}
+	memberUIDs := make(map[types.UID]struct{}, len(group.CorrelatedUIDs)+1)
+	memberUIDs[group.PrimaryUID] = struct{}{}
+	for _, uid := range group.CorrelatedUIDs {
+		memberUIDs[uid] = struct{}{}
+	}
+	terminalWithJob := map[v1alpha1.RemediationJobPhase]struct{}{
+		v1alpha1.PhaseSucceeded:         {},
+		v1alpha1.PhaseFailed:            {},
+		v1alpha1.PhasePermanentlyFailed: {},
+	}
+	for i := range allInNS.Items {
+		p := &allInNS.Items[i]
+		inGroup := false
+		if _, ok := memberUIDs[p.UID]; ok {
+			inGroup = true
+		}
+		if !inGroup && (p.Status.CorrelationGroupID == group.GroupID ||
+			p.Labels[domain.CorrelationGroupIDLabel] == group.GroupID) {
+			inGroup = true
+		}
+		if !inGroup || p.UID == candidate.UID {
+			continue
+		}
+		if p.Status.Phase == v1alpha1.PhaseDispatched ||
+			p.Status.Phase == v1alpha1.PhaseRunning {
+			return true, nil
+		}
+		if _, ok := terminalWithJob[p.Status.Phase]; ok && p.Status.JobRef != "" {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// effectiveMaxRetries resolves the retry cap for a RemediationJob, applying
+// the operator default when Spec.MaxRetries was left unset.
+func (r *RemediationJobReconciler) effectiveMaxRetries(rjob *v1alpha1.RemediationJob) int32 {
+	maxRetries := rjob.Spec.MaxRetries
+	if maxRetries <= 0 {
+		return 3
+	}
+	return maxRetries
+}
+
+// reconcileTerminalTTL enforces retention on terminal RemediationJobs that do
+// not carry the Succeeded-specific PR-merge logic (PermanentlyFailed,
+// Cancelled, and defensively Failed-at-cap). The retention clock starts at
+// CompletedAt when present, otherwise at the object's creation time, so every
+// terminal object is eventually deleted and the same fingerprint can be
+// recreated by a future finding.
+func (r *RemediationJobReconciler) reconcileTerminalTTL(
+	ctx context.Context,
+	rjob *v1alpha1.RemediationJob,
+	ttl time.Duration,
+) (ctrl.Result, error) {
+	clockStart := rjob.CreationTimestamp.Time
+	if rjob.Status.CompletedAt != nil {
+		clockStart = rjob.Status.CompletedAt.Time
+	}
+	deadline := clockStart.Add(ttl)
+	if time.Now().Before(deadline) {
+		// Clamp the requeue so a freshly-tombstoned object is still revisited
+		// promptly enough for the pending-count gauge to converge.
+		return ctrl.Result{RequeueAfter: time.Until(deadline)}, nil
+	}
+	if err := r.Delete(ctx, rjob); err != nil && !apierrors.IsNotFound(err) {
+		return ctrl.Result{}, err
+	}
+	if r.Log != nil {
+		r.Log.Info("terminal RemediationJob deleted by retention TTL",
+			zap.Bool("audit", true),
+			zap.String("event", "remediationjob.deleted_ttl"),
+			zap.String("remediationJob", rjob.Name),
+			zap.String("namespace", rjob.Namespace),
+			zap.String("phase", string(rjob.Status.Phase)),
+		)
+	}
+	return ctrl.Result{}, nil
+}
+
+// resetFailedForRetry returns a below-cap Failed RemediationJob to the Pending
+// phase so the normal dispatch flow re-creates its agent Job, while preserving
+// RetryCount (the cap therefore stays reachable) and clearing the previous
+// dispatch's status references. The previously-failed batch/v1 Job is removed
+// first so the deterministic Job name can be reused without an
+// AlreadyExists collision and without producing a duplicate Job.
+func (r *RemediationJobReconciler) resetFailedForRetry(
+	ctx context.Context,
+	rjob *v1alpha1.RemediationJob,
+) (bool, error) {
+	// Remove the owned, terminal batch/v1 Job(s). The name is deterministic
+	// (mechanic-agent-<fingerprint12>), so deleting the old one lets the next
+	// dispatch reuse the same name cleanly.
+	var ownedJobs batchv1.JobList
+	if err := r.List(ctx, &ownedJobs,
+		client.InNamespace(r.Cfg.AgentNamespace),
+		client.MatchingLabels{"remediation.mechanic.io/remediation-job": rjob.Name},
+	); err != nil {
+		return false, fmt.Errorf("listing owned jobs for retry reset: %w", err)
+	}
+	for i := range ownedJobs.Items {
+		if err := r.Delete(ctx, &ownedJobs.Items[i]); err != nil && !apierrors.IsNotFound(err) {
+			return false, fmt.Errorf("deleting failed owned job for retry: %w", err)
+		}
+	}
+
+	rjobCopy := rjob.DeepCopyObject().(*v1alpha1.RemediationJob)
+	rjob.Status.Phase = v1alpha1.PhasePending
+	rjob.Status.JobRef = ""
+	rjob.Status.DispatchedAt = nil
+	// Keep RetryCount and CompletedAt history; the next failure increments the
+	// counter exactly once via the first-entry-into-Failed guard.
+	if err := r.Status().Patch(ctx, rjob, client.MergeFrom(rjobCopy)); err != nil {
+		if apierrors.IsNotFound(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	if r.Log != nil {
+		r.Log.Info("re-dispatch scheduled for failed RemediationJob",
+			zap.Bool("audit", true),
+			zap.String("event", "remediationjob.retry_scheduled"),
+			zap.String("remediationJob", rjob.Name),
+			zap.Int32("retryCount", rjob.Status.RetryCount),
+			zap.Int32("maxRetries", r.effectiveMaxRetries(rjob)),
+		)
+	}
+	return true, nil
+}
+
+// reconcileSuppressed drives a Suppressed member of a correlation group. It
+// never dispatches directly: suppressed members either wait for their live
+// primary, get closed out when the primary reached a terminal state, or — once
+// the primary has been gone for the grace period — return to Pending so the
+// locked recovery path can elect a single replacement primary. This replaces
+// the previous behaviour where suppressed jobs parked forever and leaked the
+// pending count.
+func (r *RemediationJobReconciler) reconcileSuppressed(
+	ctx context.Context,
+	rjob *v1alpha1.RemediationJob,
+) (ctrl.Result, error) {
+	groupID := rjob.Status.CorrelationGroupID
+	if groupID == "" && rjob.Labels != nil {
+		groupID = rjob.Labels[domain.CorrelationGroupIDLabel]
+	}
+
+	var allInNS v1alpha1.RemediationJobList
+	if err := r.List(ctx, &allInNS,
+		client.InNamespace(r.Cfg.AgentNamespace),
+		client.MatchingLabels{"app.kubernetes.io/managed-by": "mechanic-watcher"},
+	); err != nil {
+		return ctrl.Result{}, fmt.Errorf("listing group members for suppressed reconcile: %w", err)
+	}
+
+	var primary *v1alpha1.RemediationJob
+	for i := range allInNS.Items {
+		p := &allInNS.Items[i]
+		sameGroup := p.Status.CorrelationGroupID == groupID ||
+			p.Labels[domain.CorrelationGroupIDLabel] == groupID
+		if !sameGroup {
+			continue
+		}
+		if p.Labels[domain.CorrelationGroupRoleLabel] == domain.CorrelationRolePrimary && p.UID != rjob.UID {
+			primary = p
+			break
+		}
+	}
+
+	window := time.Duration(r.Cfg.CorrelationWindowSeconds) * time.Second
+	gracePeriod := 3 * time.Duration(r.Cfg.CorrelationWindowSeconds) * time.Second
+	waitedLongEnough := time.Since(rjob.CreationTimestamp.Time) > gracePeriod+window
+
+	if primary == nil {
+		if !waitedLongEnough {
+			// Primary not observed yet (or transiently absent); keep waiting
+			// rather than immediately promoting a second job.
+			return ctrl.Result{RequeueAfter: RequeueAfterSuppressed}, nil
+		}
+		// The primary disappeared before dispatch and the grace period has
+		// elapsed. Return this member to Pending; the locked correlation path
+		// elects exactly one survivor to dispatch.
+		if err := r.unSuppressToPending(ctx, rjob); err != nil {
+			return ctrl.Result{}, err
+		}
+		if r.Log != nil {
+			r.Log.Warn("correlation: suppressed member re-enabled after primary vanished",
+				zap.String("remediationJob", rjob.Name),
+				zap.String("groupID", groupID),
+			)
+		}
+		return ctrl.Result{Requeue: true}, nil
+	}
+
+	if isTerminalPhase(primary.Status.Phase) {
+		// The group's investigation has ended (success, permanent failure or
+		// cancellation). Close the suppressed member out so it stops occupying
+		// the pending count and is swept by the retention TTL. No second Job is
+		// ever created for the group.
+		if err := r.markSuppressedClosed(ctx, rjob, primary); err != nil {
+			return ctrl.Result{}, err
+		}
+		return ctrl.Result{}, nil
+	}
+
+	// Primary is alive and non-terminal (Pending/Dispatched/Running/Failed):
+	// stay suppressed and re-check liveness on the next interval.
+	return ctrl.Result{RequeueAfter: RequeueAfterSuppressed}, nil
+}
+
+// unSuppressToPending moves a Suppressed RemediationJob back to Pending and
+// clears its correlation role so it can participate in a fresh, locked primary
+// election. The CorrelationGroupID is retained so the group stays auditable
+// and so the recovery lock key remains stable.
+func (r *RemediationJobReconciler) unSuppressToPending(
+	ctx context.Context,
+	rjob *v1alpha1.RemediationJob,
+) error {
+	rjobCopy := rjob.DeepCopyObject().(*v1alpha1.RemediationJob)
+	rjob.Status.Phase = v1alpha1.PhasePending
+	apimeta.SetStatusCondition(&rjob.Status.Conditions, metav1.Condition{
+		Type:               v1alpha1.ConditionCorrelationSuppressed,
+		Status:             metav1.ConditionFalse,
+		Reason:             "PrimaryVanished",
+		Message:            "primary job disappeared after grace period; member returned to Pending for re-election",
+		LastTransitionTime: metav1.Now(),
+	})
+	if err := r.Status().Patch(ctx, rjob, client.MergeFrom(rjobCopy)); err != nil {
+		return err
+	}
+	labelCopy := rjob.DeepCopyObject().(*v1alpha1.RemediationJob)
+	if rjob.Labels != nil {
+		delete(rjob.Labels, domain.CorrelationGroupRoleLabel)
+	}
+	return r.Patch(ctx, rjob, client.MergeFrom(labelCopy))
+}
+
+// markSuppressedClosed transitions a Suppressed member whose primary reached a
+// terminal state into the Cancelled terminal phase so the retention TTL can
+// reclaim it. The operation is idempotent and only touches Suppressed jobs.
+func (r *RemediationJobReconciler) markSuppressedClosed(
+	ctx context.Context,
+	rjob *v1alpha1.RemediationJob,
+	primary *v1alpha1.RemediationJob,
+) error {
+	if rjob.Status.Phase != v1alpha1.PhaseSuppressed {
+		return nil
+	}
+	rjobCopy := rjob.DeepCopyObject().(*v1alpha1.RemediationJob)
+	rjob.Status.Phase = v1alpha1.PhaseCancelled
+	now := metav1.Now()
+	rjob.Status.CompletedAt = &now
+	rjob.Status.Message = fmt.Sprintf("correlation group primary %s reached %s; member closed",
+		primary.Name, primary.Status.Phase)
+	if err := r.Status().Patch(ctx, rjob, client.MergeFrom(rjobCopy)); err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil
+		}
+		return err
+	}
+	if r.Log != nil {
+		r.Log.Info("suppressed member closed after primary terminated",
+			zap.Bool("audit", true),
+			zap.String("event", "remediationjob.suppressed_closed"),
+			zap.String("remediationJob", rjob.Name),
+			zap.String("groupID", rjob.Status.CorrelationGroupID),
+			zap.String("primaryPhase", string(primary.Status.Phase)),
+		)
+	}
+	return nil
+}
+
+// isTerminalPhase reports whether a phase never dispatches another agent Job.
+func isTerminalPhase(phase v1alpha1.RemediationJobPhase) bool {
+	switch phase {
+	case v1alpha1.PhaseSucceeded,
+		v1alpha1.PhasePermanentlyFailed,
+		v1alpha1.PhaseCancelled:
+		return true
+	default:
+		return false
+	}
 }
 
 // DryRunCMName returns the name of the ConfigMap written by the agent at the

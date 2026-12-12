@@ -434,9 +434,24 @@ func (r *SourceProviderReconciler) Reconcile(ctx context.Context, req ctrl.Reque
 			metrics.RecordSuppressed(metrics.ReasonPermanentlyFailed)
 			return ctrl.Result{}, nil
 		case v1alpha1.PhaseFailed:
-			if delErr := r.Delete(ctx, rjob); delErr != nil && !apierrors.IsNotFound(delErr) {
-				return ctrl.Result{}, delErr
+			// Below the retry cap: the RemediationJobReconciler owns re-dispatch.
+			// It resets this same object Failed → Pending (preserving RetryCount so
+			// the cap remains reachable) and re-creates the agent Job with the same
+			// deterministic name. Deleting and recreating here would reset
+			// RetryCount to zero and retry forever, so this finding is treated as
+			// already covered until the controller's retry round runs.
+			if r.Log != nil {
+				r.Log.Info("finding suppressed",
+					zap.Bool("audit", true),
+					zap.String("event", "finding.suppressed.retry_pending"),
+					zap.String("provider", r.Provider.ProviderName()),
+					zap.String("fingerprint", fp[:12]),
+					zap.String("remediationJob", rjob.Name),
+					zap.Int32("retryCount", rjob.Status.RetryCount),
+				)
 			}
+			metrics.RecordSuppressed(metrics.ReasonDuplicate)
+			return ctrl.Result{}, nil
 		case v1alpha1.PhaseSucceeded:
 			// Tombstone TTL check: decide whether to suppress or allow re-investigation.
 			//

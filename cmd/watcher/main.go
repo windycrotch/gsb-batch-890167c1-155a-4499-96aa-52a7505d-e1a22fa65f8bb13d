@@ -26,6 +26,7 @@ import (
 	"github.com/lenaxia/k8s-mechanic/internal/circuitbreaker"
 	"github.com/lenaxia/k8s-mechanic/internal/config"
 	"github.com/lenaxia/k8s-mechanic/internal/controller"
+	"github.com/lenaxia/k8s-mechanic/internal/coordinator"
 	"github.com/lenaxia/k8s-mechanic/internal/correlator"
 	"github.com/lenaxia/k8s-mechanic/internal/domain"
 	igithub "github.com/lenaxia/k8s-mechanic/internal/github"
@@ -184,15 +185,21 @@ func main() {
 		logger.Info("multi-signal correlation disabled (DISABLE_CORRELATION=true)")
 	}
 
+	// One in-process group coordinator for the whole watcher. It serializes
+	// correlation-group dispatch decisions across concurrent reconcile workers;
+	// the API server remains the durable source of truth across restarts.
+	groupCoordinator := coordinator.New()
+
 	if err := (&controller.RemediationJobReconciler{
-		Client:     mgr.GetClient(),
-		Scheme:     mgr.GetScheme(),
-		Log:        logger,
-		JobBuilder: jb,
-		Cfg:        cfg,
-		Recorder:   mgr.GetEventRecorderFor("mechanic-watcher"),
-		APIReader:  mgr.GetAPIReader(),
-		Correlator: corr,
+		Client:           mgr.GetClient(),
+		Scheme:           mgr.GetScheme(),
+		Log:              logger,
+		JobBuilder:       jb,
+		Cfg:              cfg,
+		Recorder:         mgr.GetEventRecorderFor("mechanic-watcher"),
+		APIReader:        mgr.GetAPIReader(),
+		Correlator:       corr,
+		GroupCoordinator: groupCoordinator,
 	}).SetupWithManager(mgr); err != nil {
 		logger.Fatal("RemediationJobReconciler setup failed", zap.Error(err))
 	}

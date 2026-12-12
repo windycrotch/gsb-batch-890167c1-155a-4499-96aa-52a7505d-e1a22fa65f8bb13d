@@ -242,9 +242,11 @@ func TestIntegration_DuplicateFingerprint_Skips(t *testing.T) {
 	}
 }
 
-// TestIntegration_FailedPhase_ReDispatches verifies: existing Failed RemediationJob
-// → deleted and new one created.
-func TestIntegration_FailedPhase_ReDispatches(t *testing.T) {
+// TestIntegration_FailedPhase_RetainedForControllerRetry verifies the new
+// retry ownership: an existing Failed RemediationJob is retained (not deleted
+// and recreated) by the source provider, preserving RetryCount. The
+// RemediationJobReconciler drives the next dispatch round.
+func TestIntegration_FailedPhase_RetainedForControllerRetry(t *testing.T) {
 	if !suiteReady {
 		t.Skip("envtest not available: KUBEBUILDER_ASSETS not set")
 	}
@@ -305,6 +307,8 @@ func TestIntegration_FailedPhase_ReDispatches(t *testing.T) {
 		t.Fatalf("second Reconcile (after Failed): %v", err)
 	}
 
+	// The Failed RemediationJob must be retained with its phase and RetryCount;
+	// the RemediationJobReconciler (not the source provider) owns re-dispatch.
 	var rjobList2 v1alpha1.RemediationJobList
 	integrationEventually(t, func() bool {
 		if err := k8sClient.List(ctx, &rjobList2, client.InNamespace(integrationNamespace)); err != nil {
@@ -312,24 +316,27 @@ func TestIntegration_FailedPhase_ReDispatches(t *testing.T) {
 		}
 		for i := range rjobList2.Items {
 			if rjobList2.Items[i].Spec.SourceResultRef.Name == pod.Name &&
-				rjobList2.Items[i].Status.Phase != v1alpha1.PhaseFailed {
+				rjobList2.Items[i].Status.Phase == v1alpha1.PhaseFailed {
 				return true
 			}
 		}
 		return false
 	}, 5*time.Second, 100*time.Millisecond)
 
-	var newRJob *v1alpha1.RemediationJob
+	var retained *v1alpha1.RemediationJob
 	for i := range rjobList2.Items {
-		if rjobList2.Items[i].Spec.SourceResultRef.Name == pod.Name &&
-			rjobList2.Items[i].Status.Phase != v1alpha1.PhaseFailed {
-			newRJob = &rjobList2.Items[i]
-			t.Cleanup(func() { _ = k8sClient.Delete(ctx, newRJob) })
+		if rjobList2.Items[i].Spec.SourceResultRef.Name == pod.Name {
+			retained = &rjobList2.Items[i]
+			t.Cleanup(func() { _ = k8sClient.Delete(ctx, retained) })
 			break
 		}
 	}
-	if newRJob == nil {
-		t.Error("expected a new non-Failed RemediationJob after re-dispatch")
+	if retained == nil {
+		t.Fatal("expected the Failed RemediationJob to be retained")
+	}
+	if retained.Status.RetryCount != 0 {
+		t.Errorf("RetryCount = %d, want 0 (provider must not mutate the failed object)",
+			retained.Status.RetryCount)
 	}
 }
 

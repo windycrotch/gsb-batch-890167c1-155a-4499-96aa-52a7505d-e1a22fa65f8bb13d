@@ -293,6 +293,11 @@ func TestSourceProviderReconciler_SkipsDuplicateFingerprint(t *testing.T) {
 // TestSourceProviderReconciler_ReDispatchesFailedRemediationJob verifies a new RemediationJob
 // is created when the existing one has phase Failed. The Failed one is deleted first, then a
 // new one with the standard name is created.
+// TestSourceProviderReconciler_ReDispatchesFailedRemediationJob verifies the
+// new convergence contract: a below-cap Failed RemediationJob is NOT deleted by
+// the source provider. The RemediationJobReconciler owns re-dispatch by
+// resetting the same object Failed → Pending while preserving RetryCount, so
+// the retry cap stays reachable across rounds.
 func TestSourceProviderReconciler_ReDispatchesFailedRemediationJob(t *testing.T) {
 	finding := &domain.Finding{
 		Kind: "Pod", Namespace: "default", ParentObject: "my-deploy",
@@ -310,7 +315,6 @@ func TestSourceProviderReconciler_ReDispatchesFailedRemediationJob(t *testing.T)
 	}
 
 	// Existing Failed RemediationJob with same fingerprint and standard name.
-	// The reconciler should delete it and create a new one with the same name.
 	failedRJob := &v1alpha1.RemediationJob{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "mechanic-" + fp[:12],
@@ -332,9 +336,11 @@ func TestSourceProviderReconciler_ReDispatchesFailedRemediationJob(t *testing.T)
 				Namespace:    "default",
 				ParentObject: "my-deploy",
 			},
+			MaxRetries: 3,
 		},
 		Status: v1alpha1.RemediationJobStatus{
-			Phase: v1alpha1.PhaseFailed,
+			Phase:      v1alpha1.PhaseFailed,
+			RetryCount: 1,
 		},
 	}
 
@@ -351,12 +357,18 @@ func TestSourceProviderReconciler_ReDispatchesFailedRemediationJob(t *testing.T)
 	if err := c.List(context.Background(), &list, client.InNamespace(agentNamespace)); err != nil {
 		t.Fatalf("list error: %v", err)
 	}
-	// Failed one deleted, new one created — net result is 1.
+	// The Failed job must be retained (not deleted/recreated) so RetryCount is
+	// preserved and the RemediationJobReconciler can re-dispatch it.
 	if len(list.Items) != 1 {
-		t.Errorf("expected 1 RemediationJob (failed deleted, new created), got %d", len(list.Items))
+		t.Errorf("expected 1 retained RemediationJob, got %d", len(list.Items))
 	}
-	if list.Items[0].Status.Phase == v1alpha1.PhaseFailed {
-		t.Error("expected new RemediationJob not to be in Failed phase")
+	if len(list.Items) == 1 {
+		if list.Items[0].Status.Phase != v1alpha1.PhaseFailed {
+			t.Errorf("provider must leave a Failed job in Failed; got %q", list.Items[0].Status.Phase)
+		}
+		if list.Items[0].Status.RetryCount != 1 {
+			t.Errorf("RetryCount must be preserved, got %d", list.Items[0].Status.RetryCount)
+		}
 	}
 }
 
@@ -1105,9 +1117,12 @@ func TestSourceProviderReconciler_PermanentlyFailed_Suppressed(t *testing.T) {
 	}
 }
 
-// TestSourceProviderReconciler_PhaseFailed_DeletesAndCreatesNew verifies the
-// existing PhaseFailed re-dispatch behaviour is unchanged after the switch refactor.
-func TestSourceProviderReconciler_PhaseFailed_DeletesAndCreatesNew(t *testing.T) {
+// TestSourceProviderReconciler_PhaseFailed_RetainedForControllerRetry
+// verifies the new retry ownership: SourceProviderReconciler no longer deletes
+// a PhaseFailed RemediationJob. It leaves the object in place with its
+// RetryCount so the RemediationJobReconciler can reset and re-dispatch it,
+// keeping the retry cap reachable across rounds.
+func TestSourceProviderReconciler_PhaseFailed_RetainedForControllerRetry(t *testing.T) {
 	finding := &domain.Finding{
 		Kind:         "Pod",
 		Name:         "pod-crash",
@@ -1156,18 +1171,26 @@ func TestSourceProviderReconciler_PhaseFailed_DeletesAndCreatesNew(t *testing.T)
 		t.Fatalf("unexpected error: %v", err)
 	}
 
-	// The reconciler deletes the Failed rjob and immediately creates a replacement
-	// with the same name. Verify the net result is exactly 1 rjob and it is not Failed.
+	// The Failed rjob must be retained (not deleted/recreated), preserving its
+	// phase and RetryCount for the RemediationJobReconciler's retry round.
+	var check v1alpha1.RemediationJob
+	if getErr := c.Get(context.Background(),
+		types.NamespacedName{Name: failedRJob.Name, Namespace: agentNamespace},
+		&check); getErr != nil {
+		t.Fatalf("PhaseFailed rjob must be retained for controller retry: %v", getErr)
+	}
+	if check.Status.Phase != v1alpha1.PhaseFailed || check.Status.RetryCount != 1 {
+		t.Errorf("retained job mutated: phase=%q retry=%d, want Failed/1",
+			check.Status.Phase, check.Status.RetryCount)
+	}
+
 	var rjobList v1alpha1.RemediationJobList
 	if listErr := c.List(context.Background(), &rjobList,
 		client.InNamespace(agentNamespace)); listErr != nil {
 		t.Fatalf("list rjobs: %v", listErr)
 	}
 	if len(rjobList.Items) != 1 {
-		t.Errorf("expected 1 RemediationJob (failed deleted, new created), got %d", len(rjobList.Items))
-	}
-	if len(rjobList.Items) == 1 && rjobList.Items[0].Status.Phase == v1alpha1.PhaseFailed {
-		t.Error("expected new RemediationJob not to be in Failed phase")
+		t.Errorf("expected exactly 1 retained RemediationJob, got %d", len(rjobList.Items))
 	}
 }
 

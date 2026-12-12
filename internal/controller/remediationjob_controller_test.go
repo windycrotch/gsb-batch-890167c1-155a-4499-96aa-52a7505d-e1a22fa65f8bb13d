@@ -21,6 +21,7 @@ import (
 	v1alpha1 "github.com/lenaxia/k8s-mechanic/api/v1alpha1"
 	"github.com/lenaxia/k8s-mechanic/internal/config"
 	"github.com/lenaxia/k8s-mechanic/internal/controller"
+	"github.com/lenaxia/k8s-mechanic/internal/coordinator"
 	"github.com/lenaxia/k8s-mechanic/internal/correlator"
 	"github.com/lenaxia/k8s-mechanic/internal/domain"
 	"github.com/lenaxia/k8s-mechanic/internal/jobbuilder"
@@ -337,11 +338,15 @@ func TestRemediationJobReconciler_Succeeded_TTLNotDue_Requeues(t *testing.T) {
 	}
 }
 
-// TestRemediationJobReconciler_Failed_ReturnsNil verifies Failed phase → nil returned immediately.
-func TestRemediationJobReconciler_Failed_ReturnsNil(t *testing.T) {
+// TestRemediationJobReconciler_Failed_SchedulesRetry verifies a below-cap
+// Failed job is reset to Pending (RetryCount preserved) and requeued for the
+// next dispatch round, instead of sitting in Failed forever.
+func TestRemediationJobReconciler_Failed_SchedulesRetry(t *testing.T) {
 	const fp = "abcdefghijklmnopqrstuvwxyz012345abcdefghijklmnopqrstuvwxyz012345"
 	rjob := newRJob("test-rjob", fp)
 	rjob.Status.Phase = v1alpha1.PhaseFailed
+	rjob.Status.RetryCount = 1
+	rjob.Spec.MaxRetries = 3
 
 	c := newFakeClient(t, rjob)
 	jb := &fakeJobBuilder{}
@@ -351,34 +356,75 @@ func TestRemediationJobReconciler_Failed_ReturnsNil(t *testing.T) {
 	if err != nil {
 		t.Errorf("expected nil error for Failed phase, got %v", err)
 	}
-	if result.RequeueAfter != 0 || result.Requeue {
-		t.Errorf("expected zero Result for Failed phase, got %+v", result)
+	if result.RequeueAfter != controller.RequeueAfterFailedRetry {
+		t.Errorf("expected %v retry requeue, got %+v", controller.RequeueAfterFailedRetry, result)
 	}
 	if len(jb.calls) != 0 {
-		t.Error("expected no Build() calls for Failed phase")
+		t.Error("expected no Build() calls during the phase reset")
+	}
+
+	updated := getRJob(context.Background(), c, t, "test-rjob")
+	if updated.Status.Phase != v1alpha1.PhasePending {
+		t.Errorf("phase = %q, want Pending (reset for retry)", updated.Status.Phase)
+	}
+	if updated.Status.RetryCount != 1 {
+		t.Errorf("RetryCount = %d, want 1 (must be preserved across retry)", updated.Status.RetryCount)
 	}
 }
 
-// TestRemediationJobReconciler_Cancelled_ReturnsNil verifies Cancelled phase → nil returned immediately.
-func TestRemediationJobReconciler_Cancelled_ReturnsNil(t *testing.T) {
+// TestRemediationJobReconciler_Cancelled_RetainedThenTTLDeletes verifies a
+// Cancelled tombstone is retained until the retention TTL expires, then
+// deleted (rather than living forever and pinning the pending count).
+func TestRemediationJobReconciler_Cancelled_RetainedThenTTLDeletes(t *testing.T) {
 	const fp = "abcdefghijklmnopqrstuvwxyz012345abcdefghijklmnopqrstuvwxyz012345"
-	rjob := newRJob("test-rjob", fp)
-	rjob.Status.Phase = v1alpha1.PhaseCancelled
 
-	c := newFakeClient(t, rjob)
-	jb := &fakeJobBuilder{}
-	r := newReconciler(t, c, jb, defaultCfg())
+	t.Run("retained within TTL", func(t *testing.T) {
+		rjob := newRJob("test-cancelled", fp)
+		rjob.Status.Phase = v1alpha1.PhaseCancelled
+		rjob.CreationTimestamp = metav1.Now()
 
-	result, err := r.Reconcile(context.Background(), rjobReqFor("test-rjob"))
-	if err != nil {
-		t.Errorf("expected nil error for Cancelled phase, got %v", err)
-	}
-	if result.RequeueAfter != 0 || result.Requeue {
-		t.Errorf("expected zero Result for Cancelled phase, got %+v", result)
-	}
-	if len(jb.calls) != 0 {
-		t.Error("expected no Build() calls for Cancelled phase")
-	}
+		c := newFakeClient(t, rjob)
+		jb := &fakeJobBuilder{}
+		r := newReconciler(t, c, jb, defaultCfg())
+
+		result, err := r.Reconcile(context.Background(), rjobReqFor("test-cancelled"))
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if result.RequeueAfter == 0 {
+			t.Error("expected a TTL requeue while within retention")
+		}
+		if len(jb.calls) != 0 {
+			t.Error("Cancelled phase must never dispatch")
+		}
+		if getErr := c.Get(context.Background(),
+			types.NamespacedName{Name: "test-cancelled", Namespace: testNamespace},
+			&v1alpha1.RemediationJob{}); getErr != nil {
+			t.Errorf("Cancelled job must survive within TTL: %v", getErr)
+		}
+	})
+
+	t.Run("deleted after TTL", func(t *testing.T) {
+		cfg := defaultCfg()
+		cfg.RemediationJobTTLSeconds = 60
+		rjob := newRJob("test-cancelled-expired", fp)
+		rjob.Status.Phase = v1alpha1.PhaseCancelled
+		expired := metav1.NewTime(time.Now().Add(-2 * time.Minute))
+		rjob.CreationTimestamp = expired
+
+		c := newFakeClient(t, rjob)
+		jb := &fakeJobBuilder{}
+		r := newReconciler(t, c, jb, cfg)
+
+		if _, err := r.Reconcile(context.Background(), rjobReqFor("test-cancelled-expired")); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if getErr := c.Get(context.Background(),
+			types.NamespacedName{Name: "test-cancelled-expired", Namespace: testNamespace},
+			&v1alpha1.RemediationJob{}); getErr == nil {
+			t.Error("Cancelled job must be deleted once retention TTL expires")
+		}
+	})
 }
 
 // TestRemediationJobReconciler_PhaseFailed_IncrementsRetryCount verifies that
@@ -473,12 +519,15 @@ func TestRemediationJobReconciler_PhaseFailed_AtCap_PermanentlyFails(t *testing.
 	}
 }
 
-// TestRemediationJobReconciler_RetryCount_Idempotent verifies that re-reconciling
-// an already-Failed rjob does NOT increment RetryCount again.
+// TestRemediationJobReconciler_RetryCount_Idempotent verifies the idempotency
+// contract at the level that actually matters: the retry counter is only
+// incremented on a transition INTO Failed. Re-reconciling an already-Failed
+// object schedules a re-dispatch (Failed → Pending) without touching
+// RetryCount, and the counter is carried into the next attempt so the cap
+// remains reachable.
 func TestRemediationJobReconciler_RetryCount_Idempotent(t *testing.T) {
 	const fp = "abcdefghijklmnopqrstuvwxyz012345abcdefghijklmnopqrstuvwxyz012345"
 	rjob := newRJob("test-retry-idem", fp)
-	// Already in Failed phase with RetryCount=1 — simulates second reconcile
 	rjob.Status.Phase = v1alpha1.PhaseFailed
 	rjob.Status.RetryCount = 1
 	rjob.Spec.MaxRetries = 3
@@ -496,37 +545,122 @@ func TestRemediationJobReconciler_RetryCount_Idempotent(t *testing.T) {
 	if err := c.Get(context.Background(), types.NamespacedName{Name: "test-retry-idem", Namespace: testNamespace}, &updated); err != nil {
 		t.Fatalf("get rjob: %v", err)
 	}
-	// Phase is already Failed → short-circuit, no change
+	// Failed → Pending for the next round, but RetryCount must not change.
 	if updated.Status.RetryCount != 1 {
-		t.Errorf("RetryCount = %d, want 1 (idempotent — must not re-increment on already-Failed rjob)", updated.Status.RetryCount)
+		t.Errorf("RetryCount = %d, want 1 (the retry reset must not re-increment or reset it)", updated.Status.RetryCount)
+	}
+	if updated.Status.Phase != v1alpha1.PhasePending {
+		t.Errorf("phase = %q, want Pending after scheduling re-dispatch", updated.Status.Phase)
+	}
+	if len(jb.calls) != 0 {
+		t.Error("the phase reset must not build a Job in the same reconcile")
 	}
 }
 
-// TestRemediationJobReconciler_PermanentlyFailed_ReturnsNil verifies
-// PermanentlyFailed phase → returns immediately, no dispatch.
-func TestRemediationJobReconciler_PermanentlyFailed_ReturnsNil(t *testing.T) {
-	const fp = "abcdefghijklmnopqrstuvwxyz012345abcdefghijklmnopqrstuvwxyz012345"
-	rjob := newRJob("test-perm-noop", fp)
-	rjob.Status.Phase = v1alpha1.PhasePermanentlyFailed
+// TestRemediationJobReconciler_OwnedJobSync_FailedTransitionIncreasesOnce
+// verifies the first-entry-into-Failed guard directly at the owned-job sync:
+// reconciling the same failed owned Job twice against a Pending rjob only
+// increments RetryCount once, because the first reconcile already moved the
+// phase to Failed and the second reconcile takes the Failed handler instead.
+func TestRemediationJobReconciler_OwnedJobSync_FailedTransitionIncreasesOnce(t *testing.T) {
+	const fp = "0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f"
+	rjob := newRJob("test-sync-idem", fp)
+	rjob.Status.Phase = v1alpha1.PhasePending
+	rjob.Spec.MaxRetries = 3
 
-	c := newFakeClient(t, rjob)
+	backoffLimit := int32(1)
+	failedJob := &batchv1.Job{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "mechanic-agent-" + fp[:12],
+			Namespace: testNamespace,
+			Labels:    map[string]string{"remediation.mechanic.io/remediation-job": "test-sync-idem"},
+		},
+		Spec:   batchv1.JobSpec{BackoffLimit: &backoffLimit},
+		Status: batchv1.JobStatus{Failed: backoffLimit + 1},
+	}
+
+	c := newFakeClient(t, rjob, failedJob)
 	jb := &fakeJobBuilder{}
 	r := newReconciler(t, c, jb, defaultCfg())
 
-	result, err := r.Reconcile(context.Background(), rjobReqFor("test-perm-noop"))
-	if err != nil {
-		t.Errorf("expected nil error for PermanentlyFailed phase, got %v", err)
+	// First reconcile: Pending + failed Job → Failed, RetryCount 1.
+	if _, err := r.Reconcile(context.Background(), rjobReqFor("test-sync-idem")); err != nil {
+		t.Fatalf("first reconcile: %v", err)
 	}
-	if result.RequeueAfter != 0 || result.Requeue {
-		t.Errorf("expected zero Result for PermanentlyFailed phase, got %+v", result)
+	afterFirst := getRJob(context.Background(), c, t, "test-sync-idem")
+	if afterFirst.Status.RetryCount != 1 || afterFirst.Status.Phase != v1alpha1.PhaseFailed {
+		t.Fatalf("after first failure: retry=%d phase=%q, want 1/Failed",
+			afterFirst.Status.RetryCount, afterFirst.Status.Phase)
 	}
-	if len(jb.calls) != 0 {
-		t.Error("expected no Build() calls for PermanentlyFailed phase")
+
+	// Second reconcile of the same object: the Failed handler resets to Pending
+	// without incrementing the counter.
+	if _, err := r.Reconcile(context.Background(), rjobReqFor("test-sync-idem")); err != nil {
+		t.Fatalf("second reconcile: %v", err)
+	}
+	afterSecond := getRJob(context.Background(), c, t, "test-sync-idem")
+	if afterSecond.Status.RetryCount != 1 {
+		t.Errorf("RetryCount = %d after retry reset, want 1", afterSecond.Status.RetryCount)
 	}
 }
 
-// TestRemediationJobReconciler_TerminalPhases_NoBuild verifies all three
-// terminal-no-dispatch phases return immediately without calling Build().
+// TestRemediationJobReconciler_PermanentlyFailed_RetainedThenTTLDeletes
+// verifies a PermanentlyFailed tombstone never dispatches again but also does
+// not live forever: it requeues on the retention timer and is deleted once the
+// TTL expires, freeing the fingerprint for future recreation.
+func TestRemediationJobReconciler_PermanentlyFailed_RetainedThenTTLDeletes(t *testing.T) {
+	const fp = "abcdefghijklmnopqrstuvwxyz012345abcdefghijklmnopqrstuvwxyz012345"
+
+	t.Run("retained and requeued within TTL", func(t *testing.T) {
+		rjob := newRJob("test-perm-noop", fp)
+		rjob.Status.Phase = v1alpha1.PhasePermanentlyFailed
+		rjob.CreationTimestamp = metav1.Now()
+
+		c := newFakeClient(t, rjob)
+		jb := &fakeJobBuilder{}
+		r := newReconciler(t, c, jb, defaultCfg())
+
+		result, err := r.Reconcile(context.Background(), rjobReqFor("test-perm-noop"))
+		if err != nil {
+			t.Fatalf("unexpected error for PermanentlyFailed phase: %v", err)
+		}
+		if result.RequeueAfter == 0 {
+			t.Error("expected a non-zero retention requeue, got zero Result")
+		}
+		if len(jb.calls) != 0 {
+			t.Error("expected no Build() calls for PermanentlyFailed phase")
+		}
+	})
+
+	t.Run("deleted after retention TTL", func(t *testing.T) {
+		cfg := defaultCfg()
+		cfg.RemediationJobTTLSeconds = 60
+		rjob := newRJob("test-perm-expired", fp)
+		rjob.Status.Phase = v1alpha1.PhasePermanentlyFailed
+		expired := metav1.NewTime(time.Now().Add(-2 * time.Minute))
+		rjob.CreationTimestamp = expired
+
+		c := newFakeClient(t, rjob)
+		jb := &fakeJobBuilder{}
+		r := newReconciler(t, c, jb, cfg)
+
+		if _, err := r.Reconcile(context.Background(), rjobReqFor("test-perm-expired")); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if getErr := c.Get(context.Background(),
+			types.NamespacedName{Name: "test-perm-expired", Namespace: testNamespace},
+			&v1alpha1.RemediationJob{}); getErr == nil {
+			t.Error("PermanentlyFailed tombstone must be deleted once retention TTL expires")
+		}
+		if len(jb.calls) != 0 {
+			t.Error("a deleted tombstone must never dispatch")
+		}
+	})
+}
+
+// TestRemediationJobReconciler_TerminalPhases_NoBuild verifies the terminal
+// phases never call Build(). Failed (below cap) resets to Pending without
+// building; Cancelled/PermanentlyFailed are retained under the TTL.
 func TestRemediationJobReconciler_TerminalPhases_NoBuild(t *testing.T) {
 	const fp = "abcdefghijklmnopqrstuvwxyz012345abcdefghijklmnopqrstuvwxyz012345"
 	tests := []struct {
@@ -540,6 +674,8 @@ func TestRemediationJobReconciler_TerminalPhases_NoBuild(t *testing.T) {
 		t.Run(string(tt.phase), func(t *testing.T) {
 			rjob := newRJob("test-terminal-"+string(tt.phase), fp)
 			rjob.Status.Phase = tt.phase
+			rjob.Spec.MaxRetries = 3
+			rjob.Status.RetryCount = 1 // below cap for the Failed case
 
 			c := newFakeClient(t, rjob)
 			jb := &fakeJobBuilder{}
@@ -550,11 +686,13 @@ func TestRemediationJobReconciler_TerminalPhases_NoBuild(t *testing.T) {
 			if err != nil {
 				t.Errorf("phase %q: unexpected error: %v", tt.phase, err)
 			}
-			if result.RequeueAfter != 0 || result.Requeue {
-				t.Errorf("phase %q: expected zero Result, got %+v", tt.phase, result)
-			}
 			if len(jb.calls) != 0 {
 				t.Errorf("phase %q: expected no Build() calls", tt.phase)
+			}
+			// None of these phases dispatch synchronously: Failed resets for a
+			// later round, the others requeue on the TTL timer.
+			if result.Requeue {
+				t.Errorf("phase %q: did not expect Requeue=true", tt.phase)
 			}
 		})
 	}
@@ -1133,26 +1271,46 @@ func TestRemediationJobReconciler_InjectionInErrors_Suppress(t *testing.T) {
 	}
 }
 
-// TestRemediationJobReconciler_Suppressed_ReturnsNil verifies PhaseSuppressed → nil
-// returned immediately, no job created.
-func TestRemediationJobReconciler_Suppressed_ReturnsNil(t *testing.T) {
+// TestRemediationJobReconciler_Suppressed_RequeuesForLivenessCheck verifies
+// that a Suppressed job no longer parks forever: it requeues so the primary's
+// liveness is re-evaluated, while never dispatching a Job itself.
+func TestRemediationJobReconciler_Suppressed_RequeuesForLivenessCheck(t *testing.T) {
 	const fp = "abcdefghijklmnopqrstuvwxyz012345abcdefghijklmnopqrstuvwxyz012345"
-	rjob := newRJob("test-rjob", fp)
+	// A non-zero window is required for a meaningful grace period: with
+	// window=30s the grace threshold is 3*30+30=120s, so a fresh job stays
+	// suppressed and only schedules a liveness requeue.
+	cfg := correlationWindowCfg()
+	rjob := newRJobCreatedAt("test-rjob", fp, time.Now())
 	rjob.Status.Phase = v1alpha1.PhaseSuppressed
+	rjob.Status.CorrelationGroupID = "grp-suppressed-unit"
+	rjob.Labels[domain.CorrelationGroupIDLabel] = "grp-suppressed-unit"
+	rjob.Labels[domain.CorrelationGroupRoleLabel] = domain.CorrelationRoleCorrelated
 
 	c := newFakeClient(t, rjob)
 	jb := &fakeJobBuilder{}
-	r := newReconciler(t, c, jb, defaultCfg())
+	r := newReconciler(t, c, jb, cfg)
 
 	result, err := r.Reconcile(context.Background(), rjobReqFor("test-rjob"))
 	if err != nil {
 		t.Errorf("expected nil error for Suppressed phase, got %v", err)
 	}
-	if result.RequeueAfter != 0 || result.Requeue {
-		t.Errorf("expected zero Result for Suppressed phase, got %+v", result)
+	// With no primary object present and the grace period not yet elapsed, the
+	// member must requeue rather than dispatch, re-enable itself, or hang.
+	if result.RequeueAfter != controller.RequeueAfterSuppressed {
+		t.Errorf("expected %v liveness requeue, got %+v", controller.RequeueAfterSuppressed, result)
+	}
+	if result.Requeue {
+		t.Errorf("Suppressed member within grace must not be re-enabled; got Requeue=true")
 	}
 	if len(jb.calls) != 0 {
 		t.Error("expected no Build() calls for Suppressed phase")
+	}
+
+	// It must remain Suppressed.
+	stillSuppressed := getRJob(context.Background(), c, t, "test-rjob")
+	if stillSuppressed.Status.Phase != v1alpha1.PhaseSuppressed {
+		t.Errorf("phase = %q, want Suppressed while inside the grace period",
+			stillSuppressed.Status.Phase)
 	}
 }
 
@@ -1174,20 +1332,27 @@ func newRJobCreatedAt(name, fp string, createdAt time.Time) *v1alpha1.Remediatio
 func newReconcilerWithCorrelator(
 	t *testing.T,
 	c client.Client,
-	jb *fakeJobBuilder,
+	jb domain.JobBuilder,
 	cfg config.Config,
 	corr *correlator.Correlator,
 ) *controller.RemediationJobReconciler {
 	t.Helper()
 	s := newTestScheme(t)
 	return &controller.RemediationJobReconciler{
-		Client:     c,
-		Scheme:     s,
-		Log:        zap.NewNop(),
-		JobBuilder: jb,
-		Cfg:        cfg,
-		Correlator: corr,
+		Client:           c,
+		Scheme:           s,
+		Log:              zap.NewNop(),
+		JobBuilder:       jb,
+		Cfg:              cfg,
+		Correlator:       corr,
+		GroupCoordinator: coordinator.New(),
 	}
+}
+
+// newTestGroupCoordinator returns a fresh group coordinator for tests that wire
+// one in explicitly (e.g. after constructing a reconciler without the helper).
+func newTestGroupCoordinator() *coordinator.GroupCoordinator {
+	return coordinator.New()
 }
 
 // TestCorrelationWindow_HoldsJobDuringWindow verifies that a freshly-created job
@@ -1392,9 +1557,11 @@ func TestCorrelationWindow_NonPrimary_RequeuesAndStaysPending(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	// Non-primary must return RequeueAfter:5s — NOT zero, NOT immediate suppress.
-	if result.RequeueAfter != 5*time.Second {
-		t.Errorf("expected RequeueAfter=5s for non-primary candidate, got %v", result.RequeueAfter)
+	// Non-primary must return the suppressed-liveness requeue — NOT zero, NOT
+	// an immediate self-suppress.
+	if result.RequeueAfter != controller.RequeueAfterSuppressed {
+		t.Errorf("expected RequeueAfter=%v for non-primary candidate, got %v",
+			controller.RequeueAfterSuppressed, result.RequeueAfter)
 	}
 
 	var updated v1alpha1.RemediationJob
@@ -1458,24 +1625,31 @@ func TestCorrelationWindow_NonPrimary_PrimaryDispatched_FallsBackToSolo(t *testi
 	// window=30s (from correlationWindowCfg); secondary is 60s old so the hold is already elapsed.
 	cfg := correlationWindowCfg()
 	r := newReconcilerWithCorrelator(t, c, jb, cfg, corr)
+	r.GroupCoordinator = newTestGroupCoordinator()
 
 	result, err := r.Reconcile(context.Background(), rjobReqFor("np-dispatched-secondary"))
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	// Primary is Dispatched but still present in the cluster → primaryGone=false.
-	// Non-primary must still requeue 5s (not fall through to solo dispatch).
-	if result.RequeueAfter != 5*time.Second {
-		t.Errorf("expected RequeueAfter=5s when primary is Dispatched (not truly gone), got %v", result.RequeueAfter)
+	// Primary is Dispatched but still present in the cluster → the group already
+	// has an agent Job. The non-primary must be Suppressed, never dispatched.
+	if result.RequeueAfter == 0 {
+		t.Error("expected a non-zero liveness requeue when primary is Dispatched")
 	}
 	if len(jb.calls) != 0 {
 		t.Errorf("expected no Build() calls when primary is Dispatched, got %d", len(jb.calls))
 	}
+	suppressedCheck := getRJob(context.Background(), c, t, "np-dispatched-secondary")
+	if suppressedCheck.Status.Phase != v1alpha1.PhaseSuppressed {
+		t.Errorf("secondary phase = %q, want Suppressed (group already dispatched)",
+			suppressedCheck.Status.Phase)
+	}
 
-	// Now test the TRUE primaryGone case: primary is absent entirely from the cluster.
-	// Non-primary must fall through to solo dispatch when waitedLongEnough=true.
-	// With window=30s and gracePeriod=3×30=90s, threshold is gracePeriod+window=120s.
-	// Create the job 200s ago so time.Since(CT) > 120s → waitedLongEnough=true.
+	// Now test the TRUE primaryGone case: primary is absent entirely from the
+	// cluster. After the grace period the surviving member must converge. With a
+	// single survivor it is deterministically elected and dispatches exactly one
+	// Job (no independent solo fallback that could create several Jobs).
+	// window=30s, gracePeriod=3×30=90s → threshold 120s; create it 200s ago.
 	secondary2 := newRJobCreatedAt("np-gone-secondary", fp, time.Now().Add(-200*time.Second))
 	secondary2.UID = "uid-np-gone-secondary"
 	secondary2.Status.Phase = v1alpha1.PhasePending
@@ -1493,18 +1667,18 @@ func TestCorrelationWindow_NonPrimary_PrimaryDispatched_FallsBackToSolo(t *testi
 	rule2 := fakeCorrelatorRule{name: "test-rule", result: matchResult2}
 	corr2 := &correlator.Correlator{Rules: []domain.CorrelationRule{rule2}}
 	r2 := newReconcilerWithCorrelator(t, c2, jb2, cfg, corr2)
+	r2.GroupCoordinator = newTestGroupCoordinator()
 
 	result2, err := r2.Reconcile(context.Background(), rjobReqFor("np-gone-secondary"))
 	if err != nil {
 		t.Fatalf("unexpected error on truly-gone primary test: %v", err)
 	}
-	// Primary is truly gone and waitedLongEnough=true (window=0, gracePeriod=0, job is 60s old).
-	// Non-primary must fall through to solo dispatch.
+	// The single survivor is elected as the replacement primary and dispatches.
 	if result2.RequeueAfter != 0 {
-		t.Errorf("expected RequeueAfter=0 (solo dispatch) when primary is truly gone, got %v", result2.RequeueAfter)
+		t.Errorf("expected RequeueAfter=0 (elected survivor dispatch) when primary is truly gone, got %v", result2.RequeueAfter)
 	}
 	if len(jb2.calls) != 1 {
-		t.Errorf("expected 1 Build() call for solo fallback dispatch, got %d", len(jb2.calls))
+		t.Errorf("expected 1 Build() call for the elected survivor, got %d", len(jb2.calls))
 	}
 }
 
@@ -1732,10 +1906,12 @@ func TestCorrelationWindow_ZeroWindow_DispatchesImmediately(t *testing.T) {
 	}
 }
 
-// TestCorrelation_SuppressPeer_SkipsNonPendingPeer verifies that transitionSuppressed
-// skips peers that are not in PhasePending. The phase guard must prevent the controller
-// from suppressing a peer that has already advanced beyond Pending (e.g. PhaseDispatched).
-func TestCorrelation_SuppressPeer_SkipsNonPendingPeer(t *testing.T) {
+// TestCorrelation_GroupWithDispatchedMember_NoSecondJob verifies the hard
+// one-job-per-group invariant: when a group already has a Dispatched member,
+// the other (Pending) member must be suppressed rather than creating a second
+// agent Job. The transitionSuppressed phase guard is still exercised — the
+// already-Dispatched member is never touched.
+func TestCorrelation_GroupWithDispatchedMember_NoSecondJob(t *testing.T) {
 	const fpPrimary = "1111111111111111111111111111111111111111111111111111111111111111"
 	const fpPeer = "2222222222222222222222222222222222222222222222222222222222222222"
 
@@ -1744,10 +1920,11 @@ func TestCorrelation_SuppressPeer_SkipsNonPendingPeer(t *testing.T) {
 	primary.Status.Phase = v1alpha1.PhasePending
 	primary.Spec.Finding = v1alpha1.FindingSpec{Kind: "Pod", Name: "pod-primary-d12", Namespace: testNamespace}
 
-	// Peer is already in PhaseDispatched — phase guard should skip suppression.
+	// Peer is already Dispatched — it owns the group's single agent Job.
 	peer := newRJobCreatedAt("peer-d12", fpPeer, time.Now().Add(-60*time.Second))
 	peer.UID = "uid-peer-d12"
 	peer.Status.Phase = v1alpha1.PhaseDispatched
+	peer.Status.JobRef = "mechanic-agent-" + fpPeer[:12]
 	peer.Spec.Finding = v1alpha1.FindingSpec{Kind: "Pod", Name: "pod-peer-d12", Namespace: testNamespace}
 
 	c := newFakeClient(t, primary, peer)
@@ -1772,27 +1949,35 @@ func TestCorrelation_SuppressPeer_SkipsNonPendingPeer(t *testing.T) {
 		t.Fatalf("unexpected error: %v", err)
 	}
 
-	// Primary should be dispatched.
+	// No second Job may be created for the group.
+	if len(jb.calls) != 0 {
+		t.Errorf("expected 0 Build() calls when a group member is already Dispatched, got %d", len(jb.calls))
+	}
+	var jobList batchv1.JobList
+	if err := c.List(context.Background(), &jobList, client.InNamespace(testNamespace)); err != nil {
+		t.Fatalf("list jobs: %v", err)
+	}
+	if len(jobList.Items) != 0 {
+		t.Errorf("expected no newly created agent Jobs, got %d", len(jobList.Items))
+	}
+
+	// The Pending candidate must have been suppressed.
 	var updatedPrimary v1alpha1.RemediationJob
 	if err := c.Get(context.Background(), types.NamespacedName{Name: "primary-d12", Namespace: testNamespace}, &updatedPrimary); err != nil {
 		t.Fatalf("get primary rjob: %v", err)
 	}
-	if updatedPrimary.Status.Phase != v1alpha1.PhaseDispatched {
-		t.Errorf("primary phase = %q, want %q", updatedPrimary.Status.Phase, v1alpha1.PhaseDispatched)
+	if updatedPrimary.Status.Phase != v1alpha1.PhaseSuppressed {
+		t.Errorf("primary phase = %q, want Suppressed (group already has a Dispatched member)",
+			updatedPrimary.Status.Phase)
 	}
 
-	// Peer must NOT be suppressed — it was already in PhaseDispatched.
+	// The Dispatched peer must NOT be modified by the phase guard.
 	var updatedPeer v1alpha1.RemediationJob
 	if err := c.Get(context.Background(), types.NamespacedName{Name: "peer-d12", Namespace: testNamespace}, &updatedPeer); err != nil {
 		t.Fatalf("get peer rjob: %v", err)
 	}
 	if updatedPeer.Status.Phase != v1alpha1.PhaseDispatched {
 		t.Errorf("peer phase = %q, want %q (phase guard must skip non-Pending peer)", updatedPeer.Status.Phase, v1alpha1.PhaseDispatched)
-	}
-
-	// Build() should be called once for the primary dispatch.
-	if len(jb.calls) != 1 {
-		t.Errorf("expected 1 Build() call, got %d", len(jb.calls))
 	}
 }
 

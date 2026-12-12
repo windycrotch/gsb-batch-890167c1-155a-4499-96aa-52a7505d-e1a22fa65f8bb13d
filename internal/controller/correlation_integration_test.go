@@ -499,7 +499,7 @@ func TestCorrelationIntegration_TC03_PVCPod(t *testing.T) {
 	if err != nil {
 		t.Fatalf("non-primary Reconcile on Pod job: %v", err)
 	}
-	if podResult.RequeueAfter != 5*time.Second {
+	if podResult.RequeueAfter != controller.RequeueAfterSuppressed {
 		t.Errorf("TC03: Pod (non-primary) expected RequeueAfter=5s, got %v", podResult.RequeueAfter)
 	}
 
@@ -1021,7 +1021,7 @@ func TestCorrelationIntegration_TC02b_SecondaryIsSuppressed(t *testing.T) {
 	if err != nil {
 		t.Fatalf("reconcile rjob2: %v", err)
 	}
-	if result2.RequeueAfter != 5*time.Second {
+	if result2.RequeueAfter != controller.RequeueAfterSuppressed {
 		t.Errorf("expected RequeueAfter=5s for non-primary rjob2, got %+v", result2)
 	}
 
@@ -1193,7 +1193,7 @@ func TestCorrelationIntegration_TC07_MultiPodSameNode(t *testing.T) {
 	if err != nil {
 		t.Fatalf("reconcile non-primary %s: %v", nonPrimary.Name, err)
 	}
-	if npResult.RequeueAfter != 5*time.Second {
+	if npResult.RequeueAfter != controller.RequeueAfterSuppressed {
 		t.Errorf("TC07: non-primary %s expected RequeueAfter=5s, got %v", nonPrimary.Name, npResult.RequeueAfter)
 	}
 
