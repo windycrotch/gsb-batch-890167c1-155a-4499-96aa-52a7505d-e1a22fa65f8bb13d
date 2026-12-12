@@ -2,6 +2,7 @@ package natsapi
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -545,8 +546,16 @@ func TestHandleJobsCancelCompletedJob(t *testing.T) {
 
 	params := json.RawMessage(`{"jid":"jid-done"}`)
 	_, err := handleJobsCancel(params)
-	if err == nil {
-		t.Fatal("expected error for completed job cancel")
+	if !errors.Is(err, jobs.ErrJobNotCancellable) {
+		t.Fatalf("error = %v, want ErrJobNotCancellable", err)
+	}
+	// The job's status must be unchanged.
+	summary, getErr := jobStore.GetJob("sprout-done", "jid-done")
+	if getErr != nil {
+		t.Fatal(getErr)
+	}
+	if summary.Status != jobs.JobSucceeded {
+		t.Errorf("status = %s, want succeeded (unchanged)", summary.Status)
 	}
 }
 

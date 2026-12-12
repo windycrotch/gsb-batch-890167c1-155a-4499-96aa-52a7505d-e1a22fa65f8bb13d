@@ -2,7 +2,9 @@ package natsapi
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"time"
 
 	intauth "github.com/gogrlx/grlx/v2/internal/auth"
 	"github.com/gogrlx/grlx/v2/internal/jobs"
@@ -13,6 +15,26 @@ var jobStore *jobs.Store
 
 func init() {
 	jobStore = jobs.NewStore()
+	// Install the cancel dispatcher: it reads the package-level NATS
+	// connection at call time so tests (and reconnects) are respected.
+	jobs.RegisterCancelDispatcher(func(sproutID, jid string) error {
+		if natsConn == nil {
+			return fmt.Errorf("NATS connection not available")
+		}
+		cancelMsg, err := json.Marshal(map[string]string{"jid": jid})
+		if err != nil {
+			return err
+		}
+		if err := natsConn.Publish(SproutSubject(sproutID, SproutCancel), cancelMsg); err != nil {
+			return err
+		}
+		// Ensure the command actually left the client within the convergence
+		// budget; a silently dropped publish must surface as a failure.
+		if err := natsConn.FlushTimeout(2 * time.Second); err != nil {
+			return err
+		}
+		return nil
+	})
 }
 
 // JobsListParams holds optional parameters for listing jobs.
@@ -167,10 +189,7 @@ func handleJobsCancel(params json.RawMessage) (any, error) {
 		return nil, err
 	}
 
-	// Scope check: verify the user can cancel jobs on this sprout.
-	// The middleware checks action-level (job_admin), but we need to
-	// verify scope against the job's sprout_id which is only known
-	// after looking up the job.
+	// Re-check scope against the sprout that actually owns the job.
 	if !intauth.DangerouslyAllowRoot() {
 		var tp tokenParams
 		if len(params) > 0 {
@@ -183,26 +202,37 @@ func handleJobsCancel(params json.RawMessage) (any, error) {
 		}
 	}
 
-	if summary.Status != jobs.JobRunning && summary.Status != jobs.JobPending {
-		return nil, fmt.Errorf("job cannot be cancelled: status is %s", summary.Status)
+	// Accept and freeze the job. The store owns the guard against
+	// non-cancellable terminal states, the idempotent-repeat window, and the
+	// dispatch-failure fallback to JobCancelFailed.
+	frozen, err := jobStore.CancelJob(p.JID)
+	if err != nil {
+		// A dispatch failure still moved the job to a retryable terminal
+		// state; report it with the state included so clients can surface it.
+		if frozen != nil && errors.Is(err, jobs.ErrCancelDispatch) {
+			return JobsCancelResponse{
+				JID:     frozen.JID,
+				Sprout:  frozen.SproutID,
+				Status:  frozen.Status.String(),
+				Message: cancelMessage(frozen),
+			}, err
+		}
+		return nil, err
 	}
 
-	subject := SproutSubject(summary.SproutID, SproutCancel)
-	cancelMsg, _ := json.Marshal(map[string]string{"jid": p.JID})
-
-	if natsConn == nil {
-		return nil, fmt.Errorf("NATS connection not available")
-	}
-
-	if err := natsConn.Publish(subject, cancelMsg); err != nil {
-		return nil, fmt.Errorf("failed to publish cancel: %w", err)
-	}
-
-	return map[string]string{
-		"jid":     p.JID,
-		"sprout":  summary.SproutID,
-		"message": "cancel request published",
+	return JobsCancelResponse{
+		JID:     frozen.JID,
+		Sprout:  frozen.SproutID,
+		Status:  frozen.Status.String(),
+		Message: cancelMessage(frozen),
 	}, nil
+}
+
+func cancelMessage(summary *jobs.JobSummary) string {
+	if summary.CancelError != "" {
+		return fmt.Sprintf("cancel dispatch failed: %s", summary.CancelError)
+	}
+	return "cancel request published"
 }
 
 func handleJobsListForSprout(params json.RawMessage) (any, error) {

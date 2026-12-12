@@ -77,10 +77,11 @@ func (s *Store) reap(ttl time.Duration) {
 				} else {
 					removed++
 				}
-				// Remove companion metadata file if it exists.
+				// Remove companion metadata and cancellation-state files.
 				jid := strings.TrimSuffix(entry.Name(), ".jsonl")
 				metaFile := filepath.Join(sproutDir, jid+".meta.json")
 				os.Remove(metaFile) // ignore error — file may not exist
+				removeJobState(sproutDir, jid)
 			}
 		}
 		if err := removeDirIfEmpty(sproutDir); err != nil {

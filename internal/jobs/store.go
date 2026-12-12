@@ -18,21 +18,24 @@ import (
 )
 
 var (
-	ErrJobNotFound   = errors.New("job not found")
-	ErrSproutNoJobs  = errors.New("no jobs found for sprout")
-	ErrInvalidJobDir = errors.New("invalid job log directory")
-	ErrInvalidJobID  = errors.New("invalid job or sprout ID")
+	ErrJobNotFound       = errors.New("job not found")
+	ErrSproutNoJobs      = errors.New("no jobs found for sprout")
+	ErrInvalidJobDir     = errors.New("invalid job log directory")
+	ErrInvalidJobID      = errors.New("invalid job or sprout ID")
+	ErrJobNotCancellable = errors.New("job cannot be cancelled")
 )
 
 // JobStatus represents the aggregate status of a job across all its steps.
 type JobStatus int
 
 const (
-	JobPending   JobStatus = iota // Job created but no steps completed
-	JobRunning                    // At least one step in progress
-	JobSucceeded                  // All steps completed successfully
-	JobFailed                     // At least one step failed
-	JobPartial                    // Mix of completed and not-started steps
+	JobPending      JobStatus = iota // Job created but no steps completed
+	JobRunning                       // At least one step in progress
+	JobSucceeded                     // All steps completed successfully
+	JobFailed                        // At least one step failed
+	JobPartial                       // Mix of completed and not-started steps
+	JobCancelled                     // Cancel request accepted; terminal state
+	JobCancelFailed                  // Cancel dispatch failed; retryable terminal state
 )
 
 func (s JobStatus) String() string {
@@ -47,8 +50,23 @@ func (s JobStatus) String() string {
 		return "failed"
 	case JobPartial:
 		return "partial"
+	case JobCancelled:
+		return "cancelled"
+	case JobCancelFailed:
+		return "cancel_failed"
 	default:
 		return "unknown"
+	}
+}
+
+// IsTerminal reports whether the status is final and must not be changed by
+// late-arriving step or job-creation records.
+func (s JobStatus) IsTerminal() bool {
+	switch s {
+	case JobSucceeded, JobFailed, JobCancelled, JobCancelFailed:
+		return true
+	default:
+		return false
 	}
 }
 
@@ -74,6 +92,10 @@ func (s *JobStatus) UnmarshalJSON(data []byte) error {
 		*s = JobFailed
 	case "partial":
 		*s = JobPartial
+	case "cancelled":
+		*s = JobCancelled
+	case "cancel_failed":
+		*s = JobCancelFailed
 	default:
 		return fmt.Errorf("unknown job status: %s", str)
 	}
@@ -91,8 +113,14 @@ type JobSummary struct {
 	Succeeded int                   `json:"succeeded"`
 	Failed    int                   `json:"failed"`
 	Skipped   int                   `json:"skipped"`
+	Cancelled int                   `json:"cancelled"`
 	Total     int                   `json:"total"`
 	InvokedBy string                `json:"invoked_by,omitempty"`
+	// CanCancel reports whether a cancel request would be accepted.
+	CanCancel bool `json:"can_cancel"`
+	// CancelError carries the reason a cancel request was rejected or could
+	// not be dispatched, when applicable.
+	CancelError string `json:"cancel_error,omitempty"`
 }
 
 // Store provides methods for retrieving job data from the flat-file store.
@@ -125,17 +153,13 @@ func (s *Store) GetJob(sproutID, jid string) (*JobSummary, error) {
 	defer s.mu.RUnlock()
 
 	sproutDir := filepath.Join(s.logDir, sproutID)
-	jobFile := filepath.Join(sproutDir, fmt.Sprintf("%s.jsonl", jid))
-	steps, err := readJobFile(jobFile)
+	summary, err := s.summarizeJob(sproutDir, sproutID, jid)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, ErrJobNotFound
 		}
 		return nil, fmt.Errorf("reading job file: %w", err)
 	}
-
-	summary := buildSummary(jid, sproutID, steps)
-	summary.InvokedBy = readJobMeta(sproutDir, jid)
 	return summary, nil
 }
 
@@ -155,17 +179,40 @@ func (s *Store) FindJob(jid string) (*JobSummary, error) {
 
 	for _, sproutID := range sprouts {
 		sproutDir := filepath.Join(s.logDir, sproutID)
-		jobFile := filepath.Join(sproutDir, fmt.Sprintf("%s.jsonl", jid))
-		steps, readErr := readJobFile(jobFile)
+		summary, readErr := s.summarizeJob(sproutDir, sproutID, jid)
 		if readErr != nil {
 			continue
 		}
-		summary := buildSummary(jid, sproutID, steps)
-		summary.InvokedBy = readJobMeta(sproutDir, jid)
 		return summary, nil
 	}
 
 	return nil, ErrJobNotFound
+}
+
+// summarizeJob builds a summary for one job, overlaying any persisted
+// cancellation state and collapsing duplicate step records. The caller must
+// hold s.mu (read or write).
+func (s *Store) summarizeJob(sproutDir, sproutID, jid string) (*JobSummary, error) {
+	jobFile := filepath.Join(sproutDir, fmt.Sprintf("%s.jsonl", jid))
+	rawSteps, err := readJobFile(jobFile)
+	if err != nil {
+		return nil, err
+	}
+	markerSeen := hasCancelMarker(jid, rawSteps)
+	steps := dedupeSteps(rawSteps)
+	summary := buildSummary(jid, sproutID, steps)
+	summary.InvokedBy = readJobMeta(sproutDir, jid)
+
+	st, _ := readJobState(sproutDir, jid)
+	if st == nil && markerSeen {
+		// The farmer-side state file is missing (e.g. it was removed), but the
+		// sprout reported a cancellation. Freeze the counters at the point the
+		// marker was observed.
+		summary.Status = JobCancelled
+	}
+	applyJobState(summary, st)
+	summary.CanCancel = !summary.Status.IsTerminal() || summary.Status == JobCancelFailed
+	return summary, nil
 }
 
 // ListJobsForSprout returns all job summaries for a specific sprout,
@@ -193,14 +240,11 @@ func (s *Store) ListJobsForSprout(sproutID string) ([]JobSummary, error) {
 			continue
 		}
 		jid := strings.TrimSuffix(entry.Name(), ".jsonl")
-		jobFile := filepath.Join(sproutDir, entry.Name())
-		steps, readErr := readJobFile(jobFile)
+		summary, readErr := s.summarizeJob(sproutDir, sproutID, jid)
 		if readErr != nil {
 			continue
 		}
-		s := buildSummary(jid, sproutID, steps)
-		s.InvokedBy = readJobMeta(sproutDir, jid)
-		summaries = append(summaries, *s)
+		summaries = append(summaries, *summary)
 	}
 
 	sort.Slice(summaries, func(i, j int) bool {
@@ -233,13 +277,10 @@ func (s *Store) ListAllJobs(limit int) ([]JobSummary, error) {
 				continue
 			}
 			jid := strings.TrimSuffix(entry.Name(), ".jsonl")
-			jobFile := filepath.Join(sproutDir, entry.Name())
-			steps, fileErr := readJobFile(jobFile)
+			sm, fileErr := s.summarizeJob(sproutDir, sproutID, jid)
 			if fileErr != nil {
 				continue
 			}
-			sm := buildSummary(jid, sproutID, steps)
-			sm.InvokedBy = readJobMeta(sproutDir, jid)
 			allSummaries = append(allSummaries, *sm)
 		}
 	}
@@ -285,6 +326,7 @@ func (s *Store) DeleteJob(jid string) error {
 
 		metaFile := filepath.Join(sproutDir, fmt.Sprintf("%s.meta.json", jid))
 		os.Remove(metaFile) // best-effort, may not exist
+		removeJobState(sproutDir, jid)
 
 		if err := removeDirIfEmpty(sproutDir); err != nil {
 			log.Errorf("delete job: cleaning %s: %v", sproutDir, err)
@@ -412,6 +454,8 @@ func buildSummary(jid, sproutID string, steps []cook.StepCompletion) *JobSummary
 			summary.Failed++
 		case cook.StepSkipped:
 			summary.Skipped++
+		case cook.StepCancelled:
+			summary.Cancelled++
 		}
 
 		if !step.Started.IsZero() {
@@ -446,6 +490,7 @@ func determineJobStatus(steps []cook.StepCompletion) JobStatus {
 	hasFailed := false
 	hasNotStarted := false
 	hasCompleted := false
+	hasCancelled := false
 
 	for _, step := range steps {
 		switch step.CompletionStatus {
@@ -455,6 +500,8 @@ func determineJobStatus(steps []cook.StepCompletion) JobStatus {
 			hasInProgress = true
 		case cook.StepCompleted, cook.StepSkipped:
 			hasCompleted = true
+		case cook.StepCancelled:
+			hasCancelled = true
 		case cook.StepFailed:
 			hasFailed = true
 		}
@@ -462,6 +509,9 @@ func determineJobStatus(steps []cook.StepCompletion) JobStatus {
 
 	if hasInProgress {
 		return JobRunning
+	}
+	if hasCancelled {
+		return JobCancelled
 	}
 	if hasFailed {
 		return JobFailed

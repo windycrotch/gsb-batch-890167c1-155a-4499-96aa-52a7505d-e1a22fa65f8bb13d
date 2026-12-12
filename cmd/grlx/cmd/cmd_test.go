@@ -77,6 +77,8 @@ func TestFormatStatus(t *testing.T) {
 		{jobs.JobRunning, "running"},
 		{jobs.JobPending, "pending"},
 		{jobs.JobPartial, "partial"},
+		{jobs.JobCancelled, "cancelled"},
+		{jobs.JobCancelFailed, "cancel_failed"},
 		{jobs.JobStatus(99), "unknown"},
 	}
 	for _, tt := range statuses {

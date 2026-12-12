@@ -21,6 +21,7 @@ var (
 	ErrCookTimeout     = errors.New("recipe cooking timed out")
 	ErrStalled         = errors.New("no steps are in progress")
 	ErrRequisiteNotMet = errors.New("requisite not met")
+	ErrCookCancelled   = errors.New("recipe cooking cancelled")
 	nonCCM             = sync.Mutex{}
 )
 
@@ -67,8 +68,20 @@ func CookRecipeEnvelope(envelope RecipeEnvelope) error {
 	// in-flight steps observe the cancellation through their Apply/Test context.
 	ctx, cancel := context.WithTimeout(context.Background(), DefaultCookTimeout)
 	defer cancel()
+	running := registerCook(envelope.JobID, cancel)
+	defer unregisterCook(envelope.JobID, running)
+	// cancelledCtx fires when an out-of-band cancel request arrives.
+	cancelledCtx := running.cancelled
 	for {
 		select {
+		// An operator cancelled this job. Stop scheduling, publish the
+		// cancellation marker, and return without waiting for in-flight
+		// steps (they observe ctx cancellation and their late results are
+		// discarded by the farmer).
+		case <-cancelledCtx:
+			log.Infof("recipe %s cancelled", envelope.JobID)
+			publishCancelMarker(envelope.JobID)
+			return ErrCookCancelled
 		// each time a step completes, check if any other steps can be started
 		case completion := <-completionChan:
 			b, marshalErr := json.Marshal(completion)
@@ -180,6 +193,15 @@ func CookRecipeEnvelope(envelope RecipeEnvelope) error {
 			}
 		// The recipe exceeded its total time budget.
 		case <-ctx.Done():
+			// A cancel request also cancels ctx; if that is why we are here,
+			// the cancellation path owns the marker and error.
+			select {
+			case <-cancelledCtx:
+				log.Infof("recipe %s cancelled", envelope.JobID)
+				publishCancelMarker(envelope.JobID)
+				return ErrCookCancelled
+			default:
+			}
 			log.Errorf("recipe %s timed out after %v", envelope.JobID, DefaultCookTimeout)
 			completion := StepCompletion{
 				ID:               StepID(fmt.Sprintf("timeout-%s", envelope.JobID)),

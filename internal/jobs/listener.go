@@ -22,6 +22,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gogrlx/grlx/v2/internal/log"
@@ -34,6 +35,25 @@ import (
 // Job represents a job
 
 var nc *nats.Conn
+
+// jobLogLocks is a fixed set of striped mutexes serializing writes to a job's
+// .jsonl log. Creation records and step completions arrive on two independent
+// NATS subscriptions (and thus two goroutines), so appends and placeholder
+// merges for the same job must be mutually exclusive to keep every line
+// intact. Striping keeps memory bounded: unlike a per-path map it does not
+// grow with the number of jobs ever seen.
+var jobLogLocks [64]sync.Mutex
+
+func jobFileLock(path string) *sync.Mutex {
+	// FNV-1a over the path selects a stripe. Collisions merely serialize two
+	// unrelated jobs briefly, which is harmless.
+	var h uint32 = 2166136261
+	for i := 0; i < len(path); i++ {
+		h ^= uint32(path[i])
+		h *= 16777619
+	}
+	return &jobLogLocks[h%uint32(len(jobLogLocks))]
+}
 
 func RegisterNatsConn(conn *nats.Conn) {
 	nc = conn
@@ -85,45 +105,88 @@ func logJobCreation(msg *nats.Msg) {
 		return
 	}
 
-	// Write a creation marker so the job appears in listings immediately,
-	// even before any step completions arrive.
 	jobFile := filepath.Join(sproutDir, fmt.Sprintf("%s.jsonl", envelope.JobID))
-	if _, err := os.Stat(jobFile); err == nil {
-		// File already exists (shouldn't happen, but be safe).
+
+	// Serialize creation against step appends for this job: the two records
+	// arrive on independent subscriptions and may interleave arbitrarily.
+	lock := jobFileLock(jobFile)
+	lock.Lock()
+	defer lock.Unlock()
+
+	// Write job metadata with invoker info for audit attribution. This is safe
+	// even when a creation record arrives after the job reached a cancellation
+	// terminal state: metadata is additive, and writeJobMetaIfAbsent never
+	// clobbers an existing attribution.
+	writeJobMetaIfAbsent(sproutDir, envelope.JobID, envelope.InvokedBy)
+
+	// A creation record that arrives after the job reached a cancellation
+	// terminal state must not resurrect it. Step totals stay frozen by the
+	// persisted state, so only metadata (written above) still applies.
+	if st, _ := readJobState(sproutDir, envelope.JobID); st != nil {
 		return
 	}
 
-	// Write job metadata with invoker info for audit attribution.
-	if envelope.InvokedBy != "" {
-		metaFile := filepath.Join(sproutDir, fmt.Sprintf("%s.meta.json", envelope.JobID))
-		meta := JobMeta{
-			JID:       envelope.JobID,
-			InvokedBy: envelope.InvokedBy,
-			CreatedAt: time.Now().UTC(),
-		}
-		if metaData, mErr := json.Marshal(meta); mErr == nil {
-			if err := os.WriteFile(metaFile, metaData, 0o640); err != nil {
-				log.Errorf("failed to write job metadata for %s: %v", envelope.JobID, err)
-			}
-		} else {
-			log.Errorf("failed to marshal job metadata for %s: %v", envelope.JobID, mErr)
+	// Merge "not started" placeholders for any envelope steps that have not
+	// already been reported. The job file may already exist because step
+	// completions can legitimately arrive before the creation record; in that
+	// case we must append rather than truncate, and never create a duplicate
+	// record for a step that already has one.
+	existing, readErr := readJobFile(jobFile)
+	if readErr != nil && !errors.Is(readErr, os.ErrNotExist) {
+		log.Errorf("failed to read existing job file for %s: %v", envelope.JobID, readErr)
+		return
+	}
+	seen := make(map[cook.StepID]bool, len(existing))
+	for _, step := range existing {
+		seen[step.ID] = true
+	}
+	var missing []cook.Step
+	for _, step := range envelope.Steps {
+		if !seen[step.ID] {
+			missing = append(missing, step)
 		}
 	}
+	if len(missing) == 0 {
+		return
+	}
 
-	// Write a "not started" step for each step in the envelope so the job
-	// shows up with the correct total count right away.
-	f, err := os.Create(jobFile)
+	f, err := os.OpenFile(jobFile, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
 	if err != nil {
-		log.Errorf("failed to create job file for %s: %v", envelope.JobID, err)
+		log.Errorf("failed to open job file for %s: %v", envelope.JobID, err)
 		return
 	}
 	defer f.Close()
 
-	if err := writePlaceholderSteps(f, envelope.Steps); err != nil {
+	if err := writePlaceholderSteps(f, missing); err != nil {
 		log.Errorf("failed to write placeholder steps for %s: %v", envelope.JobID, err)
 		return
 	}
 	log.Noticef("job %s created for sprout %s (%d steps)", envelope.JobID, sprout, len(envelope.Steps))
+}
+
+// writeJobMetaIfAbsent writes the job's .meta.json unless one already exists,
+// so a late creation record cannot clobber invoker attribution.
+func writeJobMetaIfAbsent(sproutDir, jid, invokedBy string) {
+	if invokedBy == "" {
+		return
+	}
+	metaFile := filepath.Join(sproutDir, fmt.Sprintf("%s.meta.json", jid))
+	if _, err := os.Stat(metaFile); err == nil {
+		return
+	}
+	meta := JobMeta{
+		JID:       jid,
+		InvokedBy: invokedBy,
+		CreatedAt: time.Now().UTC(),
+	}
+	metaData, mErr := json.Marshal(meta)
+	if mErr != nil {
+		log.Errorf("failed to marshal job metadata for %s: %v", jid, mErr)
+		return
+	}
+	if err := os.WriteFile(metaFile, metaData, 0o640); err != nil {
+		log.Errorf("failed to write job metadata for %s: %v", jid, err)
+	}
 }
 
 func writePlaceholderSteps(writer io.StringWriter, steps []cook.Step) error {
@@ -178,6 +241,36 @@ func logJobs(msg *nats.Msg) {
 	// Create the job file
 	jobFile := filepath.Join(config.JobLogDir, sprout, fmt.Sprintf("%s.jsonl", JID))
 	log.Tracef("Job file: %s\n", jobFile)
+
+	// Serialize with creation-record writes for the same job.
+	lock := jobFileLock(jobFile)
+	lock.Lock()
+	defer lock.Unlock()
+
+	sproutDir := filepath.Dir(jobFile)
+
+	// Once a job has a terminal cancellation state, later step records are
+	// recorded nowhere: they must not change the job's status or counters.
+	// (Reading and writing under the same per-job lock keeps this check and
+	// the append atomic with respect to the cancel handler.)
+	if st, _ := readJobState(sproutDir, JID); st != nil {
+		log.Tracef("Dropping step %s for %s: job is %s", completedStep.ID, JID, st.Status)
+		return
+	}
+
+	// A sprout-originated cancellation marker freezes the job even if no
+	// cancel request was recorded farmer-side (for example after a restart).
+	if string(completedStep.ID) == "cancelled-"+JID {
+		existing, _ := readJobFile(jobFile)
+		summary := buildSummary(JID, sprout, dedupeSteps(existing))
+		frozen := cancelState(JobCancelled, summary)
+		frozen.CancelRequestedAt = time.Now().UTC()
+		if wErr := writeJobState(sproutDir, JID, frozen); wErr != nil {
+			log.Errorf("failed to freeze cancelled job %s: %v", JID, wErr)
+		}
+		return
+	}
+
 	st, err := os.Stat(jobFile)
 	if errors.Is(err, os.ErrNotExist) {
 		// File does not exist, create it

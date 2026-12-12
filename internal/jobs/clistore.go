@@ -176,7 +176,8 @@ func (s *CLIStore) GetJob(jid string) (*JobSummary, *CLIJobMeta, error) {
 			continue
 		}
 
-		summary := buildSummary(jid, sproutID, steps)
+		summary := buildSummary(jid, sproutID, dedupeSteps(steps))
+		summary.CanCancel = !summary.Status.IsTerminal()
 
 		// Try to load meta (optional).
 		var meta *CLIJobMeta
@@ -241,8 +242,9 @@ func (s *CLIStore) ListJobs(limit int, userKey string, sproutFilter string) ([]J
 			if fileErr != nil {
 				continue
 			}
-			summary := buildSummary(jid, sproutID, steps)
+			summary := buildSummary(jid, sproutID, dedupeSteps(steps))
 			summary.InvokedBy = meta.UserKey
+			summary.CanCancel = !summary.Status.IsTerminal()
 			allSummaries = append(allSummaries, *summary)
 		}
 	}

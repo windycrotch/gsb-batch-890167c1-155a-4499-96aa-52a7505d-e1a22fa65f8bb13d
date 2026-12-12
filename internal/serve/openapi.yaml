@@ -190,13 +190,24 @@ paths:
         Cancels a running or pending job by JID. Publishes a cancel request
         to the target sprout over NATS. RBAC scope checking ensures the
         caller has `job_admin` permission for the job's sprout.
+
+        Cancellation is a convergent, idempotent state transition. The job
+        enters `cancelled` immediately on acceptance, and step records that
+        arrive afterwards do not change its status or progress counters.
+        Repeated requests for a job cancelled moments ago return the same
+        successful result without dispatching another cancel command.
+        Jobs already in a non-retryable terminal state (`succeeded`,
+        `failed`, `cancelled`) are rejected with an error and left unchanged.
+        If the cancel command cannot be delivered to the sprout, the job
+        transitions to `cancel_failed` (retryable) instead of staying
+        `running`.
       tags:
         - jobs
       parameters:
         - $ref: "#/components/parameters/JobID"
       responses:
         "200":
-          description: Job cancel request published
+          description: Job cancel request accepted
           content:
             application/json:
               schema:
@@ -207,6 +218,7 @@ paths:
                     result:
                       jid: "20260321-103000-abc123"
                       sprout: web-01
+                      status: cancelled
                       message: cancel request published
         "400":
           $ref: "#/components/responses/BadRequest"
@@ -1338,10 +1350,12 @@ components:
           enum:
             - pending
             - running
-            - completed
+            - succeeded
             - failed
             - partial
-          example: completed
+            - cancelled
+            - cancel_failed
+          example: cancelled
         steps:
           type: array
           description: Step-by-step completion details
@@ -1363,9 +1377,18 @@ components:
         skipped:
           type: integer
           description: Number of skipped steps
+        cancelled:
+          type: integer
+          description: Number of steps cancelled before completion
         total:
           type: integer
           description: Total number of steps
+        can_cancel:
+          type: boolean
+          description: Whether a cancel request would currently be accepted
+        cancel_error:
+          type: string
+          description: Reason a cancel could not be dispatched, when status is cancel_failed
         invoked_by:
           type: string
           description: Public key of the user who invoked the job

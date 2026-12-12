@@ -300,10 +300,22 @@ func TestHandleJobsCancelNoNATS(t *testing.T) {
 	natsConn = nil
 	defer func() { natsConn = old }()
 
+	// The job must not remain running when dispatch fails: it converges to a
+	// retryable terminal state and the error is reported.
 	params := json.RawMessage(`{"jid":"jid-cancel"}`)
 	_, err := handleJobsCancel(params)
 	if err == nil {
 		t.Fatal("expected error when NATS not available")
+	}
+	summary, getErr := jobStore.GetJob("sprout-c", "jid-cancel")
+	if getErr != nil {
+		t.Fatal(getErr)
+	}
+	if summary.Status != jobs.JobCancelFailed {
+		t.Errorf("status = %s, want cancel_failed", summary.Status)
+	}
+	if summary.CancelError == "" {
+		t.Error("expected cancel_error to be populated")
 	}
 }
 

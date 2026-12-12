@@ -209,6 +209,7 @@ type JobsDeleteResponse struct {
 type JobsCancelResponse struct {
 	JID     string `json:"jid"`
 	Sprout  string `json:"sprout"`
+	Status  string `json:"status"`
 	Message string `json:"message"`
 }
 

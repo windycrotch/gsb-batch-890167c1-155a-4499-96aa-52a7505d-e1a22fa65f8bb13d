@@ -897,12 +897,15 @@ func TestHandleJobsCancelWithNATS(t *testing.T) {
 		t.Fatalf("handleJobsCancel: %v", err)
 	}
 
-	m, ok := result.(map[string]string)
+	m, ok := result.(JobsCancelResponse)
 	if !ok {
-		t.Fatalf("result type = %T, want map[string]string", result)
+		t.Fatalf("result type = %T, want JobsCancelResponse", result)
 	}
-	if m["jid"] != "jid-cancel-int" {
-		t.Errorf("jid = %q, want %q", m["jid"], "jid-cancel-int")
+	if m.JID != "jid-cancel-int" {
+		t.Errorf("jid = %q, want %q", m.JID, "jid-cancel-int")
+	}
+	if m.Status != "cancelled" {
+		t.Errorf("status = %q, want %q", m.Status, "cancelled")
 	}
 
 	// Verify cancel was published.
@@ -911,6 +914,21 @@ func TestHandleJobsCancelWithNATS(t *testing.T) {
 		// OK
 	case <-time.After(2 * time.Second):
 		t.Error("cancel message not received within timeout")
+	}
+
+	// A repeat cancel must succeed identically and must not publish again.
+	repeat, err := handleJobsCancel(params)
+	if err != nil {
+		t.Fatalf("repeat handleJobsCancel: %v", err)
+	}
+	rm, ok := repeat.(JobsCancelResponse)
+	if !ok || rm.Status != "cancelled" {
+		t.Fatalf("repeat result = %+v, want cancelled", repeat)
+	}
+	select {
+	case <-cancelReceived:
+		t.Error("repeat cancel must not publish another cancel command")
+	case <-time.After(200 * time.Millisecond):
 	}
 }
 

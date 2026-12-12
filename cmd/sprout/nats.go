@@ -129,5 +129,28 @@ func natsInit(nc *nats.Conn) error {
 		return err
 	}
 
+	// Job cancellation. The farmer publishes {"jid": "..."} when an operator
+	// cancels a job; the sprout stops scheduling further steps and emits a
+	// cancellation marker so the farmer can freeze the job's state.
+	_, err = nc.Subscribe("grlx.sprouts."+sproutID+".cancel", func(m *nats.Msg) {
+		var req struct {
+			JID string `json:"jid"`
+		}
+		if decodeErr := json.Unmarshal(m.Data, &req); decodeErr != nil || req.JID == "" {
+			log.Errorf("invalid cancel request: %v", decodeErr)
+			return
+		}
+		handled := cook.CancelJob(req.JID)
+		if !handled {
+			// The job may already have finished or not yet started. If it is
+			// genuinely unknown, emit a marker anyway so the farmer can
+			// converge on a terminal state.
+			cook.PublishCancelMarker(req.JID)
+		}
+	})
+	if err != nil {
+		return err
+	}
+
 	return nil
 }

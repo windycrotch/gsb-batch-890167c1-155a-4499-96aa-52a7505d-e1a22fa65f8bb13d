@@ -22,6 +22,7 @@ const (
 	StepCompleted
 	StepFailed
 	StepSkipped
+	StepCancelled
 )
 
 type (

@@ -355,6 +355,9 @@ func printJobDetail(s *jobs.JobSummary) {
 	}
 	fmt.Printf("Steps:   %d total (%d succeeded, %d failed, %d skipped)\n",
 		s.Total, s.Succeeded, s.Failed, s.Skipped)
+	if s.CancelError != "" {
+		fmt.Printf("Cancel:  %s\n", s.CancelError)
+	}
 	fmt.Println()
 
 	if len(s.Steps) == 0 {
@@ -379,6 +382,8 @@ func printJobDetail(s *jobs.JobSummary) {
 			fmt.Printf("  Result: %s\n", color.RedString("Failure"))
 		case cook.StepSkipped:
 			fmt.Printf("  Result: %s\n", color.YellowString("Skipped"))
+		case cook.StepCancelled:
+			fmt.Printf("  Result: %s\n", color.MagentaString("Cancelled"))
 		case cook.StepInProgress:
 			fmt.Printf("  Result: %s\n", color.CyanString("In Progress"))
 		case cook.StepNotStarted:
@@ -410,6 +415,10 @@ func formatStatus(status jobs.JobStatus) string {
 		return color.YellowString("pending")
 	case jobs.JobPartial:
 		return color.YellowString("partial")
+	case jobs.JobCancelled:
+		return color.MagentaString("cancelled")
+	case jobs.JobCancelFailed:
+		return color.RedString("cancel_failed")
 	default:
 		return "unknown"
 	}

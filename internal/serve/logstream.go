@@ -162,6 +162,8 @@ func formatStepMessage(step cook.StepCompletion, jid string) string {
 		status = "failed"
 	case cook.StepSkipped:
 		status = "skipped"
+	case cook.StepCancelled:
+		status = "cancelled"
 	case cook.StepCompleted:
 		status = "completed"
 	}
