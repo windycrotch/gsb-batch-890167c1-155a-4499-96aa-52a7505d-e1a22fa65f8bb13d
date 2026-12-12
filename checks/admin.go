@@ -21,7 +21,8 @@ var AdminCheck NetiscopeAdminCheck
 func init() {
 	AdminCheck = NetiscopeAdminCheck{
 		netiscopeCheckBase: netiscopeCheckBase{
-			name: "admin",
+			name:  "admin",
+			state: &checkState{},
 		},
 	}
 }

@@ -59,7 +59,15 @@ func Ping(
 
 	pinger.Count = util.GetPingCount()
 	pinger.Timeout = time.Duration(util.GetPingCount()) * time.Second
-	pinger.Run()
+	// RunWithContext aborts the ping immediately when the session is stopped
+	// (the pro-bing context watcher calls pinger.Stop and closes the socket).
+	if err := pinger.RunWithContext(check.Context()); err != nil && !check.isStopping() {
+		check.log(
+			LogLevelError,
+			fmt.Sprintf("PING_%s_ERROR", mnemo),
+			fmt.Sprintf("Pinging %s failed: %v", target, err),
+		)
+	}
 
 	switch {
 	case packetloss == 0.0:
@@ -94,7 +102,7 @@ func PingServers(
 	resolvers []string,
 ) (outcollector MultipleResult) {
 	for _, resolver := range resolvers {
-		if check.stopping {
+		if check.isStopping() {
 			return
 		}
 		pingResult := Ping(check, resolver, mnemo)

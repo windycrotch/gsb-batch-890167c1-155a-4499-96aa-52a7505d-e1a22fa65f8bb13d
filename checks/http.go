@@ -1,6 +1,7 @@
 package checks
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -10,8 +11,18 @@ import (
 )
 
 func MakeHttpGetRequest(url string, timeout int) (string, error) {
+	return MakeHttpGetRequestContext(context.Background(), url, timeout)
+}
+
+// MakeHttpGetRequestContext performs a GET with both a per-request timeout
+// (milliseconds, as a backstop) and cancellation from ctx. Canceling ctx
+// aborts the connection and any in-flight body read immediately.
+func MakeHttpGetRequestContext(ctx context.Context, url string, timeout int) (string, error) {
 	//fmt.Println("Making a HTTP GET request to:", url)
-	req, err := http.NewRequest("GET", url, nil)
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
 	if err != nil {
 		return "", err
 	}
@@ -31,6 +42,12 @@ func MakeHttpGetRequest(url string, timeout int) (string, error) {
 }
 
 func MakeAnchorHttpRequest(anchor string, padding string, payload int, timeout int) (string, error) {
+	return MakeAnchorHttpRequestContext(context.Background(), anchor, padding, payload, timeout)
+}
+
+// MakeAnchorHttpRequestContext is the context-aware variant of
+// MakeAnchorHttpRequest.
+func MakeAnchorHttpRequestContext(ctx context.Context, anchor string, padding string, payload int, timeout int) (string, error) {
 	urlnopad := "http://" + anchor + "/"
 	if payload > 0 {
 		urlnopad += fmt.Sprintf("%d", payload)
@@ -41,7 +58,7 @@ func MakeAnchorHttpRequest(anchor string, padding string, payload int, timeout i
 		url = urlnopad + padding
 		urlnopad += fmt.Sprintf("[%d bytes padding]", len(padding))
 	}
-	res, err := MakeHttpGetRequest(url, timeout)
+	res, err := MakeHttpGetRequestContext(ctx, url, timeout)
 	if err != nil {
 		return res, fmt.Errorf("%s", strings.Replace(err.Error(), url, urlnopad, -1))
 	} else {

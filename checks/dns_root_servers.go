@@ -30,7 +30,7 @@ func (check *DNSRootServersCheck) start() {
 	check.netiscopeCheckBase.start()
 
 	for _, server := range rootDNSServers {
-		if check.stopping {
+		if check.isStopping() {
 			break
 		}
 		if !util.SkipIPv4() {
@@ -47,6 +47,10 @@ func (check *DNSRootServersCheck) start() {
 }
 
 func (check *DNSRootServersCheck) configure() {
+	// The server table is package-global; each session gets a fresh check
+	// instance and configure() is called exactly once per session, so reset
+	// first to avoid duplicating servers on repeated starts.
+	rootDNSServers = nil
 	for _, item := range util.LoadRootDNSServerData() {
 		if len(item) < 3 {
 			check.log(

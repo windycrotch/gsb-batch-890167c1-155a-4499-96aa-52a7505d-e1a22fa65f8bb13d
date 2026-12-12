@@ -30,6 +30,7 @@ var (
 	flagListen    string
 	flagVersion   bool
 	flagJSON      bool
+	flagNoBrowser bool
 	GuiIPv4       bool
 	GuiIPv6       bool
 
@@ -58,8 +59,22 @@ func SetupFlags() {
 	flag.StringVar(&flagListen, "listen", "localhost:8080", "What host:port to listen on for the GUI")
 	flag.BoolVar(&flagVersion, "version", false, "Show version")
 	flag.BoolVar(&flagJSON, "json", false, "Output results in JSON format")
+	flag.BoolVar(&flagNoBrowser, "no-browser", false, "Do not open the web browser when starting the GUI")
 
 	flag.Parse()
+}
+
+// SetGuiMode puts the configuration layer into GUI mode, where the IPv4/IPv6
+// selection comes from the request instead of command line/config defaults.
+// It is used by the embeddable GUI server (and its automated tests).
+func SetGuiMode(enabled bool) {
+	flagGui = enabled
+}
+
+// NoBrowser reports whether automatic browser opening should be skipped. It
+// can also be forced with the NETISCOPE_NO_BROWSER environment variable.
+func NoBrowser() bool {
+	return flagNoBrowser || os.Getenv("NETISCOPE_NO_BROWSER") == "1"
 }
 
 // ReadConfig deals with main configuration file loading
@@ -108,9 +123,35 @@ func ReadCIDRConfig() {
 	loadProviderCIDRBlocks()
 }
 
-// GetChecks loads the list of all possible checks to be run from the ini file
+// ChecksSection returns the ini section listing the checks to execute. The
+// flag default is applied by SetupFlags; fall back to "checks" when the
+// package is used without flag parsing (for example in tests).
+func ChecksSection() string {
+	if flagSection == "" {
+		return "checks"
+	}
+	return flagSection
+}
+
+// defaultCheckNames mirrors the shipped netiscope.ini [checks] section and is
+// used only when no configuration file has been loaded (embedded/test use).
+var defaultCheckNames = []string{
+	"network_interfaces",
+	"dns_local_resolvers",
+	"dns_open_resolvers",
+	"dns_root_servers",
+	"port_filtering",
+	"doh_providers",
+	"ssh_host_keys",
+	"path_mtu_http",
+}
+
+// GetAllChecks loads the list of all possible checks to be run from the ini file
 func GetAllChecks() []string {
-	return cfg.Section(flagSection).KeyStrings()
+	if cfg == nil {
+		return append([]string(nil), defaultCheckNames...)
+	}
+	return cfg.Section(ChecksSection()).KeyStrings()
 }
 
 // GetChecks loads the list of checks to be run
@@ -230,6 +271,16 @@ func GetTargetsToPathMTUHTTPCheck() []string {
 // GetPathMTUHTTPCheckTimeout returns the timeout for path MTU checks
 func GetPathMTUHTTPCheckTimeout() int {
 	return cfg.Section("path_mtu_http").Key("timeout").MustInt(3000)
+}
+
+// GetDoHTimeoutMS returns the per-request timeout (milliseconds) for DoH
+// checks. The session context still cancels in-flight requests immediately
+// when a session is stopped.
+func GetDoHTimeoutMS() int {
+	if cfg == nil {
+		return 5000
+	}
+	return cfg.Section("doh").Key("timeout").MustInt(5000)
 }
 
 func Verbose() bool {

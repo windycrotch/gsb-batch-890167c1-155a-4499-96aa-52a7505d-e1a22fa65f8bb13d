@@ -1,15 +1,52 @@
 package checks
 
 import (
+	"context"
 	"encoding/base64"
 	"fmt"
 	"net"
+	"time"
+
 	"github.com/robert-kisteleki/netiscope/util"
 	"slices"
 	"strings"
 
 	"golang.org/x/crypto/ssh"
 )
+
+// sshHandshakeTimeout bounds a single SSH connection/handshake even when no
+// session cancellation is in progress.
+const sshHandshakeTimeout = 10 * time.Second
+
+// dialSSHCheck performs an SSH handshake against host (host:port) using cfg,
+// invoking cfg.HostKeyCallback as part of the handshake. It is cancellable via
+// ctx: cancellation closes the underlying TCP connection and aborts a blocked
+// banner or key-exchange read. The SSH client and transport are always closed.
+func dialSSHCheck(ctx context.Context, host string, cfg *ssh.ClientConfig) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	dialer := net.Dialer{Timeout: sshHandshakeTimeout}
+	raw, err := dialer.DialContext(ctx, "tcp", host)
+	if err != nil {
+		return err
+	}
+	defer raw.Close()
+
+	stopCancelWatch := watchContextClose(ctx, raw)
+	defer stopCancelWatch()
+	if err := raw.SetDeadline(deadlineWithBudget(ctx, sshHandshakeTimeout)); err != nil {
+		return err
+	}
+
+	sshConn, chans, reqs, err := ssh.NewClientConn(raw, host, cfg)
+	if err != nil {
+		return err
+	}
+	client := ssh.NewClient(sshConn, chans, reqs)
+	defer client.Close()
+	return nil
+}
 
 type SSHHostKeysCheck struct {
 	netiscopeCheckBase
@@ -48,7 +85,7 @@ func (check *SSHHostKeysCheck) start() {
 	check.netiscopeCheckBase.start()
 
 	for _, target := range check.targets {
-		if check.stopping {
+		if check.isStopping() {
 			return
 		}
 
@@ -62,7 +99,15 @@ func (check *SSHHostKeysCheck) start() {
 			HostKeyCallback: check.hostKeyCheckCallback,
 			User:            "netiscope",
 		}
-		_, err := ssh.Dial("tcp", host, sshConfig)
+		err := dialSSHCheck(check.Context(), host, sshConfig)
+		if check.isStopping() {
+			check.log(
+				LogLevelDetail,
+				"SSH_KEY_CHECK_STOPPED",
+				fmt.Sprintf("SSH host key check for %s aborted: %v", host, err),
+			)
+			return
+		}
 		switch {
 		case check.matckedKey == "":
 			check.log(LogLevelError, "SSH_KEY_CHECK_FAIL",

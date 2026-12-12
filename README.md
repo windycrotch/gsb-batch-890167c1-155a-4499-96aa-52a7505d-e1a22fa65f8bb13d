@@ -165,3 +165,37 @@ Robert Kisteleki (kistel@gmail.com)
 ## License and Feedback
 
 The code is open sourced under GPLv3 license. It is available at [https://github.com/robert-kisteleki/netiscope/](https://github.com/robert-kisteleki/netiscope/).
+
+
+## GUI sessions and testing
+
+In GUI mode (`-gui`), every **Start** creates an independent diagnostic
+*session* with a unique `session_id`. The server (`guiserver` package) allows
+at most one running session: a new start cancels and waits for the previous
+session to reach a terminal state (`completed`/`stopped`/`failed`) before the
+new session emits anything. The WebSocket endpoint `/api/results/` pushes
+JSON envelopes that contain the original result fields plus `type`
+(`session_start`/`result`/`session_end`), `session_id` and a per-session
+monotonic `seq`. Multiple pages can connect simultaneously; each connection
+gets the full current session stream (or the terminal summary of the most
+recent session when connecting after it ended), and one dead/slow connection
+never affects the others. Stop cancels all checks through a session context,
+so blocking DNS/HTTP/TCP/SSH/ping calls are abandoned within the stop budget.
+
+Automated, repeatable verification covers normal start/stop and latency
+budgets, session takeover isolation, 10-connection fan-out ordering,
+connection-failure isolation, reconnect replay, 20 rapid start/stop cycles
+(and a concurrent start/stop storm), panicking-runner containment, and
+cancellation of blocking network calls against local servers:
+
+```
+go test ./... -count=1
+# or, with formatting/vet and the race detector:
+scripts/verify.sh -race
+```
+
+The GUI server can be run without opening a browser (useful for automation):
+
+```
+./netiscope -gui -no-browser -listen 127.0.0.1:18080
+```

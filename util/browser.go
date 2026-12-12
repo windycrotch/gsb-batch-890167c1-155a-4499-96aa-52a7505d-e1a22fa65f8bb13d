@@ -2,26 +2,27 @@ package util
 
 import (
 	"fmt"
-	"log"
 	"os/exec"
 	"runtime"
 )
 
 // OpenBrowser opens the specified URL in the default web browser.
-func OpenBrowser(url string) {
-	var err error
+// The returned error is informational: a GUI server must keep running even
+// when no browser can be launched (for example in a headless/CI environment).
+func OpenBrowser(url string) error {
+	var cmd *exec.Cmd
 
 	switch runtime.GOOS {
 	case "linux":
-		err = exec.Command("xdg-open", url).Start()
-	//case "windows":
-	//	err = exec.Command("cmd", "/C", "start", url).Run()
+		cmd = exec.Command("xdg-open", url)
 	case "darwin":
-		err = exec.Command("open", url).Start()
+		cmd = exec.Command("open", url)
+	case "windows":
+		// The empty quoted argument is the window title required by `start`.
+		cmd = exec.Command("cmd", "/c", "start", "", url)
 	default:
-		err = fmt.Errorf("unsupported platform")
+		return fmt.Errorf("opening a browser is not supported on %s", runtime.GOOS)
 	}
-	if err != nil {
-		log.Fatal(err)
-	}
+
+	return cmd.Start()
 }

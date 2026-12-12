@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"time"
 
 	"github.com/robert-kisteleki/netiscope/util"
 )
@@ -32,7 +33,7 @@ func (check *DNSOverHTTPSProvidersCheck) start() {
 	// the providers (base URLs) to check up are in the config file
 	providers := util.GetDoHProviders()
 	for _, provider := range providers {
-		if check.stopping {
+		if check.isStopping() {
 			break
 		}
 
@@ -57,8 +58,15 @@ func (check *DNSOverHTTPSProvidersCheck) start() {
 				}
 
 				// try to get some results
-				client := &http.Client{}
-				req, err := http.NewRequest("GET", buildDoHQueryURL(check, format, pbase, qtype, name, true), nil)
+				httpClient := &http.Client{
+					Timeout: time.Duration(util.GetDoHTimeoutMS()) * time.Millisecond,
+				}
+				req, err := http.NewRequestWithContext(
+					check.Context(),
+					"GET",
+					buildDoHQueryURL(check, format, pbase, qtype, name, true),
+					nil,
+				)
 				if err != nil {
 					check.log(LogLevelError, "DOH_PROVIDER_REQUEST_ERROR", fmt.Sprintf("Error: %v", err))
 					continue
@@ -69,13 +77,13 @@ func (check *DNSOverHTTPSProvidersCheck) start() {
 				case "rfc8484":
 					req.Header.Add("Accept", "application/dns-message")
 				}
-				resp, err := client.Do(req)
+				resp, err := httpClient.Do(req)
 				if err != nil {
 					check.log(LogLevelError, "DOH_PROVIDER_GET_ERROR", fmt.Sprintf("Error: %v", err))
 					continue
 				}
-				defer resp.Body.Close()
 				body, err := io.ReadAll(resp.Body)
+				resp.Body.Close()
 				if err != nil {
 					check.log(LogLevelError, "DOH_PROVIDER_READ_ERROR", fmt.Sprintf("Error: %v", err))
 					continue

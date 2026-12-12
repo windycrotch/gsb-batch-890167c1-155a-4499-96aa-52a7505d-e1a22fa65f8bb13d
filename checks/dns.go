@@ -5,6 +5,7 @@ import (
 	"net"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/miekg/dns"
 )
@@ -39,14 +40,33 @@ func DNSQuery(
 	// TODO the result is not really flexible enough
 
 	dnserror = nil
-	server = net.JoinHostPort(server, "53")
+	// Callers pass a bare IP/hostname (port 53 is implied); also accept an
+	// explicit host:port (used by tests against local servers).
+	if _, _, splitErr := net.SplitHostPort(server); splitErr != nil {
+		server = net.JoinHostPort(server, "53")
+	}
 
 	query := prepareDNSQuery(check, target, qType, nsid, rd, do, zeroID)
 
+	ctx := check.Context()
 	c := new(dns.Client)
 	c.Net = "udp"
+	// Bound a single exchange even when no session deadline is present; the
+	// session context additionally aborts an in-flight query on stop.
+	c.Timeout = 2 * time.Second
 
-	response, rtt, err := c.Exchange(&query, server)
+	// Dial ourselves so cancellation can close the underlying socket and
+	// unblock a Read that the DNS client's deadline would otherwise wait out.
+	dnsConn, err := c.DialContext(ctx, server)
+	if err != nil {
+		dnserror = err
+		return
+	}
+	defer dnsConn.Close()
+	stopCancelWatch := watchContextClose(ctx, dnsConn)
+	defer stopCancelWatch()
+
+	response, rtt, err := c.ExchangeWithConnContext(ctx, &query, dnsConn)
 	if err != nil {
 		dnserror = err
 		return

@@ -16,6 +16,9 @@ func (check *DNSOpenResolverCheck) start() {
 
 	providers := util.GetOpenResolverList()
 	for _, provider := range providers {
+		if check.isStopping() {
+			return
+		}
 		parts := strings.Split(strings.ReplaceAll(provider, " ", ""), ",")
 		if len(parts) < 2 {
 			check.log(

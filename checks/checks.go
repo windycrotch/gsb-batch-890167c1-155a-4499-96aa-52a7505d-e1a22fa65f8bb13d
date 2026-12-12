@@ -1,6 +1,7 @@
 package checks
 
 import (
+	"context"
 	"fmt"
 	"github.com/robert-kisteleki/netiscope/util"
 	"runtime"
@@ -21,10 +22,69 @@ type NetiscopeCheck interface {
 	getNameAsMnemonic() string
 }
 
-type netiscopeCheckBase struct {
-	name     string
+// checkState holds the per-execution state of a check. A fresh state is
+// created for every diagnostic session so that two overlapping sessions can
+// never share (or clear) each other's stop flags or event sink.
+type checkState struct {
+	ctx      context.Context
+	emit     func(ResultItem)
+	mu       sync.Mutex
 	stopping bool
 	running  bool
+}
+
+type netiscopeCheckBase struct {
+	name  string
+	state *checkState
+}
+
+// ensureState returns the execution state, allocating one for checks that are
+// used outside of a RunSession (for example the global AdminCheck).
+func (check *netiscopeCheckBase) ensureState() *checkState {
+	if check.state == nil {
+		check.state = &checkState{}
+	}
+	return check.state
+}
+
+// bindSession attaches the session cancellation context and the session's
+// result emitter to the check. It must be called before configure/start.
+// A nil emitter means findings are written to the global AllResults channel
+// (the CLI path).
+func (check *netiscopeCheckBase) bindSession(ctx context.Context, emit func(ResultItem)) {
+	st := check.ensureState()
+	st.ctx = ctx
+	st.emit = emit
+}
+
+// Context returns the cancellation context of the session this check belongs
+// to. It never returns nil.
+func (check *netiscopeCheckBase) Context() context.Context {
+	if st := check.state; st != nil && st.ctx != nil {
+		return st.ctx
+	}
+	return context.Background()
+}
+
+// isStopping reports whether the check has been asked to stop (via stop()) or
+// its session context has been canceled.
+func (check *netiscopeCheckBase) isStopping() bool {
+	st := check.state
+	if st == nil {
+		return false
+	}
+	st.mu.Lock()
+	stopping := st.stopping
+	st.mu.Unlock()
+	if stopping {
+		return true
+	}
+	select {
+	case <-check.Context().Done():
+		return true
+	default:
+		return false
+	}
 }
 
 func (check *netiscopeCheckBase) configure() {
@@ -41,17 +101,26 @@ func (check *netiscopeCheckBase) start() {
 		check.getNameAsMnemonic()+"_START",
 		"Starting check",
 	)
-	check.running = true
+	st := check.ensureState()
+	st.mu.Lock()
+	st.running = true
+	st.mu.Unlock()
 }
 
 func (check *netiscopeCheckBase) stop() {
-	if check.running {
+	st := check.ensureState()
+	st.mu.Lock()
+	wasRunning := st.running
+	if wasRunning {
+		st.stopping = true
+	}
+	st.mu.Unlock()
+	if wasRunning {
 		check.log(
 			LogLevelInfo,
 			check.getNameAsMnemonic()+"_STOP",
 			"Trying to stop the check",
 		)
-		check.stopping = true
 	}
 }
 
@@ -60,7 +129,12 @@ func (check *netiscopeCheckBase) log(
 	mnemonic string,
 	details string,
 ) {
-	AllResults <- NewFinding(check.name, level, mnemonic, details)
+	item := NewFinding(check.name, level, mnemonic, details)
+	if st := check.state; st != nil && st.emit != nil {
+		st.emit(item)
+		return
+	}
+	AllResults <- item
 }
 
 func (check *netiscopeCheckBase) finish() {
@@ -69,7 +143,10 @@ func (check *netiscopeCheckBase) finish() {
 		check.getNameAsMnemonic()+"_FINISH",
 		"Finished",
 	)
-	check.running = false
+	st := check.ensureState()
+	st.mu.Lock()
+	st.running = false
+	st.mu.Unlock()
 }
 
 func (check *netiscopeCheckBase) getNameAsMnemonic() string {
@@ -88,35 +165,100 @@ var knownChecks []string = []string{
 	"path_mtu",
 }
 
-var runningChecks []NetiscopeCheck
+// activeRun tracks the most recent run so the legacy Stop() entry point can
+// cancel its context and signal every check. The GUI session manager uses
+// its own per-session contexts instead.
+var (
+	activeRunMu     sync.Mutex
+	activeRunCancel context.CancelFunc
+	activeChecks    []NetiscopeCheck
+)
+
 var version string
 
-// ExecuteChecks runs all the defined checks
+// sessionBinder is implemented by every concrete check (through the embedded
+// netiscopeCheckBase). It is asserted via an interface rather than added to
+// the exported NetiscopeCheck interface to keep that interface stable.
+type sessionBinder interface {
+	bindSession(context.Context, func(ResultItem))
+}
+
+// RunSession executes the given checks as one isolated session. Every finding
+// is handed to emit when non-nil; otherwise findings are sent to the global
+// AllResults channel (CLI mode). The call blocks until all check goroutines
+// have returned; a check that panics is contained and reported instead of
+// taking down the process.
+func RunSession(ctx context.Context, checksToDo []string, emit func(ResultItem)) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	var wg sync.WaitGroup
+	started := make([]NetiscopeCheck, 0, len(checksToDo))
+	for i := range checksToDo {
+		checkName := checksToDo[i]
+		check, found := initializeCheckByName(checkName)
+		if !found {
+			emitFinding(emit, NewFinding("admin", LogLevelAdmin, "NO_SUCH_CHECK", fmt.Sprintf("No such check: %s", checkName)))
+			continue
+		}
+
+		if binder, ok := check.(sessionBinder); ok {
+			binder.bindSession(ctx, emit)
+		}
+		check.configure()
+
+		wg.Add(1)
+		started = append(started, check)
+		go func(c NetiscopeCheck, name string) {
+			defer wg.Done()
+			defer func() {
+				if r := recover(); r != nil {
+					emitFinding(emit, NewFinding(
+						"admin",
+						LogLevelError,
+						"CHECK_PANIC",
+						fmt.Sprintf("Check %s panicked and was stopped: %v", name, r),
+					))
+				}
+			}()
+			c.start()
+		}(check, checkName)
+	}
+
+	activeRunMu.Lock()
+	activeRunCancel = cancel
+	activeChecks = started
+	activeRunMu.Unlock()
+	defer func() {
+		activeRunMu.Lock()
+		activeRunCancel = nil
+		activeChecks = nil
+		activeRunMu.Unlock()
+	}()
+
+	wg.Wait()
+}
+
+// emitFinding delivers one finding to the session emitter or, in CLI mode,
+// to the global results channel.
+func emitFinding(emit func(ResultItem), item ResultItem) {
+	if emit != nil {
+		emit(item)
+		return
+	}
+	AllResults <- item
+}
+
+// ExecuteChecks runs all the defined checks in CLI mode.
 func ExecuteChecks(checksToDo []string) {
 	if len(checksToDo) == 0 {
 		AdminCheck.log(LogLevelWarning, "NO_CHECKS", "No checks defined")
 		return
 	}
-
-	var wg sync.WaitGroup
-	runningChecks = make([]NetiscopeCheck, 0)
-	for i := range checksToDo {
-		checkName := checksToDo[i]
-		check, found := initializeCheckByName(checkName)
-		if found {
-			check.configure()
-			wg.Add(1)
-			runningChecks = append(runningChecks, check)
-
-			go func(check NetiscopeCheck) {
-				defer wg.Done()
-				check.start()
-			}(check)
-		} else {
-			AdminCheck.log(LogLevelAdmin, "NO_SUCH_CHECK", fmt.Sprintf("No such check: %s", checksToDo[i]))
-		}
-	}
-	wg.Wait()
+	RunSession(context.Background(), checksToDo, nil)
 }
 
 func PrintResults() {
@@ -168,6 +310,14 @@ func Start(ver string) {
 	AdminCheck.log(LogLevelAdmin, "START", fmt.Sprintf("Started (version %s, %s)", version, runtime.Version()))
 }
 
+// SetVersion records the build version used in check protocol strings (for
+// example the port-filtering greeting). The GUI session path uses this instead
+// of Start, whose administrative START finding is delivered through the
+// CLI-only global result channel.
+func SetVersion(ver string) {
+	version = ver
+}
+
 func Finish(closeChannel bool) {
 	AdminCheck.log(LogLevelAdmin, "FINISH", "Finished")
 	if closeChannel {
@@ -177,7 +327,18 @@ func Finish(closeChannel bool) {
 
 func Stop() {
 	AdminCheck.log(LogLevelAdmin, "STOP", "Stopping checks")
-	for _, check := range runningChecks {
+
+	activeRunMu.Lock()
+	cancel := activeRunCancel
+	checksToStop := append([]NetiscopeCheck(nil), activeChecks...)
+	activeRunMu.Unlock()
+
+	// Canceling the run context unblocks context-aware network calls and
+	// makes every check's isStopping() report true even between loop points.
+	if cancel != nil {
+		cancel()
+	}
+	for _, check := range checksToStop {
 		check.stop()
 	}
 }

@@ -30,7 +30,7 @@ func queryNamesFromResolvers(
 		// collect the results of looking up all names with this resolver
 		var resolverResults MultipleResult
 		for _, name := range names {
-			if check.stopping {
+			if check.isStopping() {
 				return
 			}
 			resolverResults[queryNameFromResolver(check, name, resolver)]++
