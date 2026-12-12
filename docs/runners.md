@@ -83,22 +83,33 @@ All `SingleThreadedRunner` options are also available, plus:
 | `runner.WithPollErrorBackoff(b)`       | 1s fixed     | Backoff for poll errors                                           |
 | `runner.WithChannelBufferSize(n)`      | 100          | Buffer size for partition record channels                         |
 | `runner.WithResumeThreshold(f)`        | 0.5          | Fraction of the channel buffer a paused partition's queue must drain to before resuming |
-| `runner.WithWorkerShutdownTimeout(d)`  | 30s          | Max time a single worker spends draining on shutdown              |
-| `runner.WithDrainTimeout(d)`           | 60s          | Max time to wait for all workers to finish draining               |
+| `runner.WithWorkerShutdownTimeout(d)`  | 5s           | Max time a single worker spends draining on shutdown/revocation  |
+| `runner.WithDrainTimeout(d)`           | 5s           | Max time to wait for all workers to finish draining during shutdown |
+| `runner.WithReconcileInterval(d)`      | 50ms         | Max interval between backpressure reconciliation passes (level-triggered safety net behind the capacity signal) |
 
 ### Backpressure
 
-The `PartitionedRunner` uses channel-based backpressure:
+The `PartitionedRunner` uses channel-based backpressure with an explicit
+pause/drain/resume state machine:
 
 1. Each worker has a buffered channel of size `ChannelBufferSize`
 2. When a record can't be submitted (channel full), it's queued in a pending buffer
 3. The partition is **paused** at the Kafka consumer - no more records are fetched for it
-4. Pending records are retried on each poll cycle, and immediately whenever a backpressured worker signals that its queue has drained to the resume watermark - a dedicated drain-loop goroutine handles the signal, so catch-up doesn't wait on a blocked `Poll`
-5. The partition is **resumed** once its pending buffer is fully flushed **and** its worker queue depth has drained to `ResumeThreshold × ChannelBufferSize`
+4. Pending records are retried on each poll cycle, immediately whenever a backpressured worker signals that its queue has drained to the resume watermark (a dedicated drain-loop goroutine handles the signal, so catch-up doesn't wait on a blocked `Poll`), and at least every `ReconcileInterval` as a level-triggered backstop
+5. The partition is **resumed** atomically once its pending buffer is fully flushed **and** its worker queue depth has drained to `ResumeThreshold × ChannelBufferSize`; the pause state and the consumer pause are transitioned under the same lock, so the partition is never resumed while its queue is still above the watermark
 
 The resume watermark adds hysteresis: without it, a partition whose worker queue is still nearly full would resume as soon as pending records flush, refill instantly, and pause again. `WithResumeThreshold(1.0)` disables the hysteresis and resumes as soon as the pending buffer is flushed.
 
-This prevents unbounded memory growth under load.
+Partition revocation and shutdown dispose of buffered records explicitly: the
+pending backlog is handed to the partition worker in FIFO order and the worker
+is drained to completion within the shutdown timeouts, after which offsets are
+committed. Records that cannot be drained in time stay unmarked (and therefore
+uncommitted) so the upstream redelivers them; committed offsets are never
+skipped, so a partition reassigned to the same instance resumes without
+reprocessing committed records.
+
+This prevents unbounded memory growth under load and guarantees the
+backpressure state converges in every lifecycle phase.
 
 ## Comparison
 

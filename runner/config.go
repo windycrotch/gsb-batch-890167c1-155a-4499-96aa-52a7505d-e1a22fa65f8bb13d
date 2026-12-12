@@ -55,12 +55,21 @@ type PartitionedConfig struct {
 	// worker queue must drain to before the partition is resumed
 	ResumeThreshold float64
 	// WorkerShutdownTimeout is the maximum time a single worker will spend
-	// draining its records after context cancellation
+	// draining its records after a drain request (shutdown or revocation).
+	// Records not drained in time stay unmarked and are redelivered upstream.
 	WorkerShutdownTimeout time.Duration
 	// DrainTimeout is the maximum time shutdown() will wait for ALL workers
-	// to finish draining. Should be >= WorkerShutdownTimeout to avoid
-	// returning from Run() while workers are still draining
+	// to finish draining. It bounds the total shutdown drain phase to the
+	// service's 5s shutdown budget; workers still stuck afterwards are
+	// stopped and their unprocessed records are left for upstream
+	// redelivery. Should be >= WorkerShutdownTimeout.
 	DrainTimeout time.Duration
+	// ReconcileInterval is the maximum interval between backpressure
+	// reconciliation passes. Capacity signals wake reconciliation
+	// immediately; this ticker is a level-triggered backstop that guarantees
+	// a coalesced or lost wake-up can never leave a paused partition stuck.
+	// It must be well below the 1s resume contract.
+	ReconcileInterval time.Duration
 }
 
 func defaultPartitionedConfig() PartitionedConfig {
@@ -68,7 +77,8 @@ func defaultPartitionedConfig() PartitionedConfig {
 		BaseConfig:            defaultBaseConfig(),
 		ChannelBufferSize:     100,
 		ResumeThreshold:       0.5,
-		WorkerShutdownTimeout: 30 * time.Second,
-		DrainTimeout:          60 * time.Second,
+		WorkerShutdownTimeout: 5 * time.Second,
+		DrainTimeout:          5 * time.Second,
+		ReconcileInterval:     50 * time.Millisecond,
 	}
 }

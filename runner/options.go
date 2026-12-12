@@ -102,6 +102,21 @@ func WithDrainTimeout(d time.Duration) drainTimeoutOption {
 	return drainTimeoutOption(d)
 }
 
+type reconcileIntervalOption time.Duration
+
+func (o reconcileIntervalOption) applyPartitioned(c *PartitionedConfig) {
+	if o > 0 {
+		c.ReconcileInterval = time.Duration(o)
+	}
+}
+
+// WithReconcileInterval sets the maximum interval between backpressure
+// reconciliation passes (a level-triggered safety net behind the immediate
+// capacity signal). Defaults to 50ms.
+func WithReconcileInterval(d time.Duration) reconcileIntervalOption {
+	return reconcileIntervalOption(d)
+}
+
 type pollErrorBackoffOption struct {
 	b backoff.Backoff
 }

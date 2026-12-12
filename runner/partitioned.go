@@ -44,6 +44,11 @@ type PartitionedRunner struct {
 	// to resumeDepth, waking drainLoop without waiting for the next poll
 	capacityCh chan struct{}
 
+	// shutdownCh is closed once when shutdown begins, stopping the
+	// reconciliation loop even if its context is still alive.
+	shutdownCh   chan struct{}
+	shutdownOnce sync.Once
+
 	errCh chan error
 
 	runCtx context.Context
@@ -84,6 +89,7 @@ func NewPartitionedRunner(opts ...PartitionedOption) Factory {
 			pendingRecords: make(map[kafka.TopicPartition][]kafka.ConsumerRecord),
 			pausedTPs:      make(map[kafka.TopicPartition]struct{}),
 			capacityCh:     make(chan struct{}, 1),
+			shutdownCh:     make(chan struct{}),
 			errCh:          make(chan error, 1),
 			logger:         l,
 			telemetry:      telemetry,
@@ -128,11 +134,18 @@ func (r *PartitionedRunner) registerDepthGauge(
 // Run starts the partitioned runner and blocks until the context is cancelled
 // or a fatal error occurs.
 func (r *PartitionedRunner) Run(ctx context.Context) error {
+	// The worker/reconcile lifecycle is owned by Run and is torn down
+	// explicitly inside shutdown (ordered pending handoff followed by a
+	// drain). It is intentionally not derived from the caller context:
+	// caller cancellation only stops the poll loop; shutting workers down
+	// via context cancellation concurrently would race the handoff of
+	// records still held in pendingRecords.
+	runCtx, cancelRun := context.WithCancel(context.Background())
+	r.runCtx = runCtx
+	defer cancelRun()
+	// Registered after cancelRun so shutdown runs first on return; the
+	// deferred cancelRun then releases any worker contexts still alive.
 	defer r.shutdown()
-
-	var cancel context.CancelFunc
-	r.runCtx, cancel = context.WithCancel(ctx)
-	defer cancel()
 
 	if err := r.registerObservables(); err != nil {
 		return fmt.Errorf("failed to register telemetry observables: %w", err)
@@ -143,7 +156,7 @@ func (r *PartitionedRunner) Run(ctx context.Context) error {
 		return fmt.Errorf("failed to subscribe to topics: %w", err)
 	}
 
-	go r.drainLoop(r.runCtx)
+	go r.drainLoop(runCtx)
 
 	r.logger.Info("Partitioned runner started", "topics", topics)
 
@@ -208,28 +221,53 @@ func (r *PartitionedRunner) doPoll(ctx context.Context) error {
 
 		worker, ok := r.getWorker(tp)
 		if !ok {
+			// The partition was revoked and its worker detached; the record
+			// is not marked, so the upstream commits/redelivers it. Never
+			// process it against a stale task.
 			r.logger.Warn(
-				"No worker for partition, may have been rebalanced",
+				"No worker for partition, may have been rebalanced; leaving record for upstream redelivery",
 				"topic", tp.Topic,
 				"partition", tp.Partition,
+				"offset", record.Offset,
 			)
 			continue
 		}
 
-		// add to pending before dispatching to make sure ordering stays guaranteed
+		// A partition already in backpressure buffers every record in FIFO
+		// order until reconciliation resumes it.
 		r.pendingMu.Lock()
-		if _, hasPending := r.pausedTPs[tp]; hasPending {
+		_, paused := r.pausedTPs[tp]
+		r.pendingMu.Unlock()
+		if paused {
+			r.pendingMu.Lock()
 			r.pendingRecords[tp] = append(r.pendingRecords[tp], record)
 			r.pendingMu.Unlock()
 			continue
 		}
-		r.pendingMu.Unlock()
 
 		if worker.TrySubmit(ctx, record) {
 			continue
 		}
 
+		if worker.IsStopped() {
+			r.logger.Warn(
+				"Worker stopped while dispatching record; leaving it uncommitted for upstream redelivery",
+				"topic", tp.Topic,
+				"partition", tp.Partition,
+				"offset", record.Offset,
+			)
+			continue
+		}
+
+		// Queue full: enter the paused episode. Re-check the paused set
+		// under the lock because reconciliation/revocation may have changed
+		// the state while we were submitting.
 		r.pendingMu.Lock()
+		if _, paused := r.pausedTPs[tp]; paused {
+			r.pendingRecords[tp] = append(r.pendingRecords[tp], record)
+			r.pendingMu.Unlock()
+			continue
+		}
 		r.pendingRecords[tp] = append(r.pendingRecords[tp], record)
 		r.pausedTPs[tp] = struct{}{}
 		worker.setBackpressured(true)
@@ -238,8 +276,9 @@ func (r *PartitionedRunner) doPoll(ctx context.Context) error {
 
 		// re-check capacity in case the worker drained to the watermark before
 		// the backpressured flag was set (it won't signal again until its next
-		// dequeue)
+		// dequeue); the reconcile ticker is a further backstop.
 		worker.notifyCapacity()
+		r.kickReconcile()
 
 		r.recordBackpressureEvent(ctx, tp, streamsotel.BackpressureEventPaused)
 		r.logger.Warn(
@@ -250,6 +289,15 @@ func (r *PartitionedRunner) doPoll(ctx context.Context) error {
 	}
 
 	return nil
+}
+
+// kickReconcile wakes the drain loop immediately; the signal is coalesced into
+// the single buffered capacity slot and is safe to call from any goroutine.
+func (r *PartitionedRunner) kickReconcile() {
+	select {
+	case r.capacityCh <- struct{}{}:
+	default:
+	}
 }
 
 // dispatchPending flushes buffered records for pausedTPs partitions via TrySubmit.
@@ -267,7 +315,15 @@ func (r *PartitionedRunner) dispatchPending(ctx context.Context) {
 }
 
 // flushPending dispatches buffered records and resumes drained partitions,
-// returning the partitions it resumed
+// returning the partitions it resumed.
+//
+// The resume decision is a strict hysteresis invariant, evaluated while
+// holding pendingMu together with the paused-set transition: a partition is
+// resumed only when (a) its pending backlog has been fully handed to the
+// worker and (b) the worker queue depth is at or below the resume watermark.
+// Because every dispatch into a paused partition goes through this same lock
+// and the consumer stays paused until the transition, the depth cannot grow
+// between the watermark check and the resume.
 func (r *PartitionedRunner) flushPending(ctx context.Context) []kafka.TopicPartition {
 	r.pendingMu.Lock()
 	defer r.pendingMu.Unlock()
@@ -277,7 +333,15 @@ func (r *PartitionedRunner) flushPending(ctx context.Context) []kafka.TopicParti
 	for tp := range r.pausedTPs {
 		worker, ok := r.getWorker(tp)
 		if !ok {
-			// partition removed, drop pending records
+			// Defensive: revocation/shutdown own record disposal and clear
+			// these maps under the same lock. If a stale entry remains, do
+			// not leave the partition paused forever.
+			r.logger.Warn(
+				"Paused partition has no worker; clearing stale backpressure state",
+				"topic", tp.Topic,
+				"partition", tp.Partition,
+				"pending", len(r.pendingRecords[tp]),
+			)
 			delete(r.pendingRecords, tp)
 			delete(r.pausedTPs, tp)
 			continue
@@ -293,13 +357,14 @@ func (r *PartitionedRunner) flushPending(ctx context.Context) []kafka.TopicParti
 		}
 
 		if dispatched < len(records) {
+			// Queue still full: keep the remainder buffered and stay paused.
 			r.pendingRecords[tp] = records[dispatched:]
 			continue
 		}
 		delete(r.pendingRecords, tp)
 
-		// while paused the worker only consumes from its queue, so a depth at
-		// or below the watermark here cannot grow before the resume applies
+		// The worker only consumes from its queue while paused, so a depth at
+		// or below the watermark here cannot grow before the resume applies.
 		if !worker.atResumeWatermark() {
 			continue
 		}
@@ -313,15 +378,24 @@ func (r *PartitionedRunner) flushPending(ctx context.Context) []kafka.TopicParti
 	return resumed
 }
 
-// drainLoop dispatches pendingRecords records when a backpressured worker
-// signals capacity, decoupling from the poll loop to allow for delay free
-// catching up
+// drainLoop reconciles backpressure state whenever a backpressured worker
+// signals capacity (edge-triggered, coalesced), and additionally on a fixed
+// ticker (level-triggered safety net) so a lost or coalesced wake-up can
+// never leave a paused partition stuck after its queue reaches the
+// watermark.
 func (r *PartitionedRunner) drainLoop(ctx context.Context) {
+	ticker := time.NewTicker(r.config.ReconcileInterval)
+	defer ticker.Stop()
+
 	for {
 		select {
 		case <-ctx.Done():
 			return
+		case <-r.shutdownCh:
+			return
 		case <-r.capacityCh:
+			r.dispatchPending(ctx)
+		case <-ticker.C:
 			r.dispatchPending(ctx)
 		}
 	}
@@ -352,6 +426,15 @@ func (r *PartitionedRunner) OnAssigned(ctx context.Context, partitions []kafka.T
 			streamsotel.AttrRebalanceType.String(streamsotel.RebalanceTypeAssigned),
 		),
 	)
+
+	// A rebalance assignment arriving while Run is shutting down must not
+	// start a fresh worker that the shutdown drain will never see.
+	select {
+	case <-r.shutdownCh:
+		r.logger.Warn("Ignoring partition assignment during runner shutdown", "partitions", partitions)
+		return
+	default:
+	}
 
 	if err := r.taskManager.CreateTasks(partitions); err != nil {
 		r.logger.Error("Failed to create tasks for assigned partitions", "error", err)
@@ -407,53 +490,79 @@ func (r *PartitionedRunner) OnAssigned(ctx context.Context, partitions []kafka.T
 	}
 }
 
+// revokedWorker pairs a detached worker with the pending backlog that must
+// be handed to it before its drain.
+type revokedWorker struct {
+	tp      kafka.TopicPartition
+	worker  *partitionWorker
+	pending []kafka.ConsumerRecord
+}
+
 func (r *PartitionedRunner) OnRevoked(ctx context.Context, partitions []kafka.TopicPartition) {
 	r.logger.Info("Partitions revoked", "partitions", partitions)
 
+	r.telemetry.RebalanceCount.Add(
+		ctx, 1, metric.WithAttributes(
+			streamsotel.AttrRebalanceType.String(streamsotel.RebalanceTypeRevoked),
+		),
+	)
+
+	// 1) Detach backpressure bookkeeping and take ownership of the pending
+	//    backlog under the same lock reconciliation uses. The slices are
+	//    moved into the drain targets below — never deleted and abandoned.
 	r.pendingMu.Lock()
+	pendingByTP := make(map[kafka.TopicPartition][]kafka.ConsumerRecord, len(partitions))
 	for _, tp := range partitions {
+		if recs := r.pendingRecords[tp]; len(recs) > 0 {
+			pendingByTP[tp] = recs
+		}
 		delete(r.pendingRecords, tp)
 		delete(r.pausedTPs, tp)
 	}
 	r.pendingMu.Unlock()
 
+	// 2) Detach workers from the map immediately so poll/reconcile paths no
+	//    longer dispatch into the revoked generation. The worker instances
+	//    are drained privately below.
 	r.mu.Lock()
-	workersToStop := make([]*partitionWorker, 0, len(partitions))
+	targets := make([]revokedWorker, 0, len(partitions))
 	for _, tp := range partitions {
-		if worker, exists := r.workers[tp]; exists {
-			worker.Stop()
-			workersToStop = append(workersToStop, worker)
+		worker, exists := r.workers[tp]
+		if !exists {
+			continue
 		}
+		delete(r.workers, tp)
+		targets = append(targets, revokedWorker{tp: tp, worker: worker, pending: pendingByTP[tp]})
 	}
 	r.mu.Unlock()
 
+	// 3) Explicitly dispose every in-memory record: hand the FIFO backlog
+	//    into the worker queue and drain the worker to completion within the
+	//    per-worker timeout. On timeout the worker is hard-stopped and the
+	//    records left unmarked are redelivered by the upstream.
 	var wg sync.WaitGroup
-	for _, worker := range workersToStop {
+	for _, target := range targets {
 		wg.Add(1)
-		go func(w *partitionWorker) {
+		go func(tw revokedWorker) {
 			defer wg.Done()
-			if err := w.WaitForStop(r.config.WorkerShutdownTimeout); err != nil {
-				r.logger.Warn(
-					"Timeout waiting for worker to stop",
-					"partition", w.Partition(),
-					"error", err,
-				)
-			}
-		}(worker)
+			r.drainRevokedWorker(tw)
+		}(target)
 	}
 	wg.Wait()
 
+	// 4) Commit offsets of all successfully processed records so the next
+	//    assignment resumes after them and does not reprocess committed
+	//    records.
 	commitCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-
 	if err := r.consumer.Commit(commitCtx); err != nil {
 		r.logger.Error("Failed to commit offsets on revoke", "error", err)
 	}
+	cancel()
 
+	// 5) Close and delete the per-partition tasks.
 	if err := r.taskManager.CloseTasks(partitions); err != nil {
 		r.logger.Error("Failed to close tasks for revoked partitions", "error", err)
 	}
-
 	if err := r.taskManager.DeleteTasks(partitions); err != nil {
 		r.logger.Error("Failed to delete tasks for revoked partitions", "error", err)
 	}
@@ -463,72 +572,145 @@ func (r *PartitionedRunner) OnRevoked(ctx context.Context, partitions []kafka.To
 			streamsotel.AttrRunnerType.String(streamsotel.RunnerTypePartitioned),
 		),
 	)
-	r.telemetry.RebalanceCount.Add(
-		ctx, 1, metric.WithAttributes(
-			streamsotel.AttrRebalanceType.String(streamsotel.RebalanceTypeRevoked),
-		),
-	)
 
-	r.mu.Lock()
-	for _, tp := range partitions {
-		delete(r.workers, tp)
-	}
-	r.mu.Unlock()
-
-	r.logger.Debug("Completed handling partition revocation")
+	r.logger.Debug("Completed handling partition revocation", "partitions", partitions)
 }
 
-// shutdown gracefully stops all workers and commits final offsets
+// drainRevokedWorker hands the runner-level pending backlog to a revoked
+// worker in FIFO order and then requests a full queue drain.
+func (r *PartitionedRunner) drainRevokedWorker(tw revokedWorker) {
+	timeout := r.config.WorkerShutdownTimeout
+
+	if tw.worker.IsDone() {
+		r.logger.Warn(
+			"Revoked worker already exited; its buffered records stay uncommitted and will be redelivered",
+			"topic", tw.tp.Topic,
+			"partition", tw.tp.Partition,
+			"pending", len(tw.pending),
+		)
+		return
+	}
+
+	if len(tw.pending) > 0 {
+		enqCtx, cancel := context.WithTimeout(context.Background(), timeout)
+		defer cancel()
+		for _, rec := range tw.pending {
+			if err := tw.worker.Submit(enqCtx, rec); err != nil {
+				r.logger.Error(
+					"Failed to hand pending record to revoked worker; it stays uncommitted and will be redelivered",
+					"topic", tw.tp.Topic,
+					"partition", tw.tp.Partition,
+					"offset", rec.Offset,
+					"error", err,
+				)
+				break
+			}
+		}
+	}
+
+	if err := tw.worker.DrainAndWait(timeout); err != nil {
+		r.logger.Warn(
+			"Timed out draining revoked partition worker; unprocessed records remain eligible for upstream redelivery",
+			"topic", tw.tp.Topic,
+			"partition", tw.tp.Partition,
+			"pending", len(tw.pending),
+			"error", err,
+		)
+		tw.worker.Stop()
+		return
+	}
+
+	r.logger.Info(
+		"Revoked partition worker drained; buffered records disposed",
+		"topic", tw.tp.Topic,
+		"partition", tw.tp.Partition,
+		"pending", len(tw.pending),
+		"queue_depth", tw.worker.QueueDepth(),
+	)
+}
+
+// shutdown gracefully stops all workers and commits final offsets. It is
+// idempotent and runs once from Run's deferred call.
 func (r *PartitionedRunner) shutdown() {
+	r.shutdownOnce.Do(r.shutdownRun)
+}
+
+// shutdownWorkerTarget pairs a worker with the pending backlog owned by its
+// partition at shutdown time.
+type shutdownWorkerTarget struct {
+	tp     kafka.TopicPartition
+	worker *partitionWorker
+}
+
+func (r *PartitionedRunner) shutdownRun() {
 	r.logger.Info("Shutting down partitioned runner")
 
+	// Stop the reconciliation loop first so it cannot mutate backpressure
+	// state while the ordered drain below is in progress.
+	close(r.shutdownCh)
+
+	// Take ownership of the pending backlog under pendingMu; the lock also
+	// serializes against any in-flight flushPending. Pending records are NOT
+	// discarded: they are handed to their workers for draining below.
 	r.pendingMu.Lock()
+	pendingByTP := make(map[kafka.TopicPartition][]kafka.ConsumerRecord, len(r.pendingRecords))
+	for tp, recs := range r.pendingRecords {
+		pendingByTP[tp] = recs
+	}
 	r.pendingRecords = make(map[kafka.TopicPartition][]kafka.ConsumerRecord)
 	r.pausedTPs = make(map[kafka.TopicPartition]struct{})
 	r.pendingMu.Unlock()
 
 	r.mu.RLock()
-	allWorkers := make([]*partitionWorker, 0, len(r.workers))
-	for _, worker := range r.workers {
-		allWorkers = append(allWorkers, worker)
+	targets := make([]shutdownWorkerTarget, 0, len(r.workers))
+	for tp, worker := range r.workers {
+		targets = append(targets, shutdownWorkerTarget{tp: tp, worker: worker})
 	}
 	r.mu.RUnlock()
 
-	// wait for workers to drain and exit
+	// Drain every worker concurrently, handing over its partition's pending
+	// backlog first. The phase is bounded by DrainTimeout so Run returns
+	// within the shutdown budget; workers still stuck after the deadline are
+	// hard-stopped and their unmarked records are redelivered upstream.
+	var wg sync.WaitGroup
+	for _, target := range targets {
+		wg.Add(1)
+		go func(t shutdownWorkerTarget) {
+			defer wg.Done()
+			r.drainShutdownWorker(t.tp, t.worker, pendingByTP[t.tp])
+		}(target)
+	}
+
 	done := make(chan struct{})
 	go func() {
-		var wg sync.WaitGroup
-		for _, worker := range allWorkers {
-			wg.Add(1)
-			go func(w *partitionWorker) {
-				defer wg.Done()
-				_ = w.WaitForStop(r.config.WorkerShutdownTimeout)
-			}(worker)
-		}
 		wg.Wait()
 		close(done)
 	}()
 
 	select {
 	case <-done:
-		r.logger.Debug("All workers stopped")
+		r.logger.Debug("All workers drained during shutdown")
 	case <-time.After(r.config.DrainTimeout):
-		r.logger.Warn("Timeout waiting for workers to stop during shutdown")
+		r.logger.Warn(
+			"Timeout waiting for workers to drain during shutdown; unprocessed records remain eligible for upstream redelivery",
+			"drain_timeout", r.config.DrainTimeout,
+		)
+		for _, target := range targets {
+			target.worker.Stop()
+		}
 	}
 
 	commitCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-
 	if err := r.consumer.Commit(commitCtx); err != nil {
 		r.logger.Error("Failed to commit offsets during shutdown", "error", err)
 	}
+	cancel()
 
 	flushCtx, flushCancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer flushCancel()
-
 	if err := r.producer.Flush(flushCtx); err != nil {
 		r.logger.Error("Failed to flush producer during shutdown", "error", err)
 	}
+	flushCancel()
 
 	if err := r.taskManager.Close(); err != nil {
 		r.logger.Error("Failed to close task manager", "error", err)
@@ -541,6 +723,60 @@ func (r *PartitionedRunner) shutdown() {
 	}
 
 	r.logger.Info("Partitioned runner shutdown complete")
+}
+
+// drainShutdownWorker hands the partition's pending backlog to the worker in
+// FIFO order and then requests a full queue drain within WorkerShutdownTimeout.
+func (r *PartitionedRunner) drainShutdownWorker(
+	tp kafka.TopicPartition, worker *partitionWorker, pending []kafka.ConsumerRecord,
+) {
+	timeout := r.config.WorkerShutdownTimeout
+
+	if worker.IsDone() {
+		r.logger.Warn(
+			"Shutdown worker already exited; its buffered records stay uncommitted and will be redelivered",
+			"topic", tp.Topic,
+			"partition", tp.Partition,
+			"pending", len(pending),
+		)
+		return
+	}
+
+	if len(pending) > 0 {
+		enqCtx, cancel := context.WithTimeout(context.Background(), timeout)
+		defer cancel()
+		for _, rec := range pending {
+			if err := worker.Submit(enqCtx, rec); err != nil {
+				r.logger.Error(
+					"Failed to hand pending record to shutting-down worker; it stays uncommitted and will be redelivered",
+					"topic", tp.Topic,
+					"partition", tp.Partition,
+					"offset", rec.Offset,
+					"error", err,
+				)
+				break
+			}
+		}
+	}
+
+	if err := worker.DrainAndWait(timeout); err != nil {
+		r.logger.Warn(
+			"Timed out draining worker during shutdown; unprocessed records remain eligible for upstream redelivery",
+			"topic", tp.Topic,
+			"partition", tp.Partition,
+			"pending", len(pending),
+			"error", err,
+		)
+		worker.Stop()
+		return
+	}
+
+	r.logger.Debug(
+		"Worker drained during shutdown",
+		"topic", tp.Topic,
+		"partition", tp.Partition,
+		"pending", len(pending),
+	)
 }
 
 // WorkerCount returns the number of active partition workers

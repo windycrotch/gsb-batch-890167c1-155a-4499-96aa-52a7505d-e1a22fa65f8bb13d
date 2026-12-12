@@ -30,9 +30,14 @@ type partitionWorker struct {
 	logger       logger.Logger
 	telemetry    *streamsotel.Telemetry
 
-	recordCh     chan recordWithContext
-	doneCh       chan struct{}
-	stopCh       chan struct{}
+	recordCh chan recordWithContext
+	doneCh   chan struct{}
+	stopCh   chan struct{}
+	// drainCh is closed once to request a graceful drain: the run loop keeps
+	// consuming recordCh until it is empty (bounded by drainTimeout) and
+	// then exits. Unlike stopCh it never skips queued records.
+	drainCh      chan struct{}
+	drainOnce    sync.Once
 	errCh        chan error
 	drainTimeout time.Duration
 
@@ -77,6 +82,7 @@ func newPartitionWorker(
 		recordCh:     make(chan recordWithContext, bufferSize),
 		doneCh:       make(chan struct{}),
 		stopCh:       make(chan struct{}),
+		drainCh:      make(chan struct{}),
 		errCh:        errCh,
 		drainTimeout: drainTimeout,
 		resumeDepth:  resumeDepth,
@@ -99,13 +105,16 @@ func (w *partitionWorker) run(ctx context.Context) {
 		select {
 		case <-ctx.Done():
 			w.logger.Debug("Context cancelled, draining remaining records")
-			drainCtx, cancel := context.WithTimeout(context.Background(), w.drainTimeout)
-			w.drain(drainCtx)
-			cancel()
+			w.drainWithTimeout(w.drainTimeout)
 			return
 
 		case <-w.stopCh:
 			w.logger.Debug("Stop signal received, returning without drain")
+			return
+
+		case <-w.drainCh:
+			w.logger.Debug("Drain requested, processing queued records before exit")
+			w.drainWithTimeout(w.drainTimeout)
 			return
 
 		case r, ok := <-w.recordCh:
@@ -117,7 +126,14 @@ func (w *partitionWorker) run(ctx context.Context) {
 			// signal before processing so runner can refill during processing
 			w.notifyCapacity()
 
-			if err := w.processRecord(r.ctx, r.record); err != nil {
+			// Process under the worker's lifetime context rather than the
+			// submit/poll context: the poll context is cancelled as soon as
+			// Run's caller context ends, which must not kill the worker while
+			// the runner's ordered shutdown/revoke drain is still handing
+			// over and draining records. The trace span from the poll context
+			// is preserved so spans keep their parentage.
+			procCtx := withRecordSpan(ctx, r.ctx)
+			if err := w.processRecord(procCtx, r.record); err != nil {
 				w.logger.Error("Error processing record", "error", err, "offset", r.record.Offset)
 				emitError(w.errCh, w.logger, fmt.Errorf("worker %v: fatal processing error: %w", w.partition, err))
 				return
@@ -126,19 +142,46 @@ func (w *partitionWorker) run(ctx context.Context) {
 	}
 }
 
-// drain processes any remaining records in the channel before stopping
+// withRecordSpan returns a context derived from parent (the worker/drain
+// lifetime context) that carries the trace span found in the record's
+// submit context, so processing cancellation follows the worker lifecycle
+// while observability parentage is preserved.
+func withRecordSpan(parent, recordCtx context.Context) context.Context {
+	if span := trace.SpanFromContext(recordCtx); span != nil {
+		return trace.ContextWithSpan(parent, span)
+	}
+	return parent
+}
+
+// drainWithTimeout processes every record currently queued in recordCh,
+// bounded by timeout. It is used by both context-cancellation (shutdown) and
+// explicit drain requests (partition revocation).
+func (w *partitionWorker) drainWithTimeout(timeout time.Duration) {
+	drainCtx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	w.drain(drainCtx)
+}
+
+// drain processes remaining records in the channel before stopping. It returns
+// as soon as the channel is empty or the drain context expires; records left
+// unprocessed when the deadline hits are expected to remain uncommitted and
+// be redelivered by the upstream.
 func (w *partitionWorker) drain(ctx context.Context) {
 	for {
 		select {
 		case <-ctx.Done():
-			w.logger.Warn("Drain context cancelled, stopping drain")
+			w.logger.Warn("Drain context cancelled, stopping drain; unprocessed records remain eligible for upstream redelivery",
+				"partition", w.partition, "queue_depth", w.QueueDepth())
+			return
+		case <-w.stopCh:
+			w.logger.Debug("Stop signal received during drain, aborting drain")
 			return
 		case r, ok := <-w.recordCh:
 			if !ok {
 				return
 			}
 
-			recordCtx := trace.ContextWithSpan(ctx, trace.SpanFromContext(r.ctx))
+			recordCtx := withRecordSpan(ctx, r.ctx)
 			if err := w.processRecord(recordCtx, r.record); err != nil {
 				w.logger.Error(
 					"Error processing record during drain, exiting...", "error", err, "offset", r.record.Offset,
@@ -227,11 +270,38 @@ func (w *partitionWorker) StopAndWait(timeout time.Duration) error {
 	return w.WaitForStop(timeout)
 }
 
+// RequestDrain asks the worker to finish processing every queued record and
+// then exit. It is the graceful counterpart of Stop: records are not skipped.
+// It is safe to call multiple times and concurrently with Stop.
+func (w *partitionWorker) RequestDrain() {
+	w.drainOnce.Do(func() {
+		close(w.drainCh)
+	})
+}
+
+// DrainAndWait requests a graceful drain and waits for the worker to exit.
+// On timeout the worker is left running; callers may fall back to Stop.
+func (w *partitionWorker) DrainAndWait(timeout time.Duration) error {
+	w.RequestDrain()
+	return w.WaitForStop(timeout)
+}
+
 // IsStopped returns whether the worker has been stopped
 func (w *partitionWorker) IsStopped() bool {
 	w.mu.RLock()
 	defer w.mu.RUnlock()
 	return w.stopped
+}
+
+// IsDone reports whether the worker run loop has exited (normally, via drain,
+// stop, or a fatal processing error).
+func (w *partitionWorker) IsDone() bool {
+	select {
+	case <-w.doneCh:
+		return true
+	default:
+		return false
+	}
 }
 
 // Partition returns the partition this worker is responsible for
