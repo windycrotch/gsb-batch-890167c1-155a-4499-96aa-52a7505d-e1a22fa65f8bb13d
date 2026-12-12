@@ -25,8 +25,12 @@ type Server struct {
 	GitHub   Minter
 	Audit    Recorder
 	Identity func(context.Context, string) (Caller, error)
-	busy     chan struct{}
+	gate     *approvalGate
+	// Deadline bounds the confirmation and credential work once a request has
+	// reached the front of the queue.
 	Deadline time.Duration
+	// QueueTimeout bounds waiting behind earlier confirmations.
+	QueueTimeout time.Duration
 }
 
 type callerKey struct{}
@@ -40,8 +44,25 @@ func connectionIdentity(ctx context.Context, _ string) (Caller, error) {
 }
 
 func NewServer(approval Approval, g Minter, a Recorder) *Server {
-	return &Server{Approval: approval, GitHub: g, Audit: a, Identity: connectionIdentity, busy: make(chan struct{}, 1), Deadline: ServerDeadline}
+	return &Server{
+		Approval:     approval,
+		GitHub:       g,
+		Audit:        a,
+		Identity:     connectionIdentity,
+		gate:         newApprovalGate(),
+		Deadline:     ServerDeadline,
+		QueueTimeout: QueueTimeout,
+	}
 }
+
+// Gate exposes the single human-confirmation gate so pairing enrollment shares
+// the same one-at-a-time slot as grant and doctor requests.
+func (s *Server) Gate() *approvalGate { return s.gate }
+
+// Shutdown stops accepting queued confirmations and gives every request that is
+// queued or waiting on a human confirmation an explainable terminal state.
+func (s *Server) Shutdown() { s.gate.Shutdown() }
+
 func apiError(w http.ResponseWriter, status int, code string) {
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
@@ -72,9 +93,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		apiError(w, 405, "method_not_allowed")
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), s.Deadline)
-	defer cancel()
-	caller, err := s.Identity(ctx, r.RemoteAddr)
+	caller, err := s.Identity(r.Context(), r.RemoteAddr)
 	if err != nil {
 		apiError(w, 403, "identity_unavailable")
 		return
@@ -109,35 +128,33 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		apiError(w, 503, "audit_unavailable")
 		return
 	}
-	select {
-	case s.busy <- struct{}{}:
-		defer func() { <-s.busy }()
-	default:
-		event.Outcome = "busy"
-		_ = s.Audit.Record(event)
-		apiError(w, 409, "approver_busy")
+	// Queue in arrival order behind any in-progress confirmation. No terminal
+	// audit record is written while waiting; a disconnect or shutdown simply
+	// removes the request from the queue.
+	queueCtx, queueCancel, err := s.gate.Acquire(r.Context(), s.QueueTimeout)
+	if err != nil {
+		s.recordTerminal(&event, terminalError(err))
+		apiError(w, terminalStatus(err), terminalError(err))
 		return
 	}
+	defer s.gate.Release()
+	defer queueCancel()
+	// The confirmation and credential work get a fresh deadline that starts when
+	// the request reaches the front of the queue, not when it was enqueued.
+	ctx, cancel := context.WithTimeout(queueCtx, s.Deadline)
+	defer cancel()
 	fail := func(code string, status int) {
-		if ctx.Err() != nil {
-			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-				code = "approval_timeout"
-				status = 504
+		switch {
+		case errors.Is(ctx.Err(), context.DeadlineExceeded):
+			code, status = "approval_timeout", 504
+		case ctx.Err() != nil:
+			if errors.Is(context.Cause(ctx), ErrApproverStopping) {
+				code, status = "approver_stopping", 503
 			} else {
-				code = "request_cancelled"
-				status = 499
+				code, status = "request_cancelled", 499
 			}
 		}
-		if event.Decision == "" {
-			switch code {
-			case "approval_denied":
-				event.Decision = "denied"
-			case "approval_cancelled", "approval_timeout", "request_cancelled":
-				event.Decision = "cancelled"
-			}
-		}
-		event.Outcome = code
-		_ = s.Audit.Record(event)
+		s.recordTerminal(&event, code)
 		apiError(w, status, code)
 	}
 	prompt := requested.Prompt(caller)
@@ -220,5 +237,32 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if s.Audit.Record(event) != nil {
 		log.Printf("audit_delivery_write_failed request_id=%s", event.RequestID)
+	}
+}
+
+// recordTerminal writes the single terminal audit record for a request,
+// deriving the approval decision from the outcome so the log never shows a
+// request as both pending and decided.
+func (s *Server) recordTerminal(event *Event, code string) {
+	if event.Decision == "" {
+		switch code {
+		case "approval_denied":
+			event.Decision = "denied"
+		case "approval_cancelled", "approval_timeout", "request_cancelled", "approver_stopping":
+			event.Decision = "cancelled"
+		}
+	}
+	event.Outcome = code
+	_ = s.Audit.Record(*event)
+}
+
+func terminalStatus(err error) int {
+	switch {
+	case errors.Is(err, ErrApproverStopping):
+		return 503
+	case errors.Is(err, context.DeadlineExceeded):
+		return 504
+	default:
+		return 499
 	}
 }

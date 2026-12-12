@@ -24,12 +24,12 @@ func TestPairFeatures(t *testing.T) {
 	suite := godog.TestSuite{Options: &godog.Options{Format: "pretty", Paths: []string{"features/pair.feature"}, Strict: true, TestingT: t}, ScenarioInitializer: func(s *godog.ScenarioContext) {
 		var endpoint, code, output, prompt string
 		var server *http.Server
-		var denied bool
+		var denied, denyOnce bool
 		s.Before(func(ctx context.Context, _ *godog.Scenario) (context.Context, error) {
 			t.Setenv("HOME", t.TempDir())
 			t.Setenv("PASSLET_ENDPOINT", "")
 			endpoint, code, output, prompt = "", "", "", ""
-			denied = false
+			denied, denyOnce = false, false
 			server = nil
 			return ctx, nil
 		})
@@ -95,6 +95,10 @@ func TestPairFeatures(t *testing.T) {
 				if denied {
 					return errors.New("denied")
 				}
+				if denyOnce {
+					denyOnce = false
+					return errors.New("denied")
+				}
 				return nil
 			})
 			if err != nil {
@@ -110,6 +114,7 @@ func TestPairFeatures(t *testing.T) {
 			return nil
 		})
 		s.Step(`^pairing approval is denied$`, func() { denied = true })
+		s.Step(`^pairing approval is denied once and then approved$`, func() { denyOnce = true })
 		s.Step(`^the code has already been used$`, func() error { return passlet.PairAgent(context.Background(), endpoint, code, "alice@vm") })
 		s.Step("^I run `passlet pair ([^`]+)`$", func(arguments string) {
 			var err error

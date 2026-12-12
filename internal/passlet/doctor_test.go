@@ -98,11 +98,14 @@ func TestDoctorUsesApprovalGateAndAuditWithoutMinting(t *testing.T) {
 	if w := request(validBody); w.Code != 400 {
 		t.Fatal("doctor accepted grant scope")
 	}
-	server.busy <- struct{}{}
-	if w := request("{}"); w.Code != 409 {
-		t.Fatal("doctor bypassed approval gate")
+	server.QueueTimeout = 50 * time.Millisecond
+	// Occupy the single confirmation slot: a queued doctor request must wait
+	// and then end with the queue timeout rather than bypassing the gate.
+	release := occupyGate(t, server.gate)
+	if w := request("{}"); w.Code != 504 {
+		t.Fatalf("doctor bypassed approval gate: %d", w.Code)
 	}
-	<-server.busy
+	release()
 	w := request("{}")
 	if w.Code != 200 || !strings.Contains(w.Body.String(), `"login":"alice"`) || strings.Contains(w.Body.String(), "secret") {
 		t.Fatalf("unexpected response: %d %s", w.Code, w.Body.String())

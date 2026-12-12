@@ -75,6 +75,18 @@ Feature: Pair an Agent with an Approver
       """
     And no connection is saved
 
+  Scenario: A declined pairing keeps the code usable
+    Given an Approver with a fresh pairing code
+    And pairing approval is denied once and then approved
+    When I run `passlet pair --endpoint {endpoint} --code {code}`
+    Then the terminal shows:
+      """
+      Approve pairing on your Mac with Touch ID.
+      error: pairing failed or was denied; create a new code with `passlet approver pair`
+      """
+    When I run `passlet pair --endpoint {endpoint} --code {code}`
+    Then the Agent can make authenticated requests
+
   Scenario: A pairing code can only be used once
     Given an Approver with a fresh pairing code
     And the code has already been used

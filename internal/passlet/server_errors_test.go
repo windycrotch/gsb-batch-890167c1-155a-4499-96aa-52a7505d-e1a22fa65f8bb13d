@@ -57,7 +57,12 @@ func TestServerProviderFailuresAndLateCancellation(t *testing.T) {
 			defer cancel()
 			session := &testSession{}
 			audit := &memoryAudit{}
-			s := testServer(&testApprover{session: session}, &testMinter{}, audit)
+			approval := &testApprover{session: session}
+			if stage == "before refresh" {
+				// Mirror the native helper, which fails once its context is gone.
+				approval.err = context.Canceled
+			}
+			s := testServer(approval, &testMinter{}, audit)
 			mints := 0
 			s.GitHub = minterFuncs{
 				refresh: func(_ context.Context, c Credentials) (Credentials, error) {
@@ -81,16 +86,22 @@ func TestServerProviderFailuresAndLateCancellation(t *testing.T) {
 			w := httptest.NewRecorder()
 			s.ServeHTTP(w, httptest.NewRequest("POST", "/v1/grants", strings.NewReader(validBody)).WithContext(ctx))
 			want := 502
-			if stage == "before refresh" || stage == "after mint" {
+			expectClosed := true
+			if stage == "before refresh" {
+				// Canceled before reaching the front of the queue: the request is
+				// removed without ever opening a credential session.
+				want = 499
+				expectClosed = false
+			} else if stage == "after mint" {
 				want = 499
 			}
-			if w.Code != want || !session.closed || strings.Contains(w.Body.String(), "must-not-deliver") {
+			if w.Code != want || session.closed != expectClosed || strings.Contains(w.Body.String(), "must-not-deliver") {
 				t.Fatalf("response=%d closed=%t body=%s", w.Code, session.closed, w.Body.String())
 			}
 			if (stage == "refresh" || stage == "before refresh") && mints != 0 {
 				t.Fatal("minted despite failed precondition")
 			}
-			if len(s.busy) != 0 {
+			if !gateIdle(s.gate) {
 				t.Fatal("approval slot not released")
 			}
 		})

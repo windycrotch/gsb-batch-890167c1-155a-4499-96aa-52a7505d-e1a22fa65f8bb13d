@@ -253,8 +253,12 @@ func TestEnrollmentProtocolBoundaries(t *testing.T) {
 				r.TLS.PeerCertificates = nil
 			}
 			if mode == "busy" {
-				p.enrollmentBusy <- struct{}{}
-				defer func() { <-p.enrollmentBusy }()
+				// Occupy the shared confirmation slot; the request must queue and
+				// end at the queue timeout instead of entering a prompt.
+				release := occupyGate(t, p.gate)
+				defer release()
+				queueTimeoutOverride = time.Millisecond
+				defer func() { queueTimeoutOverride = 0 }()
 			}
 			if mode == "cancelled" {
 				ctx, cancel := context.WithCancel(r.Context())
@@ -345,6 +349,78 @@ func TestPairedTLSRejectsUnreadablePrivateKey(t *testing.T) {
 	os.WriteFile(filepath.Join(StateDir(), "agent.pem"), []byte("invalid"), 0600)
 	if _, err := configuredAgentTLS(); err == nil {
 		t.Fatal("invalid key accepted")
+	}
+}
+
+func TestInvitationSurvivesDenialAndDisconnect(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	var prompts atomic.Int32
+	endpoint := enrollmentServer(t, func(context.Context, string) error {
+		if prompts.Add(1) == 1 {
+			return errors.New("denied")
+		}
+		return nil
+	})
+	code, err := CreateInvitation()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := PairAgent(context.Background(), endpoint, code, "alice@vm"); err == nil {
+		t.Fatal("denied pairing accepted")
+	}
+	// The code must still be valid after the denial: a second, approved attempt
+	// with the same code pairs successfully.
+	if err := PairAgent(context.Background(), endpoint, code, "alice@vm"); err != nil {
+		t.Fatalf("code consumed by a denied pairing: %v", err)
+	}
+	if prompts.Load() != 2 {
+		t.Fatal("reused code did not prompt again", prompts.Load())
+	}
+	agents, err := PairingAgents()
+	if err != nil || len(agents) != 1 {
+		t.Fatal(agents, err)
+	}
+	// After a successful pairing the code is spent: replaying it fails without
+	// prompting.
+	before := prompts.Load()
+	if err := PairAgent(context.Background(), endpoint, code, "alice@vm"); err == nil {
+		t.Fatal("replayed code accepted after success")
+	}
+	if prompts.Load() != before {
+		t.Fatal("spent code prompted again")
+	}
+}
+
+func TestInvitationSurvivesClientDisconnect(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	entered := make(chan struct{}, 1)
+	var confirmCount atomic.Int32
+	endpoint := enrollmentServer(t, func(ctx context.Context, _ string) error {
+		if confirmCount.Add(1) == 1 {
+			entered <- struct{}{}
+			<-ctx.Done()
+			return ctx.Err()
+		}
+		return nil
+	})
+	code, err := CreateInvitation()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- PairAgent(ctx, endpoint, code, "alice@vm") }()
+	<-entered
+	cancel()
+	if err := <-done; err == nil {
+		t.Fatal("disconnected pairing accepted")
+	}
+	// A fresh client can still consume the same still-valid invitation.
+	if err := PairAgent(context.Background(), endpoint, code, "alice@vm"); err != nil {
+		t.Fatalf("code consumed by a disconnected pairing: %v", err)
+	}
+	if confirmCount.Load() != 2 {
+		t.Fatal("reused code did not reach a second confirmation")
 	}
 }
 

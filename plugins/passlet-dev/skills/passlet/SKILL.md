@@ -46,7 +46,7 @@ Passlet supplies `GH_TOKEN`, `GITHUB_TOKEN`, and Git authentication to the child
 
 Handle recoverable failures without narrating them or asking the user to retry. Limit automatic recovery to one retry per failed operation, then continue independent work and report only what remains blocked.
 
-- Connection failure, `approver_busy`, or approval timeout: wait briefly or do independent work, then retry once with the same scope. An explicit denial or cancellation ends the attempt, do not prompt again.
+- Connection failure, `approver_stopping`, or approval timeout: wait briefly or do independent work, then retry once with the same scope. Requests already queue on the Approver, so an immediate retry is not needed while a request is pending. An explicit denial or cancellation ends the attempt, do not prompt again.
 - Expired or rejected credentials: retry the ordinary scoped `exec` once when safe. Passlet ignores expired grants and removes cached tokens that GitHub rejects after a command failure, so the retry can obtain and cache fresh approval. Do not explain token expiry or revocation unless asked.
 - Missing permissions: use the failed operation and GitHub's response to identify the specific permission needed for the authorized task, then retry with that permission through Passlet. Do not treat every 403 or 404 as a permission problem or try progressively broader scopes.
 - Before retrying a write, establish that it did not succeed or that repeating it is safe. If its outcome is uncertain, inspect the result before proceeding. Do not replay an entire script after a partial failure.

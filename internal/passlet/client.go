@@ -150,7 +150,7 @@ func requestGrant(ctx context.Context, endpoint string, r Request, client *http.
 				return Grant{}, errors.New("github_access_denied_check_App_permissions_installation_approval_and_org_policy")
 			case "github_http_401":
 				return Grant{}, errors.New("reauthorization_required")
-			case "approval_denied", "approval_cancelled", "approval_timeout", "approver_busy", "identity_unavailable", "invalid_request", "credentials_missing", "repository_not_installed", "audit_unavailable", "reauthorization_required":
+			case "approval_denied", "approval_cancelled", "approval_timeout", "approver_stopping", "identity_unavailable", "invalid_request", "credentials_missing", "repository_not_installed", "audit_unavailable", "reauthorization_required":
 				return Grant{}, errors.New(problem.Error)
 			}
 		}

@@ -228,7 +228,9 @@ in pkgs.testers.runNixOSTest {
         alice.succeed("echo deny > /home/alice/.local/share/passlet/mode")
         pair(hetzner, "alice", endpoint, code, success=False)
         alice.succeed("rm /home/alice/.local/share/passlet/mode")
-        pair(hetzner, "alice", endpoint, code, success=False)
+        # A denied pairing does not consume the code: the same code pairs
+        # successfully once the Approver approves, and raises one more prompt.
+        pair(hetzner, "alice", endpoint, code, success=True)
         assert hetzner.succeed("sha256sum /home/alice/.local/share/passlet/connection.json") == saved
         doctor(hetzner, "alice")
 
@@ -280,14 +282,22 @@ in pkgs.testers.runNixOSTest {
         hetzner.fail(execute("alice", "read", "git -C /home/alice/checkout push origin HEAD:forbidden"))
         hetzner.fail(request("alice", "not-installed", "invalid"))
 
-    with subtest("Denial, busy handling, and deadline cancellation"):
+    with subtest("Denial, queued requests, disconnect removal, and deadline cancellation"):
         alice.succeed("echo deny > /home/alice/.local/share/passlet/mode")
         hetzner.fail(request("alice", "test-a", "denied"))
         alice.succeed("echo wait > /home/alice/.local/share/passlet/mode")
         hetzner.succeed(request("alice", "test-a", "waiting") + " > /tmp/waiting.log 2>&1 &")
         alice.wait_until_succeeds("sqlite3 /home/alice/.local/share/passlet/audit.sqlite 'select outcome from events order by id desc limit 1' | grep '^requested$'")
-        hetzner.fail(request("alice", "test-a", "busy") + " 2>/tmp/busy.log")
-        hetzner.succeed("grep approver_busy /tmp/busy.log")
+        # A second request queues behind the first instead of being rejected.
+        hetzner.succeed(request("alice", "test-a", "queued") + " > /tmp/queued.log 2>&1 & echo $! > /tmp/queued.pid")
+        alice.wait_until_succeeds("test $(sqlite3 /home/alice/.local/share/passlet/audit.sqlite \"select count(*) from events where outcome='requested'\") -ge 2")
+        # The queued request has no terminal record while it is still waiting.
+        hetzner.succeed("test ! -e /home/alice/.local/share/passlet/queued.json")
+        # Disconnecting the queued client removes it from the queue and writes a
+        # single cancellation terminal record; it stops occupying the slot.
+        hetzner.succeed("kill $(cat /tmp/queued.pid)")
+        alice.wait_until_succeeds("sqlite3 /home/alice/.local/share/passlet/audit.sqlite 'select outcome from events order by id desc limit 1' | grep '^request_cancelled$'")
+        # The first, still-waiting request is unaffected and reaches its deadline.
         hetzner.wait_until_succeeds("grep approval_timeout /tmp/waiting.log")
 
     with subtest("SSH disconnect cancels approval; existing grant survives"):

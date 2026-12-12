@@ -87,8 +87,8 @@ func doctorFailureMessage(err error) string {
 		return "The Approver could not write to its audit log."
 	case "identity_unavailable":
 		return "The Approver could not identify the caller."
-	case "approver_busy":
-		return "The Approver is handling another approval request. Try again when it finishes."
+	case "approver_stopping":
+		return "The Approver is stopping. Retry once it is running again."
 	case "approver_unavailable_or_connection_lost":
 		return "The connection to the Approver was lost during the diagnostic check."
 	case "doctor_requires_updated_approver":

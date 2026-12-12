@@ -101,7 +101,7 @@ func TestDoctorFailureMessages(t *testing.T) {
 		{[]string{"keychain_unavailable"}, "The macOS Keychain could not be accessed."},
 		{[]string{"audit_unavailable"}, "The Approver could not write to its audit log."},
 		{[]string{"identity_unavailable"}, "The Approver could not identify the caller."},
-		{[]string{"approver_busy"}, "The Approver is handling another approval request. Try again when it finishes."},
+		{[]string{"approver_stopping"}, "The Approver is stopping. Retry once it is running again."},
 		{[]string{"approver_unavailable_or_connection_lost"}, "The connection to the Approver was lost during the diagnostic check."},
 		{[]string{"doctor_requires_updated_approver"}, "Update Passlet on your Approver Mac to use diagnostics."},
 		{[]string{"invalid_doctor_response"}, "The Approver returned an invalid diagnostic response."},

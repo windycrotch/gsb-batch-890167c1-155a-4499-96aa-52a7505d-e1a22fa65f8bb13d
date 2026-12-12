@@ -79,10 +79,13 @@ func keyID(key ed25519.PublicKey) string {
 }
 
 type Pairing struct {
-	certificate    tls.Certificate
-	agents         map[string]string
-	confirm        func(context.Context, string) error
-	enrollmentBusy chan struct{}
+	certificate tls.Certificate
+	agents      map[string]string
+	confirm     func(context.Context, string) error
+	// gate serializes human confirmations across grants, doctor checks and
+	// pairing enrollment. A nil gate means pairing runs without queuing, which
+	// only happens in unit tests that exercise enrollment in isolation.
+	gate *approvalGate
 }
 
 func certificateFor(private ed25519.PrivateKey) (tls.Certificate, error) {
@@ -254,6 +257,21 @@ func NewManagedPairing(private ed25519.PrivateKey, confirm func(context.Context,
 		return nil, err
 	}
 	p.confirm = confirm
-	p.enrollmentBusy = make(chan struct{}, 1)
+	p.gate = newApprovalGate()
 	return p, nil
+}
+
+// UseGate makes enrollment confirmations share the Approver's single
+// confirmation gate with grant and doctor requests.
+func (p *Pairing) UseGate(gate *approvalGate) {
+	if p.confirm != nil {
+		p.gate = gate
+	}
+}
+
+// Shutdown cancels any enrollment waiting in the queue or being confirmed.
+func (p *Pairing) Shutdown() {
+	if p.gate != nil {
+		p.gate.Shutdown()
+	}
 }

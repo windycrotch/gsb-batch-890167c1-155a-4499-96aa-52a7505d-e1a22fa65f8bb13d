@@ -141,10 +141,13 @@ func approverWithCommand(ctx context.Context, args []string, command overviewCom
 	forwarder := passlet.NewSSHAgentForwarder()
 	forwarder.Socket = config.SSHAgentSocket
 	handler := passlet.NewServer(passlet.NativeHelper{Path: *helper}, passlet.NewGitHub(), a)
+	pairing.UseGate(handler.Gate())
 	mux := http.NewServeMux()
 	mux.Handle("/v1/ssh-agent", forwarder)
 	mux.Handle("/", handler)
-	server := &http.Server{Handler: pairing.Handler(mux), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 125 * time.Second, IdleTimeout: 5 * time.Second, MaxHeaderBytes: 8192, BaseContext: func(net.Listener) context.Context { return ctx }}
+	// The queue (120s) plus a confirmation (120s) and credential work can take
+	// up to roughly four minutes, so the HTTP write deadline covers both phases.
+	server := &http.Server{Handler: pairing.Handler(mux), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: passlet.ClientDeadline + 5*time.Second, IdleTimeout: 5 * time.Second, MaxHeaderBytes: 8192, BaseContext: func(net.Listener) context.Context { return ctx }}
 	results := make(chan error, len(listeners))
 	for _, listener := range listeners {
 		go func() { results <- server.Serve(tls.NewListener(listener, pairing.ServerConfig())) }()
@@ -158,7 +161,16 @@ func approverWithCommand(ctx context.Context, args []string, command overviewCom
 	case <-ctx.Done():
 	}
 	cancel()
-	_ = server.Close()
+	// Give every queued or in-flight request an explainable terminal state and
+	// close the listeners within the shutdown budget, leaving no dangling
+	// connections.
+	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), passlet.ShutdownGrace)
+	defer shutdownCancel()
+	handler.Shutdown()
+	pairing.Shutdown()
+	if shutdownErr := server.Shutdown(shutdownCtx); shutdownErr != nil {
+		_ = server.Close()
+	}
 	if errors.Is(err, http.ErrServerClosed) { // coverage-ignore: Defensive shutdown normalization; normal cancellation selects ctx.Done.
 		return nil
 	}

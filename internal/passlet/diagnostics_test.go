@@ -98,10 +98,7 @@ func TestHealthDoesNotApprove(t *testing.T) {
 	if err := Health(context.Background(), endpoint); err != nil {
 		t.Fatal(err)
 	}
-	select {
-	case s.busy <- struct{}{}:
-		<-s.busy
-	default:
+	if !gateIdle(s.gate) {
 		t.Fatal("health entered approval gate")
 	}
 }

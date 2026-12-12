@@ -137,39 +137,62 @@ func (p *Pairing) enroll(w http.ResponseWriter, r *http.Request) {
 		apiError(w, 403, "invalid or expired pairing code")
 		return
 	}
-	select {
-	case p.enrollmentBusy <- struct{}{}:
-		defer func() { <-p.enrollmentBusy }()
-	default:
-		apiError(w, 409, "pairing approval already in progress")
-		return
-	}
 	hash := sha256.Sum256(secret)
-	err = withPairingState(true, func(s *pairingState) error {
-		if !time.Now().Before(s.Expires) || subtle.ConstantTimeCompare([]byte(s.Invitation), []byte(hex.EncodeToString(hash[:]))) != 1 {
-			return errors.New("invalid or expired pairing code")
-		}
-		s.Invitation = ""
-		s.Expires = time.Time{}
-		return nil
-	})
-	if err != nil {
+	// Validate without consuming: a denied, timed out, or disconnected pairing
+	// keeps the code usable until a pairing actually succeeds or the 10-minute
+	// invitation expires.
+	if err := p.validateInvitation(hash[:]); err != nil {
 		apiError(w, 403, "invalid or expired pairing code")
 		return
 	}
 	_ = http.NewResponseController(w).SetReadDeadline(time.Time{})
-	ctx, cancel := context.WithTimeout(r.Context(), 120*time.Second)
-	defer cancel()
+	// Queue behind any in-progress human confirmation. The invitation is not
+	// consumed while waiting, so a disconnect or a queue timeout leaves the code
+	// valid for another attempt.
+	var ctx context.Context
+	if p.gate != nil {
+		gateCtx, cancel, err := p.gate.Acquire(r.Context(), QueueTimeout)
+		if err != nil {
+			apiError(w, terminalStatus(err), terminalError(err))
+			return
+		}
+		defer p.gate.Release()
+		defer cancel()
+		ctx = gateCtx
+	} else {
+		gateCtx, cancel := context.WithCancel(r.Context())
+		defer cancel()
+		ctx = gateCtx
+	}
+	confirmCtx, confirmCancel := context.WithTimeout(ctx, ServerDeadline)
+	defer confirmCancel()
+	// Re-validate after taking the gate. A concurrent submission may already
+	// have spent this invitation; that loser must fail here without ever raising
+	// a confirmation prompt, so only one human confirmation happens per code.
+	if err := p.validateInvitation(hash[:]); err != nil {
+		apiError(w, 403, "invalid or expired pairing code")
+		return
+	}
 	prompt := fmt.Sprintf("pair Agent %s.\n\nOnly approve if you started this pairing", req.Name)
-	if err := p.confirm(ctx, prompt); err != nil {
+	if err := p.confirm(confirmCtx, prompt); err != nil {
+		if errors.Is(context.Cause(confirmCtx), ErrApproverStopping) {
+			apiError(w, 503, "approver_stopping")
+			return
+		}
 		apiError(w, 403, "pairing was not approved; create a new pairing code")
 		return
 	}
-	if ctx.Err() != nil {
-		apiError(w, 408, "pairing cancelled")
+	if confirmCtx.Err() != nil {
+		apiError(w, http.StatusRequestTimeout, "pairing cancelled")
 		return
 	}
+	// Consume the invitation and persist the Agent in one locked transaction.
+	// Concurrent submissions of the same code serialize here: the first one to
+	// save wins, every other attempt fails because the invitation is gone.
 	err = withPairingState(true, func(s *pairingState) error {
+		if !time.Now().Before(s.Expires) || subtle.ConstantTimeCompare([]byte(s.Invitation), []byte(hex.EncodeToString(hash[:]))) != 1 {
+			return errors.New("invalid or expired pairing code")
+		}
 		for id, a := range s.Agents {
 			if a.Name == req.Name && id != keyID(key) {
 				return errors.New("agent name already paired; revoke it before replacing it")
@@ -177,6 +200,8 @@ func (p *Pairing) enroll(w http.ResponseWriter, r *http.Request) {
 		}
 		delete(s.Revoked, keyID(key))
 		s.Agents[keyID(key)] = pairedAgent{Name: req.Name, PublicKey: base64.RawURLEncoding.EncodeToString(key)}
+		s.Invitation = ""
+		s.Expires = time.Time{}
 		return nil
 	})
 	if err != nil {
@@ -185,6 +210,15 @@ func (p *Pairing) enroll(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_, _ = io.WriteString(w, `{"paired":true}`)
+}
+
+func (p *Pairing) validateInvitation(hash []byte) error {
+	return withPairingState(false, func(s *pairingState) error {
+		if !time.Now().Before(s.Expires) || subtle.ConstantTimeCompare([]byte(s.Invitation), []byte(hex.EncodeToString(hash))) != 1 {
+			return errors.New("invalid or expired pairing code")
+		}
+		return nil
+	})
 }
 
 func PairLocalAgent() error {

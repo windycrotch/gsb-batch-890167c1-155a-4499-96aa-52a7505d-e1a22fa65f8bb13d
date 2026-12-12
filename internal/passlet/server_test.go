@@ -93,7 +93,7 @@ func (a *memoryAudit) Record(e Event) error {
 	a.events = append(a.events, e)
 	return nil
 }
-func testServer(a *testApprover, g *testMinter, audit Recorder) *Server {
+func testServer(a Approval, g *testMinter, audit Recorder) *Server {
 	s := NewServer(a, g, audit)
 	s.Identity = func(context.Context, string) (Caller, error) {
 		return Caller{NodeID: "trusted-transport-node", Name: "hetzner"}, nil
@@ -205,31 +205,217 @@ func TestApprovalDeadline(t *testing.T) {
 		if len(audit.events) != 2 || audit.events[1].Outcome != "approval_timeout" || audit.events[1].Decision != "cancelled" {
 			t.Fatalf("timeout was not audited: %+v", audit.events)
 		}
-		if len(server.busy) != 0 {
+		// The confirmation slot must be available again after the request ends.
+		if !gateIdle(server.gate) {
 			t.Fatal("expired approval retained the request slot")
 		}
 	})
 }
 
-func TestBusyDoesNotQueue(t *testing.T) {
-	a := &testApprover{wait: true, entered: make(chan struct{}, 1)}
-	g := &testMinter{}
-	s := testServer(a, g, &memoryAudit{})
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	done := make(chan struct{})
-	go func() {
-		s.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("POST", "/v1/grants", strings.NewReader(validBody)).WithContext(ctx))
-		close(done)
-	}()
-	<-a.entered
-	w := httptest.NewRecorder()
-	s.ServeHTTP(w, httptest.NewRequest("POST", "/v1/grants", strings.NewReader(validBody)))
-	if w.Code != 409 {
-		t.Fatal(w.Code)
+type queuedApprover struct {
+	entered chan string
+	release chan struct{}
+	order   []string
+	mu      sync.Mutex
+}
+
+func (a *queuedApprover) Approve(ctx context.Context, prompt string) (CredentialSession, error) {
+	a.mu.Lock()
+	a.order = append(a.order, prompt)
+	a.mu.Unlock()
+	a.entered <- prompt
+	select {
+	case <-a.release:
+		return &testSession{}, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
 	}
-	cancel()
-	<-done
+}
+
+func TestConcurrentRequestsQueueInArrivalOrder(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		approver := &queuedApprover{entered: make(chan string, 2), release: make(chan struct{}, 2)}
+		server := testServer(approver, &testMinter{}, &memoryAudit{})
+		var wg sync.WaitGroup
+		codes := make(chan int, 2)
+		for i := 0; i < 2; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				w := httptest.NewRecorder()
+				server.ServeHTTP(w, httptest.NewRequest("POST", "/v1/grants", strings.NewReader(validBody)))
+				codes <- w.Code
+			}()
+		}
+		<-approver.entered
+		synctest.Wait()
+		// Only the first request holds the confirmation slot; the second waits.
+		select {
+		case <-approver.entered:
+			t.Fatal("second request did not queue behind the first")
+		default:
+		}
+		approver.release <- struct{}{}
+		<-approver.entered
+		approver.release <- struct{}{}
+		wg.Wait()
+		close(codes)
+		for code := range codes {
+			if code != 200 {
+				t.Fatalf("queued request was rejected with %d", code)
+			}
+		}
+	})
+}
+
+func TestQueuedRequestTimesOut(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		approver := &testApprover{wait: true, entered: make(chan struct{}, 1)}
+		audit := &memoryAudit{}
+		server := testServer(approver, &testMinter{}, audit)
+		firstDone := make(chan struct{})
+		go func() {
+			server.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("POST", "/v1/grants", strings.NewReader(validBody)))
+			close(firstDone)
+		}()
+		<-approver.entered
+		synctest.Wait()
+		w := httptest.NewRecorder()
+		queuedDone := make(chan struct{})
+		go func() {
+			server.ServeHTTP(w, httptest.NewRequest("POST", "/v1/grants", strings.NewReader(validBody)))
+			close(queuedDone)
+		}()
+		synctest.Wait()
+		select {
+		case <-queuedDone:
+			t.Fatal("queued request ended before the queue timeout")
+		default:
+		}
+		time.Sleep(QueueTimeout)
+		synctest.Wait()
+		select {
+		case <-queuedDone:
+		default:
+			t.Fatal("queued request survived the queue timeout")
+		}
+		if w.Code != 504 || w.Body.String() != "{\"error\":\"approval_timeout\"}\n" {
+			t.Fatalf("unexpected queue timeout response: %d %s", w.Code, w.Body.String())
+		}
+		// The queued request gets exactly one "requested" record and one
+		// terminal timeout record, with no contradictory intermediate outcome.
+		if len(audit.events) < 2 {
+			t.Fatalf("missing audit records: %+v", audit.events)
+		}
+		last := audit.events[len(audit.events)-1]
+		if last.Outcome != "approval_timeout" || last.Decision != "cancelled" {
+			t.Fatalf("queued request terminal record: %+v", last)
+		}
+		var timeoutRecords int
+		for _, e := range audit.events {
+			if e.RequestID == last.RequestID {
+				switch e.Outcome {
+				case "requested":
+				case "approval_timeout":
+					timeoutRecords++
+				default:
+					t.Fatalf("contradictory outcome for queued request: %q", e.Outcome)
+				}
+			}
+		}
+		if timeoutRecords != 1 {
+			t.Fatalf("queued request wrote %d terminal records", timeoutRecords)
+		}
+	})
+}
+
+func TestShutdownGivesEveryRequestATerminalState(t *testing.T) {
+	approver := &queuedApprover{entered: make(chan string, 1), release: make(chan struct{}, 1)}
+	audit := &memoryAudit{}
+	server := testServer(approver, &testMinter{}, audit)
+	firstDone := make(chan struct{})
+	go func() {
+		server.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("POST", "/v1/grants", strings.NewReader(validBody)))
+		close(firstDone)
+	}()
+	<-approver.entered
+	queuedDone := make(chan struct{})
+	go func() {
+		server.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("POST", "/v1/grants", strings.NewReader(validBody)))
+		close(queuedDone)
+	}()
+	// One request holds the slot, the other waits. Shutdown must end both with
+	// the explainable approver_stopping terminal state, leaving no dangling work.
+	server.Shutdown()
+	select {
+	case <-queuedDone:
+	case <-time.After(time.Second):
+		t.Fatal("queued request did not terminate on shutdown")
+	}
+	select {
+	case <-firstDone:
+	case <-time.After(time.Second):
+		t.Fatal("in-flight request did not terminate on shutdown")
+	}
+	if !gateIdle(server.gate) {
+		t.Fatal("shutdown left a waiter in the queue")
+	}
+	var stopping int
+	for _, e := range audit.events {
+		if e.Outcome == "approver_stopping" {
+			stopping++
+			if e.Decision != "cancelled" {
+				t.Fatalf("stopping record decision = %q", e.Decision)
+			}
+		}
+	}
+	if stopping != 2 {
+		t.Fatalf("expected two stopping terminal records, got %d: %+v", stopping, audit.events)
+	}
+	// After shutdown every new request is rejected immediately with the same
+	// terminal state rather than hanging.
+	w := httptest.NewRecorder()
+	server.ServeHTTP(w, httptest.NewRequest("POST", "/v1/grants", strings.NewReader(validBody)))
+	if w.Code != 503 || w.Body.String() != "{\"error\":\"approver_stopping\"}\n" {
+		t.Fatalf("post-shutdown response: %d %s", w.Code, w.Body.String())
+	}
+}
+
+func TestTwentyConcurrentRequestsAllComplete(t *testing.T) {
+	// No human wait: this measures the non-confirmation machinery, which must
+	// serialize only the trivial gate handoff and finish well within the
+	// 1.5x serial budget for twenty requests.
+	approver := &testApprover{session: &testSession{}}
+	audit := &memoryAudit{}
+	server := testServer(approver, &testMinter{}, audit)
+	var wg sync.WaitGroup
+	codes := make(chan int, 20)
+	start := time.Now()
+	for range 20 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			w := httptest.NewRecorder()
+			server.ServeHTTP(w, httptest.NewRequest("POST", "/v1/grants", strings.NewReader(validBody)))
+			codes <- w.Code
+		}()
+	}
+	wg.Wait()
+	elapsed := time.Since(start)
+	close(codes)
+	for code := range codes {
+		if code != 200 {
+			t.Fatalf("concurrent request rejected with %d", code)
+		}
+	}
+	// Each request does negligible non-confirmation work; twenty serialized
+	// gate handoffs must complete in well under a second.
+	if elapsed > time.Second {
+		t.Fatalf("20 concurrent requests took %s", elapsed)
+	}
+	if !gateIdle(server.gate) {
+		t.Fatal("gate retained waiters after all requests completed")
+	}
 }
 func TestInvalidInputNeverPrompts(t *testing.T) {
 	for _, body := range []string{

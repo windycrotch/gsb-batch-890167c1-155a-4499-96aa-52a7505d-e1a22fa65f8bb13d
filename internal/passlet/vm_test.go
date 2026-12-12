@@ -88,10 +88,12 @@ func TestVMFixture(t *testing.T) {
 	// Short deadline for deterministic cancellation tests; only this test
 	// binary changes it. The production server retains 120 seconds.
 	s.Deadline = 15 * time.Second
+	s.QueueTimeout = 15 * time.Second
 	p, err := NewManagedPairing(private, approval.Confirm)
 	if err != nil {
 		t.Fatal(err)
 	}
+	p.UseGate(s.Gate())
 	forwarder := NewSSHAgentForwarder()
 	forwarder.Socket = filepath.Join(os.Getenv("HOME"), ".ssh", "key-agent.sock")
 	mux := http.NewServeMux()
@@ -103,7 +105,16 @@ func TestVMFixture(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer tcp.Close()
-	go func() { <-ctx.Done(); h.Close() }()
+	go func() {
+		<-ctx.Done()
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), ShutdownGrace)
+		defer cancel()
+		s.Shutdown()
+		p.Shutdown()
+		if err := h.Shutdown(shutdownCtx); err != nil {
+			_ = h.Close()
+		}
+	}()
 	results := make(chan error, 2)
 	for _, listener := range []net.Listener{l, tcp} {
 		go func() { results <- h.Serve(tls.NewListener(listener, p.ServerConfig())) }()

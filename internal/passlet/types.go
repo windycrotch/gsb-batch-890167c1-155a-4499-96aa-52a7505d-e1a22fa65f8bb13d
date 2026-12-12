@@ -12,8 +12,20 @@ import (
 )
 
 const ServerDeadline = 120 * time.Second
-const ClientDeadline = 130 * time.Second
+
+// QueueTimeout bounds how long a request may wait behind earlier confirmations.
+// It is independent of ServerDeadline, which bounds the human confirmation and
+// credential work once the request reaches the front of the queue.
+const QueueTimeout = 120 * time.Second
+
+// Worst-case request lifetime is QueueTimeout + ServerDeadline plus credential
+// work. Clients wait for both phases, so their deadline covers both plus slack.
+const ClientDeadline = 250 * time.Second
 const ConnectDeadline = 5 * time.Second
+
+// ShutdownGrace is the time in-flight requests get to reach a terminal state
+// after the service receives a stop signal.
+const ShutdownGrace = 5 * time.Second
 
 type Request struct {
 	Agent        string            `json:"agent,omitempty"`
